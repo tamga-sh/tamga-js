@@ -102,12 +102,36 @@ describe("B5.2: the client-side scope assertion", () => {
     expect(result.meta).toMatchObject({ valid: false, code: "POLICY_SCOPE_MISMATCH" });
   });
 
-  it("leaves a matching reply, and a reply that reports no product_id, alone", async () => {
+  it("leaves a matching reply alone", async () => {
     mockJsonApiResponse(licenseFor(PRODUCT_A), { meta: VALID });
     expect((await client({ productId: PRODUCT_A }).validateByKey("K")).meta.valid).toBe(true);
+  });
 
+  it("is fail-closed: a reply with no product_id under a product scope is PRODUCT_SCOPE_MISMATCH", async () => {
     mockJsonApiResponse({ id: "lic-1", type: "licenses", attributes: { key: "K" } }, { meta: VALID });
-    expect((await client({ productId: PRODUCT_A }).validateByKey("K")).meta.valid).toBe(true);
+    const result = await client({ productId: PRODUCT_A }).validateByKey("K");
+    expect(result.meta).toMatchObject({ valid: false, code: "PRODUCT_SCOPE_MISMATCH" });
+    expect(result.meta.detail).toContain("names no product");
+  });
+
+  it("is fail-closed for the policy too, on validateById", async () => {
+    mockJsonApiResponse({ id: "lic-1", type: "licenses", attributes: { product_id: PRODUCT_A } }, { meta: VALID });
+    const result = await client().validateById("lic-1", { scope: { policy: "pol-1" } });
+    expect(result.meta).toMatchObject({ valid: false, code: "POLICY_SCOPE_MISMATCH" });
+  });
+
+  it("does not relabel a non-2xx reply: it raises the usual typed error", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ errors: [{ status: "404", code: "NOT_FOUND", detail: "gone" }] }), {
+          status: 404,
+        }),
+      ),
+    );
+    await expect(client({ productId: PRODUCT_A }).validateByKey("K")).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
   });
 });
 
@@ -150,6 +174,16 @@ describe("B5.3: activateMachine does not fail open", () => {
     expect((fetchMock.mock.calls[2] as [URL, RequestInit])[1].method).toBe("DELETE");
   });
 
+  it("does NOT roll back on HEARTBEAT_NOT_STARTED: a fresh machine cannot have pinged yet", async () => {
+    const fetchMock = stub(json({ data: machine }), verdict("HEARTBEAT_NOT_STARTED"));
+
+    const result = await client().activateMachine("lic-1", "fp-1");
+
+    expect(fetchMock).toHaveBeenCalledTimes(2); // create + validate, no DELETE
+    expect(result.machine?.id).toBe("m-1");
+    expect(result.meta.code).toBe("HEARTBEAT_NOT_STARTED");
+  });
+
   it("does not delete anything on a VALID verdict, and returns the machine", async () => {
     const fetchMock = stub(json({ data: machine }), verdict("VALID"));
     const result = await client().activateMachine("lic-1", "fp-1");
@@ -177,6 +211,7 @@ describe("B5.3: activateMachine does not fail open", () => {
     expect(error).toBeInstanceOf(ActivationRollbackError);
     const rollback = error as ActivationRollbackError;
     expect(rollback.machineId).toBe("m-1");
+    expect(rollback.code).toBe("ACTIVATION_ROLLBACK_FAILED");
     expect(rollback.verdict.code).toBe("SUSPENDED");
     expect((rollback.rollbackError as Error).message).toContain("db down");
   });
@@ -228,6 +263,14 @@ describe("B5.5: checkout defaults and the new server codes", () => {
     expect(lastCall(fetchMock)[0].searchParams.get("encrypt")).toBe("false");
 
     await client({ auth: { kind: "license", key: "KEY" } }).checkOutLicense("lic-1", { encrypt: false });
+    expect(lastCall(fetchMock)[0].searchParams.get("encrypt")).toBe("false");
+  });
+
+  it("treats the license-key Basic form as license-key auth, and the other Basic forms as not", async () => {
+    const fetchMock = textResponse();
+    await client({ auth: { kind: "basic", form: "license-key", key: "KEY" } }).checkOutLicense("lic-1");
+    expect(lastCall(fetchMock)[0].searchParams.get("encrypt")).toBe("true");
+    await client({ auth: { kind: "basic", form: "token", token: "T" } }).checkOutLicense("lic-1");
     expect(lastCall(fetchMock)[0].searchParams.get("encrypt")).toBe("false");
   });
 

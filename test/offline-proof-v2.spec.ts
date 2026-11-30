@@ -111,15 +111,10 @@ describe("offline-proof-v2 vectors", () => {
 describe("checks beyond the vectors", () => {
   it("refuses another account, machine or fingerprint", () => {
     const proof = proofOf("valid");
-    expect(failure(() => verifyOfflineProofV2(proof, KEY_SET, expectations({ accountId: "other" }))).kind).toBe(
-      "account-mismatch",
-    );
-    expect(failure(() => verifyOfflineProofV2(proof, KEY_SET, expectations({ machineId: "other" }))).kind).toBe(
-      "machine-mismatch",
-    );
-    expect(failure(() => verifyOfflineProofV2(proof, KEY_SET, expectations({ fingerprint: "other" }))).code).toBe(
-      "FINGERPRINT_MISMATCH",
-    );
+    // Account, machine, fingerprint and dataset all report PROOF_MISMATCH.
+    for (const wrong of [{ accountId: "other" }, { machineId: "other" }, { fingerprint: "other" }]) {
+      expect(failure(() => verifyOfflineProofV2(proof, KEY_SET, expectations(wrong))).code).toBe("PROOF_MISMATCH");
+    }
   });
 
   it("refuses another license, and a replayed dataset (the verifier nonce)", () => {
@@ -128,8 +123,8 @@ describe("checks beyond the vectors", () => {
       "LICENSE_MISMATCH",
     );
     expect(
-      failure(() => verifyOfflineProofV2(proof, KEY_SET, expectations({ dataset: { nonce: "fresh" } }))).kind,
-    ).toBe("dataset-mismatch");
+      failure(() => verifyOfflineProofV2(proof, KEY_SET, expectations({ dataset: { nonce: "fresh" } }))).code,
+    ).toBe("PROOF_MISMATCH");
   });
 
   it("accepts maxAge 'unlimited' for an old proof, and treats license/product/dataset as optional", () => {
@@ -138,6 +133,11 @@ describe("checks beyond the vectors", () => {
       now: IAT + 10 * 86_400,
     });
     expect(verifyOfflineProofV2(proofOf("valid"), KEY_SET, bare).payload.iat).toBe(IAT);
+  });
+
+  it("reads the system clock when no now is given (an unlimited maxAge keeps the 2025 vector valid)", () => {
+    const { now: _now, ...noClock } = expectations({ maxAge: "unlimited" });
+    expect(verifyOfflineProofV2(proofOf("valid"), KEY_SET, noClock).payload.iat).toBe(IAT);
   });
 
   it("refuses a malformed proof string", () => {

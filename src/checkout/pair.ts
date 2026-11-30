@@ -4,7 +4,6 @@
  * license's `.lic`.
  */
 
-import { CheckoutError } from "../errors.js";
 import { type LicenseVerifyOptions } from "./claims.js";
 import type { SigningKeySet } from "./keySet.js";
 import { verifyLicenseFileWithKeySet, type VerifiedLicenseFile } from "./licenseFile.js";
@@ -21,6 +20,8 @@ export interface VerifiedLicenseAndMachine {
  *
  * On top of every individual check this requires:
  *
+ * - the machine file carries `license_id` and `policy_id` (absent is a payload
+ *   error, not a pass);
  * - `machine.license_id === license.id` (else `LICENSE_MISMATCH`);
  * - `machine.policy_id === license.policy_id` (else `POLICY_MISMATCH`);
  * - the machine file's fingerprint equals `fingerprint`
@@ -53,25 +54,22 @@ export async function verifyLicenseAndMachine(
     undefined,
     options,
   );
+  // The machine file is verified against the license just verified: its
+  // `license_id` and `policy_id` must be present (an absent id is a payload
+  // error) and equal to the license's, else LICENSE_MISMATCH / POLICY_MISMATCH.
   const machine = await verifyMachineFileWithKeySet(
     machPem,
     keySet,
     { licenseKey, fingerprint },
     undefined,
     {
+      expectedLicenseId: license.license.id,
+      expectedPolicyIds: [license.license.attributes.policy_id as string],
       ...(options.requireEncrypted !== undefined ? { requireEncrypted: options.requireEncrypted } : {}),
       ...(options.requireExpiry !== undefined ? { requireExpiry: options.requireExpiry } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
     },
   );
 
-  const licenseAttributes = license.license.attributes;
-  const machineAttributes = machine.machine.attributes;
-  if (machineAttributes.license_id !== license.license.id) {
-    throw CheckoutError.licenseMismatch("the machine file belongs to a different license");
-  }
-  if (machineAttributes.policy_id !== licenseAttributes.policy_id) {
-    throw CheckoutError.policyMismatch("the machine file and the license name different policies");
-  }
   return { license, machine };
 }

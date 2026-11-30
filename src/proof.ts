@@ -211,19 +211,19 @@ export function verifyOfflineProofV2(
   const payload = readProofV2Payload(parsed);
 
   if (payload.account.id !== expected.accountId) {
-    throw ProofError.mismatch("account-mismatch", "account");
+    throw ProofError.mismatch("account");
   }
   if (payload.machine.id !== expected.machineId) {
-    throw ProofError.mismatch("machine-mismatch", "machine");
+    throw ProofError.mismatch("machine");
   }
   if (payload.machine.fingerprint !== expected.fingerprint) {
-    throw ProofError.mismatch("fingerprint-mismatch", "fingerprint");
+    throw ProofError.mismatch("fingerprint");
   }
   if (expected.licenseId !== undefined && payload.license.id !== expected.licenseId) {
-    throw ProofError.mismatch("license-mismatch", "license");
+    throw ProofError.licenseMismatch();
   }
   if (expected.productId !== undefined && payload.license.product_id !== expected.productId) {
-    throw ProofError.mismatch("product-mismatch", "product");
+    throw ProofError.productMismatch();
   }
   if (payload.license.suspended) {
     throw ProofError.licenseSuspended();
@@ -241,7 +241,7 @@ export function verifyOfflineProofV2(
     expected.dataset !== undefined &&
     canonicalJsonStringify(payload.dataset) !== canonicalJsonStringify(expected.dataset)
   ) {
-    throw ProofError.mismatch("dataset-mismatch", "dataset");
+    throw ProofError.mismatch("dataset");
   }
 
   return { payload, raw };

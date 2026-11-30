@@ -105,8 +105,9 @@ export interface TamgaClientConfig {
    * the server said — including an older server that silently drops the scope.
    * An explicit `scope.product` on a call wins.
    *
-   * `quickValidate` (a `GET`) takes no scope and returns no license, so it
-   * cannot be pinned: use `validateById` when the product matters.
+   * `quickValidate` (a `GET`) takes no scope and returns a flat reply with no
+   * license, so it is **not** product-bound and the assertion cannot run on it:
+   * a pinned client must use `validateById` instead.
    *
    * One account has one signing key set for all its products. Set this.
    */
@@ -515,35 +516,37 @@ function protectLicense(license: License): License {
  * The client-side scope assertion — defence in depth that holds against an
  * older server which silently drops `scope`, and against a signed-but-wrong
  * answer for another product: when `scope.product` / `scope.policy` is set and
- * the license reports a different `product_id` / `policy_id`, the verdict
+ * the license reports a different `product_id` / `policy_id` (or none), the verdict
  * becomes `valid: false` with `PRODUCT_SCOPE_MISMATCH` / `POLICY_SCOPE_MISMATCH`
- * whatever the server said. A license that reports no such id is left alone.
+ * whatever the server said. **Fail-closed:** a reply that reports no such id at
+ * all is a mismatch too — an absent id cannot be shown to match. Applies to 2xx
+ * replies; a non-2xx reply has already thrown its typed error.
  */
 function assertScope(result: ValidationResult, scope: LicenseScope | undefined): ValidationResult {
   if (scope === undefined) return result;
   const attributes = result.license?.attributes;
-  const mismatch = (code: ValidationCode, what: string, expected: string, actual: string): ValidationResult => ({
+  const mismatch = (
+    code: ValidationCode,
+    what: string,
+    expected: string,
+    actual: string | undefined,
+  ): ValidationResult => ({
     ...result,
     meta: {
       ...result.meta,
       valid: false,
       code,
-      detail: `license ${what} ${actual} does not match the requested ${what} ${expected}`,
+      detail:
+        actual === undefined
+          ? `the reply names no ${what}, so it cannot be shown to match the requested ${what} ${expected}`
+          : `license ${what} ${actual} does not match the requested ${what} ${expected}`,
     },
   });
-  if (
-    scope.product !== undefined &&
-    typeof attributes?.product_id === "string" &&
-    attributes.product_id !== scope.product
-  ) {
-    return mismatch("PRODUCT_SCOPE_MISMATCH", "product", scope.product, attributes.product_id);
+  if (scope.product !== undefined && attributes?.product_id !== scope.product) {
+    return mismatch("PRODUCT_SCOPE_MISMATCH", "product", scope.product, attributes?.product_id);
   }
-  if (
-    scope.policy !== undefined &&
-    typeof attributes?.policy_id === "string" &&
-    attributes.policy_id !== scope.policy
-  ) {
-    return mismatch("POLICY_SCOPE_MISMATCH", "policy", scope.policy, attributes.policy_id);
+  if (scope.policy !== undefined && attributes?.policy_id !== scope.policy) {
+    return mismatch("POLICY_SCOPE_MISMATCH", "policy", scope.policy, attributes?.policy_id);
   }
   return result;
 }
@@ -707,10 +710,11 @@ export class TamgaClient {
     opts: { scope?: LicenseScope; skipTouch?: boolean } = {},
   ): Promise<ValidationResult> {
     const scope = this.effectiveScope(opts.scope);
+    // `scope` first, then `skip_touch`: the order of the shared A5 vector body.
     const meta: { scope?: LicenseScope; skip_touch: boolean } = {
+      ...(scope !== undefined ? { scope } : {}),
       skip_touch: opts.skipTouch ?? false,
     };
-    if (scope !== undefined) meta.scope = scope;
     const { data, meta: validationMeta } = await sendJsonApiWithMeta<License, LicenseValidationResult>(
       this.transport,
       {
@@ -726,11 +730,15 @@ export class TamgaClient {
   /**
    * `GET /licenses/{license_id}/actions/validate` — quick-validate. Flat
    * `{ ts, valid, detail, code }` body, no `data` envelope — cheaper than
-   * {@link validateById} when the caller only needs the outcome. No scope
-   * support on this route, and no license in the reply, so neither the
-   * `productId` pin nor the client-side scope assertion can apply: **it cannot
-   * tell you which product the license belongs to.** Use {@link validateById}
-   * when that matters. A signed reply is verified against its top-level `ts`.
+   * {@link validateById} when the caller only needs the outcome.
+   *
+   * ⚠️ **Not product-bound.** The route takes no scope and the reply carries no
+   * license, so neither the `productId` pin nor the client-side scope assertion
+   * can apply, and **it cannot tell you which product the license belongs
+   * to.** A client with a `productId` pin, or any caller with an explicit
+   * scope, must use {@link validateById} (the scoped `POST`), never this. The
+   * SDK does not refuse the call; the guarantee simply is not there. A signed
+   * reply is verified against its top-level `ts`.
    *
    * ⚠️ **This call does not always record the validation.** The server skips
    * the `last_validated_at` write whenever the request carries an `Origin`
@@ -1135,7 +1143,10 @@ export class TamgaClient {
    *   `license.attributes` is current.
    * - **Reported at validate time** (any overage-permitting strategy, or any
    *   other non-`VALID` verdict: `SUSPENDED`, `EXPIRED`, a scope mismatch such
-   *   as `PRODUCT_SCOPE_MISMATCH`, …). The machine exists and counts against
+   *   as `PRODUCT_SCOPE_MISMATCH`, …) — **except `HEARTBEAT_NOT_STARTED`**,
+   *   which never rolls back: a machine created a moment ago cannot have pinged
+   *   yet, so the machine is kept and the call returns it (with the verdict on
+   *   `meta`) for the app to start its heartbeat. The machine exists and counts against
    *   the license, so the just-created machine is **deleted before returning**
    *   and the invalid verdict is returned without a `machine`. If that delete
    *   fails the call throws {@link import("./errors.js").ActivationRollbackError},
@@ -1266,7 +1277,14 @@ export class TamgaClient {
       };
     }
 
-    if (result.meta.code !== "VALID" || !result.meta.valid) {
+    // `HEARTBEAT_NOT_STARTED` is the one verdict that does not roll back: a
+    // machine created a moment ago cannot have pinged yet, so a policy that
+    // requires heartbeats reports it on every fresh activation. The machine is
+    // kept and the call returns as for VALID; the app starts the heartbeat.
+    if (
+      result.meta.code !== "HEARTBEAT_NOT_STARTED" &&
+      (result.meta.code !== "VALID" || !result.meta.valid)
+    ) {
       // Any verdict but VALID — over-limit, suspended, expired, a scope
       // mismatch, a code this SDK has never seen — means this activation did
       // not happen, so the seat it just took must not be left behind.

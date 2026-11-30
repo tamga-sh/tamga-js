@@ -39,8 +39,13 @@ export interface ResponseSigningConfig {
 /** Maximum distance between the signature's `created` and the signed `meta.ts`. */
 const MAX_CREATED_SKEW_SECONDS = 60;
 
-const SIGNATURE_INPUT_PATTERN =
+/** 4-component form: the reply to a request that carried no body. */
+const SIGNATURE_INPUT_NO_BODY =
   /^sig1=\("@status" "content-digest" "@method";req "@path";req\);created=(\d{1,12});keyid="([0-9a-f]{16})";alg="ed25519";nonce="([A-Za-z0-9_-]{16,64})"$/;
+
+/** 5-component form: the reply to a request with a body, which it binds. */
+const SIGNATURE_INPUT_WITH_BODY =
+  /^sig1=\("@status" "content-digest" "@method";req "@path";req "content-digest";req\);created=(\d{1,12});keyid="([0-9a-f]{16})";alg="ed25519";nonce="([A-Za-z0-9_-]{16,64})"$/;
 
 const SIGNATURE_PATTERN = /^sig1=:([A-Za-z0-9+/]+={0,2}):$/;
 
@@ -91,6 +96,12 @@ export interface SignedResponse {
   pathname: string;
   /** The nonce this request sent. */
   nonce: string;
+  /**
+   * The exact request body bytes the SDK put on the wire, or `undefined` /
+   * empty when it sent none. This — never anything in the response — decides
+   * which form is expected and supplies the `"content-digest";req` line.
+   */
+  requestBody?: Uint8Array | undefined;
 }
 
 /**
@@ -117,7 +128,10 @@ export function verifyResponseSignature(
     throw ResponseSignatureError.invalid("a signature header is missing");
   }
 
-  const input = SIGNATURE_INPUT_PATTERN.exec(signatureInput);
+  // 1. The form is chosen by what was sent. The other form — in particular a
+  // 4-component reply to a request that had a body — is a downgrade.
+  const sentBody = response.requestBody !== undefined && response.requestBody.length > 0;
+  const input = (sentBody ? SIGNATURE_INPUT_WITH_BODY : SIGNATURE_INPUT_NO_BODY).exec(signatureInput);
   if (input === null) throw ResponseSignatureError.invalid("Signature-Input is not in the expected form");
   const [, createdText, keyId, nonce] = input as unknown as [string, string, string, string];
 
@@ -143,11 +157,16 @@ export function verifyResponseSignature(
   }
 
   const params = signatureInput.slice("sig1=".length);
+  // 4. Built from this SDK's own request, never from the response: the request
+  // digest is recomputed from the bytes that were sent and is not a header.
   const base = [
     `"@status": ${response.status}`,
     `"content-digest": ${contentDigest}`,
     `"@method";req: ${response.method.toUpperCase()}`,
     `"@path";req: ${signedPath(response.pathname)}`,
+    ...(sentBody
+      ? [`"content-digest";req: sha-256=:${base64Encode(sha256(response.requestBody as Uint8Array))}:`]
+      : []),
     `"@signature-params": ${params}`,
   ].join("\n");
   const message = new TextEncoder().encode(base);

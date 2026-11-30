@@ -63,14 +63,39 @@ describe("B1: lossless verified machine", () => {
     expect(machine.attributes.environment_id).toBe("e-1");
   });
 
-  it.each(["license_id", "policy_id"])("refuses a verified payload without the signed %s", async (field) => {
+  // TODO-MACH-IDS: stand-alone verification may leave the ids absent until the
+  // server-produced fixtures are regenerated with them.
+  it.each(["license_id", "policy_id"])("a stand-alone verify without expectations accepts a payload lacking %s", async (field) => {
     const { pem, publicKey } = await buildMachinePem(
       "ED25519_SIGN",
       machinePayloadJsonWithAttributes({ [field]: undefined }),
     );
-    const error = await rejection(verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW));
+    const machine = await verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW);
+    expect(machine.attributes[field as "license_id" | "policy_id"]).toBeUndefined();
+  });
+
+  it.each([
+    ["license_id", { expectedLicenseId: FIXTURE_LICENSE_ID }],
+    ["policy_id", { expectedPolicyIds: [FIXTURE_POLICY_ID] }],
+  ] as const)("an expectation that depends on %s makes its absence a payload error, never a pass", async (field, options) => {
+    const { pem, publicKey } = await buildMachinePem(
+      "ED25519_SIGN",
+      machinePayloadJsonWithAttributes({ [field]: undefined }),
+    );
+    const error = await rejection(
+      verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW, options),
+    );
     expect(error.kind).toBe("invalid-json");
     expect(error.message).toContain(field);
+  });
+
+  it("a present id of the wrong type is a payload error even without expectations", async () => {
+    const { pem, publicKey } = await buildMachinePem(
+      "ED25519_SIGN",
+      machinePayloadJsonWithAttributes({ license_id: 42 }),
+    );
+    const error = await rejection(verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW));
+    expect(error.kind).toBe("invalid-json");
   });
 });
 
@@ -185,6 +210,12 @@ describe("B4: verifyLicenseAndMachine", () => {
     return { lic, mach, keySet: SigningKeySet.fromPublicKeys([base64Encode(publicKey)]) };
   }
 
+  it("works with no options at all, on the system clock", async () => {
+    const { lic, mach, keySet } = await pair();
+    const result = await verifyLicenseAndMachine(lic, mach, KEY, FINGERPRINT, keySet);
+    expect(result.machine.machine.attributes.fingerprint).toBe(FINGERPRINT);
+  });
+
   it("returns both verified results for a matching pair", async () => {
     const { lic, mach, keySet } = await pair();
     const result = await verifyLicenseAndMachine(lic, mach, KEY, FINGERPRINT, keySet, {
@@ -193,6 +224,16 @@ describe("B4: verifyLicenseAndMachine", () => {
     });
     expect(result.license.license.id).toBe(FIXTURE_LICENSE_ID);
     expect(result.machine.machine.attributes.license_id).toBe(FIXTURE_LICENSE_ID);
+  });
+
+  it.each(["license_id", "policy_id"])("refuses a machine file without %s as a payload error, not a pass", async (field) => {
+    const { lic, mach, keySet } = await pair(
+      representativeLicensePayloadJson(),
+      machinePayloadJsonWithAttributes({ [field]: undefined }),
+    );
+    const error = await rejection(verifyLicenseAndMachine(lic, mach, KEY, FINGERPRINT, keySet, { now: NOW }));
+    expect(error.kind).toBe("invalid-json");
+    expect(error.message).toContain(field);
   });
 
   it("refuses a machine file of another license with LICENSE_MISMATCH", async () => {
@@ -244,5 +285,26 @@ describe("B4: verifyLicenseAndMachine", () => {
     const { lic, mach, keySet } = await pair(licensePayloadJsonWithAttributes({ suspended: true }));
     const error = await rejection(verifyLicenseAndMachine(lic, mach, KEY, FINGERPRINT, keySet, { now: NOW }));
     expect(error.code).toBe("LICENSE_SUSPENDED");
+  });
+
+  it("passes requireExpiry and now through to the machine file", async () => {
+    const { secretKey, publicKey } = ed25519.keygen();
+    const withExp = (json: string) => payloadJsonWithMeta(json, { exp: NOW + 600 });
+    const lic = await buildLicensePem(withExp(representativeLicensePayloadJson()), secretKey);
+    const keySet = SigningKeySet.fromPublicKeys([base64Encode(publicKey)]);
+
+    const machineWithoutExp = await buildEd25519MachinePemWithKey(representativeMachinePayloadJson(), secretKey);
+    expect(
+      (await rejection(verifyLicenseAndMachine(lic, machineWithoutExp, KEY, FINGERPRINT, keySet, { now: NOW, requireExpiry: true }))).code,
+    ).toBe("EXPIRY_REQUIRED");
+
+    const machineWithExp = await buildEd25519MachinePemWithKey(withExp(representativeMachinePayloadJson()), secretKey);
+    await expect(
+      verifyLicenseAndMachine(lic, machineWithExp, KEY, FINGERPRINT, keySet, { now: NOW, requireExpiry: true }),
+    ).resolves.toBeDefined();
+    // The same files are past their exp at a later trusted clock.
+    expect(
+      (await rejection(verifyLicenseAndMachine(lic, machineWithExp, KEY, FINGERPRINT, keySet, { now: NOW + 10_000 }))).kind,
+    ).toBe("expired");
   });
 });

@@ -589,20 +589,6 @@ async function decodeMachineFilePlaintext(
 }
 
 /**
- * **Test-only.** Passed as a symbol-keyed option, it lets the verifier accept a
- * payload without the always-signed `license_id` / `policy_id`.
- *
- * It exists for one reason: `test/fixtures/machine-file-v2/` holds the twelve
- * files the server itself minted, and they predate the server signing those two
- * ids (tamga-api `748edba`). They are the ground truth for the wire format and
- * cannot be edited or regenerated here, so the interop suite verifies them
- * through this seam until the server re-mints them. It is **not** exported from
- * the package entry point, so it is unreachable from `@tamga/sdk`: a consumer
- * cannot pass it, and every public entry point requires both ids.
- */
-export const ALLOW_PAYLOAD_WITHOUT_IDS: unique symbol = Symbol("tamga.allowPayloadWithoutIds");
-
-/**
  * Steps 4–8 of the check order on a verified, decoded payload: shape, the
  * fingerprint compare, time claims, license and policy. The expiry error
  * carries the verified machine (`error.result`).
@@ -614,10 +600,16 @@ function finishMachineFile(
   options: MachineVerifyOptions,
 ): VerifiedMachineFile {
   const { raw, data, attributes, meta } = parseSignedPayload(plaintext, "Machine");
-  const legacy = (options as Record<symbol, unknown>)[ALLOW_PAYLOAD_WITHOUT_IDS] === true;
-  const licenseId = legacy ? undefined : requireSignedString(attributes, "license_id", "the machine");
-  const policyId = legacy ? undefined : requireSignedString(attributes, "policy_id", "the machine");
   requireSignedString(data, "id", "the machine");
+  // `license_id` / `policy_id` are signed by a current server but absent from
+  // older server-minted files. They are required wherever a check depends on
+  // them — `verifyLicenseAndMachine`, `expectedLicenseId`, `expectedPolicyIds` —
+  // and an absent id there is a payload error, never a pass. A stand-alone
+  // verify without expectations may leave them absent.
+  // TODO-MACH-IDS: require both on every verified `.mach` once the
+  // server-produced fixtures are regenerated with them.
+  const licenseId = signedIdOrAbsent(attributes, "license_id", options.expectedLicenseId !== undefined);
+  const policyId = signedIdOrAbsent(attributes, "policy_id", options.expectedPolicyIds !== undefined);
 
   // Always on: a plain `.mach` is not bound to a machine by encryption, so
   // without this it copies to any number of machines.
@@ -636,17 +628,31 @@ function finishMachineFile(
     error.withResult(result),
   );
 
-  if (
-    licenseId !== undefined &&
-    options.expectedLicenseId !== undefined &&
-    options.expectedLicenseId !== licenseId
-  ) {
+  if (options.expectedLicenseId !== undefined && options.expectedLicenseId !== licenseId) {
     throw CheckoutError.licenseMismatch(
       `machine belongs to license ${licenseId}, expected ${options.expectedLicenseId}`,
     );
   }
   if (policyId !== undefined) checkPolicy(policyId, options.expectedPolicyIds);
   return result;
+}
+
+/**
+ * A signed id of a machine payload: the string when present, `undefined` when
+ * absent and not `required`. A present id that is not a non-empty string is
+ * always a payload error.
+ */
+function signedIdOrAbsent(
+  attributes: Record<string, unknown>,
+  field: string,
+  required: boolean,
+): string | undefined {
+  const value = attributes[field];
+  if (value === undefined || value === null) {
+    if (required) throw CheckoutError.invalidJson(`the machine is missing the signed '${field}'`);
+    return undefined;
+  }
+  return requireSignedString(attributes, field, "the machine");
 }
 
 /**

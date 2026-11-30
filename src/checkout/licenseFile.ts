@@ -414,7 +414,7 @@ async function decodeLicenseFilePlaintext(
 
 /**
  * Steps 4–9 of the check order, on an already-verified, already-decoded
- * payload: shape, key compare, time claims, product/policy, license state,
+ * payload: shape, key compare, product/policy, time claims, license state,
  * entitlements. Steps 1–5 never expose the payload; the expiry and state
  * errors carry it (`error.result`) so an app with a grace period can catch
  * them and keep reading the signed limits.
@@ -450,13 +450,16 @@ function finishLicenseFile(
   const result: VerifiedLicenseFile = { license, claims, raw };
   const decorate = (error: CheckoutError): CheckoutError => error.withResult(result);
 
-  const clock = options.now ?? now;
-  checkTimeClaims(claims, clock, options.requireExpiry === true, decorate);
-
+  // Product and policy come BEFORE the time and state checks: an expired or
+  // suspended file of another product must be a PRODUCT_MISMATCH, never an
+  // error that hands the other product's license to a grace-period handler.
   if (options.expectedProductId !== undefined && options.expectedProductId !== productId) {
     throw CheckoutError.productMismatch(options.expectedProductId, productId);
   }
   checkPolicy(policyId, options.expectedPolicyIds);
+
+  const clock = options.now ?? now;
+  checkTimeClaims(claims, clock, options.requireExpiry === true, decorate);
 
   if (options.enforceLicenseState !== false) {
     enforceLicenseState(attributes, clock, decorate);

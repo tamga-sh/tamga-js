@@ -205,7 +205,64 @@ describe("B3: enforceLicenseState (default on)", () => {
   });
 });
 
+describe("B3: product and policy are checked before time and state", () => {
+  const OTHER_PRODUCT = { expectedProductId: "product-b" } as const;
+
+  it("an expired file of another product is PRODUCT_MISMATCH, not LICENSE_EXPIRED, and exposes nothing", async () => {
+    const payload = licensePayloadJsonWithAttributes({
+      expiry: new Date((NOW - 86400) * 1000).toISOString(),
+    });
+    const { pem, publicKey } = await pemFor(payload);
+    const error = await rejection(verifyAndDecryptLicenseFile(pem, publicKey, KEY, NOW, OTHER_PRODUCT));
+    expect(error.code).toBe("PRODUCT_MISMATCH");
+    expect(error.result).toBeUndefined();
+  });
+
+  it("a suspended file of another product is PRODUCT_MISMATCH, not LICENSE_SUSPENDED", async () => {
+    const { pem, publicKey } = await pemFor(licensePayloadJsonWithAttributes({ suspended: true }));
+    const error = await rejection(verifyAndDecryptLicenseFile(pem, publicKey, KEY, NOW, OTHER_PRODUCT));
+    expect(error.code).toBe("PRODUCT_MISMATCH");
+    expect(error.result).toBeUndefined();
+  });
+
+  it("a file past its signed exp, of another policy, is POLICY_MISMATCH, not the exp error", async () => {
+    const payload = payloadJsonWithMeta(representativeLicensePayloadJson(), { exp: NOW - 3600 });
+    const { pem, publicKey } = await pemFor(payload);
+    const error = await rejection(
+      verifyAndDecryptLicenseFile(pem, publicKey, KEY, NOW, { expectedPolicyIds: ["policy-x"] }),
+    );
+    expect(error.code).toBe("POLICY_MISMATCH");
+    expect(error.result).toBeUndefined();
+  });
+
+  it("an iat in the future on another product is PRODUCT_MISMATCH, not FILE_NOT_YET_VALID", async () => {
+    const { pem, publicKey } = await pemFor(representativeLicensePayloadJson());
+    const error = await rejection(
+      verifyAndDecryptLicenseFile(pem, publicKey, KEY, IAT - 600, OTHER_PRODUCT),
+    );
+    expect(error.code).toBe("PRODUCT_MISMATCH");
+  });
+
+  it("the expected product with an expired file still reaches the state error, carrying the file", async () => {
+    const payload = licensePayloadJsonWithAttributes({ suspended: true });
+    const { pem, publicKey } = await pemFor(payload);
+    const error = await rejection(
+      verifyAndDecryptLicenseFile(pem, publicKey, KEY, NOW, { expectedProductId: FIXTURE_PRODUCT_ID }),
+    );
+    expect(error.code).toBe("LICENSE_SUSPENDED");
+    expect(error.result?.raw).toBe(payload);
+  });
+});
+
 describe("B3: requiredEntitlements", () => {
+  it("is exact and case-sensitive: \"Pro\" required, \"pro\" signed is ENTITLEMENTS_MISSING", async () => {
+    const { pem, publicKey } = await pemFor(licensePayloadJsonWithAttributes({ entitlements: ["pro"] }));
+    const error = await rejection(
+      verifyAndDecryptLicenseFile(pem, publicKey, KEY, NOW, { requiredEntitlements: ["Pro"] }),
+    );
+    expect(error.code).toBe("ENTITLEMENTS_MISSING");
+  });
+
   it("passes when every code is held", async () => {
     const { pem, publicKey } = await pemFor(
       licensePayloadJsonWithAttributes({ entitlements: ["export", "pro"] }),

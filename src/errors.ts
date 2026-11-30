@@ -1026,11 +1026,19 @@ export class ProofError extends TamgaError {
     return new ProofError(`invalid v2 proof payload: ${detail}`, "invalid-payload");
   }
 
-  static mismatch(
-    kind: "account-mismatch" | "machine-mismatch" | "fingerprint-mismatch" | "license-mismatch" | "product-mismatch" | "dataset-mismatch",
-    what: string,
-  ): ProofError {
-    return new ProofError(`proof ${what} does not match the expected value`, kind);
+  /** `PROOF_MISMATCH`: the account, machine, fingerprint or dataset is not the expected one. */
+  static mismatch(what: "account" | "machine" | "fingerprint" | "dataset"): ProofError {
+    return new ProofError(`proof ${what} does not match the expected value`, "proof-mismatch");
+  }
+
+  /** `LICENSE_MISMATCH`: the proof is about another license. */
+  static licenseMismatch(): ProofError {
+    return new ProofError("proof license does not match the expected value", "license-mismatch");
+  }
+
+  /** `PRODUCT_MISMATCH`: the proof's license belongs to another product. */
+  static productMismatch(): ProofError {
+    return new ProofError("proof product does not match the expected value", "product-mismatch");
   }
 
   static licenseSuspended(): ProofError {
@@ -1056,12 +1064,9 @@ export type ProofErrorKind =
   | "verification-failed"
   | "signature-invalid"
   | "invalid-payload"
-  | "account-mismatch"
-  | "machine-mismatch"
-  | "fingerprint-mismatch"
+  | "proof-mismatch"
   | "license-mismatch"
   | "product-mismatch"
-  | "dataset-mismatch"
   | "license-suspended"
   | "proof-not-yet-valid"
   | "proof-too-old";
@@ -1069,9 +1074,9 @@ export type ProofErrorKind =
 /** The cross-SDK names of the v2 proof checks. */
 export type ProofErrorCode =
   | "SIGNATURE_INVALID"
+  | "PROOF_MISMATCH"
   | "PRODUCT_MISMATCH"
   | "LICENSE_MISMATCH"
-  | "FINGERPRINT_MISMATCH"
   | "LICENSE_SUSPENDED"
   | "PROOF_NOT_YET_VALID"
   | "PROOF_TOO_OLD";
@@ -1080,7 +1085,7 @@ const PROOF_ERROR_CODES: Partial<Record<ProofErrorKind, ProofErrorCode>> = {
   "signature-invalid": "SIGNATURE_INVALID",
   "product-mismatch": "PRODUCT_MISMATCH",
   "license-mismatch": "LICENSE_MISMATCH",
-  "fingerprint-mismatch": "FINGERPRINT_MISMATCH",
+  "proof-mismatch": "PROOF_MISMATCH",
   "license-suspended": "LICENSE_SUSPENDED",
   "proof-not-yet-valid": "PROOF_NOT_YET_VALID",
   "proof-too-old": "PROOF_TOO_OLD",
@@ -1139,6 +1144,11 @@ export class ActivationRollbackError extends TamgaError {
       }`,
     );
     this.name = "ActivationRollbackError";
+  }
+
+  /** The cross-SDK error code. */
+  get code(): "ACTIVATION_ROLLBACK_FAILED" {
+    return "ACTIVATION_ROLLBACK_FAILED";
   }
 }
 

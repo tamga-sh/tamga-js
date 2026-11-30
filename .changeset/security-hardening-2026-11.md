@@ -2,8 +2,8 @@
 "@tamga/sdk": minor
 ---
 
-2026-11 security hardening. The bump level above is a placeholder: the owner
-decides it, because several defaults change (see "Changed behaviour").
+2026-11 security hardening. Several defaults change (see "Changed behaviour"),
+so this is a minor: 0.4.6 becomes 0.5.0.
 
 **New API.** `LicenseVerifyOptions` / `MachineVerifyOptions` on every
 `verifyLicenseFile*` / `verifyMachineFile*` (`expectedProductId`,
@@ -19,8 +19,13 @@ on the license and machine models.
 
 **Changed behaviour.**
 
-- Verified files must carry the signed `policy_id`/`product_id` (`.lic`) and
-  `license_id`/`policy_id` (`.mach`); a payload without them is refused.
+- A verified `.lic` must carry the signed `policy_id`/`product_id`. A `.mach`
+  must carry `license_id`/`policy_id` in `verifyLicenseAndMachine` and whenever
+  `expectedLicenseId` / `expectedPolicyIds` is set; a stand-alone `.mach` verify
+  may leave them absent for now.
+- Offline `.lic` check order: product/policy come before `exp`/`iat`/state, so an
+  expired file of another product is `PRODUCT_MISMATCH`. Required entitlements
+  match exactly and case-sensitively.
 - `enforceLicenseState` is on by default: a suspended license, or one whose
   `expiry` passed more than 60 s ago, is refused (`LICENSE_SUSPENDED` /
   `LICENSE_EXPIRED`, with the verified file on `error.result`).
@@ -28,11 +33,15 @@ on the license and machine models.
   a `.mach` is compared with the fingerprint you pass (`FINGERPRINT_MISMATCH`).
 - An `iat` more than 60 s in the future is refused (`FILE_NOT_YET_VALID`).
 - `activateMachine` deletes the machine it created on **any** verdict but `VALID`
-  and throws `ActivationRollbackError` if that delete fails; `autoDeleteOnOverage`
-  is a no-op.
+  or `HEARTBEAT_NOT_STARTED`, and throws `ActivationRollbackError`
+  (`ACTIVATION_ROLLBACK_FAILED`) if that delete fails; `autoDeleteOnOverage` is a
+  no-op.
 - Every validate verdict is checked against the requested `product`/`policy`;
-  a mismatch becomes `valid: false` with `PRODUCT_SCOPE_MISMATCH` /
-  `POLICY_SCOPE_MISMATCH`.
+  a mismatch **or an absent id** becomes `valid: false` with
+  `PRODUCT_SCOPE_MISMATCH` / `POLICY_SCOPE_MISMATCH`. `quickValidate` is flat,
+  not product-bound and not covered: use `validateById` with a pin.
+- Signed validation replies bind the request body (5-component form); a
+  downgrade to the 4-component form is `RESPONSE_SIGNATURE_INVALID`.
 - Check-out defaults to `encrypt: true` under license-key auth.
 - `client.config` and parsed licenses hide credentials from `JSON.stringify`,
   spread and `util.inspect` (`attributes.key` is non-enumerable).

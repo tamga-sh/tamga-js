@@ -683,6 +683,7 @@ function verifySignedResponse(
   nonce: string | undefined,
   response: Response,
   bytes: Uint8Array,
+  requestBody: string | undefined,
 ): void {
   if (nonce === undefined || config.responseSigning === undefined || !response.ok) return;
   verifyResponseSignature(
@@ -693,6 +694,7 @@ function verifySignedResponse(
       method: opts.method,
       pathname: url.pathname,
       nonce,
+      requestBody: requestBody === undefined ? undefined : new TextEncoder().encode(requestBody),
     },
     config.responseSigning,
   );
@@ -737,13 +739,12 @@ export async function sendJsonApiWithMeta<T, M>(
   const url = buildUrl(config, opts.path, opts.query);
   const nonce = await responseNonce(config, opts);
   const headers = buildHeaders(config, "application/vnd.api+json", nonce);
-  const { response, text, bytes } = await doFetch(
-    url,
-    buildInit(opts.method, headers, opts.body),
-    config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-  );
+  // Serialised once: these exact bytes are hashed for the signature check and
+  // sent. Nothing here compresses or re-encodes them afterwards.
+  const init = buildInit(opts.method, headers, opts.body);
+  const { response, text, bytes } = await doFetch(url, init, config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const responseInfo = extractResponseInfo(response.headers);
-  verifySignedResponse(config, opts, url, nonce, response, bytes);
+  verifySignedResponse(config, opts, url, nonce, response, bytes, init.body as string | undefined);
   const body = parseJsonText(text);
   if (!response.ok) {
     throw apiErrorFromResponseBody(response.status, body);
@@ -821,7 +822,7 @@ export async function sendFlat<T>(
     config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
   );
   const responseInfo = extractResponseInfo(response.headers);
-  verifySignedResponse(config, opts, url, nonce, response, bytes);
+  verifySignedResponse(config, opts, url, nonce, response, bytes, undefined);
   const body = parseJsonText(text);
   if (!response.ok) {
     throw apiErrorFromResponseBody(response.status, body);

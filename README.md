@@ -305,9 +305,15 @@ try {
 
 Beyond the signature, a verified `.lic` is checked in this order: encryption
 requirement, decryption, payload shape (`policy_id`/`product_id` must be
-signed), the key of a plain file against yours (`LICENSE_KEY_MISMATCH`), `exp`
-and `iat` (`FILE_NOT_YET_VALID` for an `iat` in the future — the signal of a
-rolled-back clock), product and policy, the license's own state, entitlements.
+signed), the key of a plain file against yours (`LICENSE_KEY_MISMATCH`), product
+and policy (`PRODUCT_MISMATCH` / `POLICY_MISMATCH`), `exp` and `iat`
+(`FILE_NOT_YET_VALID` for an `iat` in the future — the signal of a rolled-back
+clock), the license's own state, entitlements. Product and policy come first on
+purpose: an expired or suspended file of another product is a
+`PRODUCT_MISMATCH` that exposes nothing, never a `LICENSE_EXPIRED` whose
+`error.result` would hand the other product's license to a grace-period
+handler. Required entitlement codes are matched **exactly and case-sensitively**
+against the signed list (`"Pro"` is not `"pro"`), unlike the online scope.
 `enforceLicenseState` is **on by default**: a suspended license, or one whose
 `expiry` passed more than 60 s ago, is refused with `LICENSE_SUSPENDED` /
 `LICENSE_EXPIRED`. Pass `enforceLicenseState: false` — or catch the error and
@@ -471,8 +477,11 @@ version is [`docs/examples/secure-integration.ts`](./docs/examples/secure-integr
 2. **Verify the pair with `verifyLicenseAndMachine`**, with `expectedProductId`,
    `requireEncrypted: true`, `requireExpiry: true` and a trusted clock.
 3. **Pin the client to your product** with `productId` (or `scope.product` per
-   call). A validate-key reply for another product then comes back
-   `PRODUCT_SCOPE_MISMATCH`, even from a server that ignores scopes.
+   call). A validate-key reply for another product — or one that names no
+   product at all — then comes back `PRODUCT_SCOPE_MISMATCH`, even from a server
+   that ignores scopes. Use `validateByKey` / `validateById`, **never
+   `quickValidate`**: its reply is flat with no license, so it is not
+   product-bound and the assertion cannot run on it.
 4. **Require signed validation responses**: `responseSigning: { keySet, require: true }`.
 5. **Gate entitlements only on the signed `entitlements` list** (or signed
    `metadata`) — never on `included`, which is unsigned. A file without the list
@@ -561,10 +570,14 @@ console.log(`Proof OK, issued at ${proof.payload.iat}`);
 Defaults worth knowing: `enforceLicenseState` is on (a suspended or expired
 license is refused, with the verified file on `error.result` for a grace
 period); a plain `.mach` is compared with your fingerprint; `activateMachine`
-deletes the machine it just created on any verdict but `VALID` and throws
-`ActivationRollbackError` if that delete fails; checkout files are encrypted by
-default under license-key auth. `quickValidate` returns no license, so it cannot
-be product-pinned — use `validateById` when the product matters.
+deletes the machine it just created on any verdict but `VALID` (and but
+`HEARTBEAT_NOT_STARTED`, which a fresh machine reports on every activation under
+a heartbeat policy, so the machine is kept) and throws `ActivationRollbackError`
+(`ACTIVATION_ROLLBACK_FAILED`) if that delete fails; checkout files are encrypted by
+default under license-key auth. `quickValidate` is not product-bound — use `validateById` when the product
+matters. A plain `.mach` verified stand-alone may lack `license_id`/`policy_id`
+(older servers); `verifyLicenseAndMachine`, `expectedLicenseId` and
+`expectedPolicyIds` require them.
 
 ## Fingerprint canonicalisation
 

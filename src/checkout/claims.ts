@@ -164,7 +164,8 @@ export function parseSignedPayload(
   try {
     payload = JSON.parse(raw);
   } catch (error) {
-    throw CheckoutError.invalidJson(error instanceof Error ? error.message : String(error));
+    // `JSON.parse` only ever throws a `SyntaxError`.
+    throw CheckoutError.invalidJson((error as Error).message);
   }
   if (typeof payload !== "object" || payload === null || !("data" in payload)) {
     throw CheckoutError.invalidJson(`expected {"data": <${dataName}>}`);
