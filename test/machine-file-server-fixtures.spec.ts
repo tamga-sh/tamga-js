@@ -23,7 +23,16 @@
 
 import { describe, expect, it } from "vitest";
 
-import { parseMachineFile, verifyAndDecryptMachineFile, verifyMachineFileWithClaims } from "../src/checkout/machineFile.js";
+import {
+  ALLOW_PAYLOAD_WITHOUT_IDS,
+  parseMachineFile,
+  verifyAndDecryptMachineFile as verifyAndDecryptStrict,
+  verifyMachineFileWithClaims as verifyClaimsStrict,
+  type MachineVerifyOptions,
+} from "../src/checkout/machineFile.js";
+import type { LicenseFileClaims } from "../src/checkout/licenseFile.js";
+import type { Machine } from "../src/models/machine.js";
+import type { LicenseScheme } from "../src/models/policy.js";
 import {
   keyMaterialFor,
   loadMachineFixtureManifest,
@@ -36,13 +45,41 @@ import {
 } from "./helpers/machineFileFixtures.js";
 
 /**
- * A reference clock before any fixture was issued, for the cases that care
- * about the signature rather than the expiry: `0 - 60 > exp` is false for every
- * positive `exp`, so nothing has expired at the Unix epoch.
+ * The instant every fixture was issued (their shared `iat`). A reference clock
+ * of 0 no longer works: the always-on `iat` sanity check refuses a file issued
+ * in the future, which is exactly what a clock rolled back looks like. At this
+ * instant the valid fixtures are inside their ttl and the expired ones (whose
+ * `exp` is `iat - 3600`) are expired.
  */
-const BEFORE_ANY_FIXTURE_WAS_ISSUED = 0;
+const BEFORE_ANY_FIXTURE_WAS_ISSUED = 1_787_279_069;
 
 const FIXTURES = loadMachineFixtureManifest();
+
+/**
+ * These twelve files were minted before the server signed `license_id` and
+ * `policy_id` into a machine payload, and every public entry point now requires
+ * both (see {@link ALLOW_PAYLOAD_WITHOUT_IDS}). They are verified through that
+ * test-only seam so the interop coverage they exist for — alg grammar, the
+ * dot-separated `enc`, the four signature schemes, HKDF, expiry — is kept; the
+ * strict public behaviour on the same bytes is asserted separately below. Once
+ * the server re-mints them with the ids, delete the seam and these two wrappers.
+ */
+const PRE_IDS_PAYLOAD = { [ALLOW_PAYLOAD_WITHOUT_IDS]: true } as unknown as MachineVerifyOptions;
+type KeyMaterial = Parameters<typeof verifyAndDecryptStrict>[3];
+const verifyAndDecryptMachineFile = (
+  pem: string,
+  scheme: LicenseScheme,
+  publicKey: Uint8Array,
+  keyMaterial?: KeyMaterial,
+  now?: number,
+) => verifyAndDecryptStrict(pem, scheme, publicKey, keyMaterial, now, PRE_IDS_PAYLOAD);
+const verifyMachineFileWithClaims = (
+  pem: string,
+  scheme: LicenseScheme,
+  publicKey: Uint8Array,
+  keyMaterial?: KeyMaterial,
+  now?: number,
+) => verifyClaimsStrict(pem, scheme, publicKey, keyMaterial, now, PRE_IDS_PAYLOAD);
 
 it("loads the whole server-produced fixture set", () => {
   // Guards against a silently truncated copy: a manifest-driven suite that
@@ -69,26 +106,52 @@ describe.each(FIXTURES)("%s", (_name, entry) => {
     expect(cert.enc.includes(".")).toBe(entry.encrypted);
   });
 
-  it("verifies, decrypts and yields the machine resource", async () => {
-    const machine = await verifyAndDecryptMachineFile(
+  it("is refused by the strict public entry point for lacking the signed ids, after the signature and decryption pass", async () => {
+    // Pins the contract on real server bytes: a verified payload must carry
+    // `license_id` and `policy_id`. Reaching this error proves the signature and
+    // (for encrypted files) the decryption already succeeded.
+    await expect(
+      verifyAndDecryptStrict(
+        pem(),
+        scheme,
+        publicKey(),
+        keyMaterialFor(entry),
+        BEFORE_ANY_FIXTURE_WAS_ISSUED,
+      ),
+    ).rejects.toMatchObject({ kind: "invalid-json", message: expect.stringContaining("license_id") });
+  });
+
+  /**
+   * The verified result: returned for a valid fixture, and carried on the
+   * `expired` error for an expired one (an authentic file that ran out still
+   * hands its signed contents to a caller with a grace period).
+   */
+  const verifiedResult = async () => {
+    const attempt = verifyMachineFileWithClaims(
       pem(),
       scheme,
       publicKey(),
       keyMaterialFor(entry),
       BEFORE_ANY_FIXTURE_WAS_ISSUED,
     );
+    if (!entry.expired) return attempt;
+    const error = (await attempt.catch((e: unknown) => e)) as {
+      kind?: string;
+      result?: { machine: Machine; claims: LicenseFileClaims };
+    };
+    expect(error.kind).toBe("expired");
+    expect(error.result).toBeDefined();
+    return error.result as { machine: Machine; claims: LicenseFileClaims };
+  };
+
+  it("verifies, decrypts and yields the machine resource", async () => {
+    const { machine } = await verifiedResult();
     expect(machine.type).toBe("machines");
     expect(machine.attributes.fingerprint).toBe(entry.fingerprint);
   });
 
   it("exposes the signed claims, including the key id the manifest records", async () => {
-    const { claims } = await verifyMachineFileWithClaims(
-      pem(),
-      scheme,
-      publicKey(),
-      keyMaterialFor(entry),
-      BEFORE_ANY_FIXTURE_WAS_ISSUED,
-    );
+    const { claims } = await verifiedResult();
     expect(claims.kid).toBe(entry.kid);
     expect(claims.jti).toBeTruthy();
     expect(typeof claims.iat).toBe("number");

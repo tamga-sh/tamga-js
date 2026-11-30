@@ -16,6 +16,9 @@ const client = new TamgaClient({
   accountId: process.env.TAMGA_ACCOUNT_ID ?? "your-account-id",
   baseUrl: process.env.TAMGA_BASE_URL ?? "https://api.tamga.sh",
   auth: { kind: "license", key: process.env.TAMGA_LICENSE_KEY ?? "YOUR-LICENSE-KEY" },
+  // One account serves all your products: pin this client to yours, so a
+  // license of another product is reported as PRODUCT_SCOPE_MISMATCH.
+  productId: process.env.TAMGA_PRODUCT_ID ?? "your-product-id",
 });
 
 const { license, meta } = await client.validateByKey(

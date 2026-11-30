@@ -268,6 +268,20 @@ export class LicenseNotEncryptedError extends TamgaApiErrorException {
 }
 
 /**
+ * `422 ENCRYPTION_REQUIRED` — a plain (`encrypt=false`) check-out was refused
+ * because the caller is a license-key credential or the policy has
+ * `encrypted = true`. Retry with `encrypt: true`; vendor tokens may still ask
+ * for plain files.
+ */
+export class EncryptionRequiredError extends TamgaApiErrorException {
+  static readonly CODE = "ENCRYPTION_REQUIRED";
+  constructor(apiError: TamgaApiError) {
+    super(apiError, `encryption required: ${apiError.detail}`);
+    this.name = "EncryptionRequiredError";
+  }
+}
+
+/**
  * `422 LICENSE_KEY_MISSING` — the server rejected an `encrypt: true`
  * machine checkout because the machine's license has no `key` set.
  * Distinct API error code from `LICENSE_NOT_ENCRYPTED` despite the similar
@@ -411,8 +425,9 @@ export class TooManyProcessesError extends TamgaApiErrorException {
 }
 
 /**
- * `401 LICENSE_SUSPENDED` — the license authenticated, but is suspended, so
- * the credential itself is rejected at the auth gate. Distinct from a
+ * `LICENSE_SUSPENDED` — the license is suspended. Raised as `401` when the
+ * credential itself is rejected at the auth gate, and as `422` by license
+ * check-out, machine check-out and offline-proof generation. Distinct from a
  * `SUSPENDED` {@link import("./models/validation.js").ValidationCode}, which
  * comes back on a *successful* 200 validate call.
  */
@@ -425,8 +440,10 @@ export class LicenseSuspendedError extends TamgaApiErrorException {
 }
 
 /**
- * `401 LICENSE_EXPIRED` — the license authenticated, but has expired and its
- * policy's `expiration_strategy` is `"REVOKE_ACCESS"`. Under
+ * `LICENSE_EXPIRED` — the license has expired and its policy's
+ * `expiration_strategy` is `"REVOKE_ACCESS"`. Raised as `401` at the auth gate
+ * and as `422` by license check-out, machine check-out and offline-proof
+ * generation. Under
  * `"MAINTAIN_ACCESS"` / `"ALLOW_ACCESS"` / `"RESTRICT_ACCESS"` an expired
  * license still authenticates and the expiry surfaces as an `EXPIRED`
  * validation code instead — see
@@ -529,6 +546,8 @@ export function errorFromApiError(apiError: TamgaApiError): TamgaApiErrorExcepti
       return new TtlInvalidError(apiError);
     case LicenseNotEncryptedError.CODE:
       return new LicenseNotEncryptedError(apiError);
+    case EncryptionRequiredError.CODE:
+      return new EncryptionRequiredError(apiError);
     case LicenseKeyMissingError.CODE:
       return new LicenseKeyMissingError(apiError);
     case SchemeNotSupportedError.CODE:
@@ -619,6 +638,61 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Every {@link CheckoutError.kind}. */
+export type CheckoutErrorKind =
+  | "malformed-pem"
+  | "invalid-base64"
+  | "invalid-json"
+  | "unsupported-algorithm"
+  | "license-key-missing"
+  | "fingerprint-missing"
+  | "scheme-not-supported"
+  | "ttl-out-of-range"
+  | "expired"
+  | "crypto"
+  | "product-mismatch"
+  | "policy-mismatch"
+  | "license-mismatch"
+  | "fingerprint-mismatch"
+  | "license-key-mismatch"
+  | "encryption-required"
+  | "expiry-required"
+  | "file-not-yet-valid"
+  | "license-suspended"
+  | "license-expired"
+  | "entitlements-missing"
+  | "entitlements-unavailable";
+
+/** The cross-SDK names of the client-side file checks. */
+export type CheckoutErrorCode =
+  | "PRODUCT_MISMATCH"
+  | "POLICY_MISMATCH"
+  | "LICENSE_MISMATCH"
+  | "FINGERPRINT_MISMATCH"
+  | "LICENSE_KEY_MISMATCH"
+  | "ENCRYPTION_REQUIRED"
+  | "EXPIRY_REQUIRED"
+  | "FILE_NOT_YET_VALID"
+  | "LICENSE_SUSPENDED"
+  | "LICENSE_EXPIRED"
+  | "ENTITLEMENTS_MISSING"
+  | "ENTITLEMENTS_UNAVAILABLE";
+
+const CHECKOUT_ERROR_CODES: Partial<Record<CheckoutErrorKind, CheckoutErrorCode>> = {
+  "product-mismatch": "PRODUCT_MISMATCH",
+  "policy-mismatch": "POLICY_MISMATCH",
+  "license-mismatch": "LICENSE_MISMATCH",
+  "fingerprint-mismatch": "FINGERPRINT_MISMATCH",
+  "license-key-mismatch": "LICENSE_KEY_MISMATCH",
+  "encryption-required": "ENCRYPTION_REQUIRED",
+  "expiry-required": "EXPIRY_REQUIRED",
+  "file-not-yet-valid": "FILE_NOT_YET_VALID",
+  "license-suspended": "LICENSE_SUSPENDED",
+  "license-expired": "LICENSE_EXPIRED",
+  "entitlements-missing": "ENTITLEMENTS_MISSING",
+  "entitlements-unavailable": "ENTITLEMENTS_UNAVAILABLE",
+};
+
 /**
  * A `.lic`/`.mach` offline checkout file failed to parse or verify. See
  * `src/checkout/licenseFile.ts`/`src/checkout/machineFile.ts`'s module doc
@@ -627,19 +701,23 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * Ground-truthed against `tamga-rust`'s `CheckoutError` enum.
  */
 export class CheckoutError extends TamgaError {
+  /**
+   * What the verified file said, for the errors raised **after** the signature
+   * and payload shape were established: the file's signed `exp` having passed,
+   * and the licence-state errors (`license-expired`, `license-suspended`) —
+   * plus the policy, product, entitlement and iat checks that follow them.
+   *
+   * An application with a grace period catches the error and keeps reading the
+   * signed limits from here. `undefined` on every error that fires before the
+   * payload is trusted (signature, decryption, shape, key compare): those never
+   * expose the payload. `license` is the licence for a `.lic` and the machine
+   * for a `.mach`.
+   */
+  result?: { license?: unknown; machine?: unknown; claims: unknown; raw: string };
+
   constructor(
     message: string,
-    readonly kind:
-      | "malformed-pem"
-      | "invalid-base64"
-      | "invalid-json"
-      | "unsupported-algorithm"
-      | "license-key-missing"
-      | "fingerprint-missing"
-      | "scheme-not-supported"
-      | "ttl-out-of-range"
-      | "expired"
-      | "crypto",
+    readonly kind: CheckoutErrorKind,
     /**
      * For `kind === "crypto"` only — which check failed. Added in 0.4.4 as an
      * optional property so the `kind` union stays closed for exhaustive
@@ -671,6 +749,93 @@ export class CheckoutError extends TamgaError {
   ) {
     super(message);
     this.name = "CheckoutError";
+  }
+
+  /**
+   * The cross-SDK error code for the kinds the 2026-11 contract names, or
+   * `undefined` for the older kinds. Match on this (or `kind`), never on the
+   * message.
+   */
+  get code(): CheckoutErrorCode | undefined {
+    return CHECKOUT_ERROR_CODES[this.kind];
+  }
+
+  /** Attaches the verified result and returns this error, for `throw`. */
+  withResult(result: NonNullable<CheckoutError["result"]>): this {
+    this.result = result;
+    return this;
+  }
+
+  static productMismatch(expected: string, actual: string): CheckoutError {
+    return new CheckoutError(
+      `file belongs to product ${actual}, expected ${expected}`,
+      "product-mismatch",
+    );
+  }
+
+  static policyMismatch(detail: string): CheckoutError {
+    return new CheckoutError(`policy mismatch: ${detail}`, "policy-mismatch");
+  }
+
+  static licenseMismatch(detail: string): CheckoutError {
+    return new CheckoutError(`license mismatch: ${detail}`, "license-mismatch");
+  }
+
+  static fingerprintMismatch(): CheckoutError {
+    return new CheckoutError(
+      "the machine file was issued for a different fingerprint",
+      "fingerprint-mismatch",
+    );
+  }
+
+  static licenseKeyMismatch(): CheckoutError {
+    return new CheckoutError(
+      "the license key does not match the key inside the license file",
+      "license-key-mismatch",
+    );
+  }
+
+  static encryptionRequired(): CheckoutError {
+    return new CheckoutError(
+      "the file is not encrypted, but encryption is required",
+      "encryption-required",
+    );
+  }
+
+  static expiryRequired(): CheckoutError {
+    return new CheckoutError(
+      "the file carries no signed expiry (meta.exp), but one is required",
+      "expiry-required",
+    );
+  }
+
+  static fileNotYetValid(iat: number): CheckoutError {
+    return new CheckoutError(
+      `file was issued in the future (iat ${iat}); the system clock may have been rolled back`,
+      "file-not-yet-valid",
+    );
+  }
+
+  static licenseSuspended(): CheckoutError {
+    return new CheckoutError("license is suspended", "license-suspended");
+  }
+
+  static licenseExpired(expiry: string): CheckoutError {
+    return new CheckoutError(`license expired at ${expiry}`, "license-expired");
+  }
+
+  static entitlementsMissing(missing: readonly string[]): CheckoutError {
+    return new CheckoutError(
+      `license lacks required entitlements: ${missing.join(", ")}`,
+      "entitlements-missing",
+    );
+  }
+
+  static entitlementsUnavailable(): CheckoutError {
+    return new CheckoutError(
+      "the file carries no signed entitlements list, so required entitlements cannot be checked",
+      "entitlements-unavailable",
+    );
   }
 
   static malformedPem(): CheckoutError {
@@ -746,8 +911,9 @@ export class CheckoutError extends TamgaError {
  * sends a paying customer with an authentic file down the tampering path and
  * sends support to the wrong place. These are different incidents:
  *
- * - `"unknown-key-id"` → refresh the key set (or ship an application update
- *   carrying the new key) and retry. Do **not** accuse the file.
+ * - `"unknown-key-id"` → ship an application update carrying the new key (a
+ *   vendor backend may refetch its key set) and retry. Do **not** accuse the
+ *   file. An installed application never fetches keys at runtime to fix this.
  * - `"no-published-signing-key"` → the account published no Ed25519 key at all,
  *   so the server signed with the empty string. No client-side action fixes
  *   this; it is an account-configuration problem. See
@@ -788,7 +954,7 @@ export class SigningKeyError extends TamgaError {
    */
   static unknownKeyId(keyId: string): SigningKeyError {
     return new SigningKeyError(
-      `no signing key for kid "${keyId}" in the supplied key set — the account may have rotated its signing key since this file was issued; fetch the key set again`,
+      `no signing key for kid "${keyId}" in the supplied key set — the account may have rotated its signing key since this file was issued; an application update carrying the new public key is needed`,
       "unknown-key-id",
       keyId,
     );
@@ -813,16 +979,24 @@ export class SigningKeyError extends TamgaError {
 }
 
 /**
- * Failures while parsing or verifying a machine offline proof string
- * (`"v1x0.<base64 signature>"`) — see `src/proof.ts`'s module doc comment.
+ * Failures while parsing or verifying a machine offline proof — the legacy
+ * `"v1x0.<base64 signature>"` string (see `src/proof.ts`) and the v2 proof
+ * `"v2.<payload>.<signature>"`.
+ *
+ * The v2 kinds carry a cross-SDK {@link ProofError.code}.
  */
 export class ProofError extends TamgaError {
   constructor(
     message: string,
-    readonly kind: "malformed-proof" | "invalid-base64" | "verification-failed",
+    readonly kind: ProofErrorKind,
   ) {
     super(message);
     this.name = "ProofError";
+  }
+
+  /** The cross-SDK error code, or `undefined` for the v1 kinds. */
+  get code(): ProofErrorCode | undefined {
+    return PROOF_ERROR_CODES[this.kind];
   }
 
   static malformedProof(): ProofError {
@@ -835,6 +1009,136 @@ export class ProofError extends TamgaError {
 
   static verificationFailed(): ProofError {
     return new ProofError("signature verification failed", "verification-failed");
+  }
+
+  static malformedProofV2(detail: string): ProofError {
+    return new ProofError(`malformed v2 proof: ${detail}`, "malformed-proof");
+  }
+
+  static signatureInvalid(): ProofError {
+    return new ProofError(
+      "proof signature does not verify against any key in the key set",
+      "signature-invalid",
+    );
+  }
+
+  static invalidPayload(detail: string): ProofError {
+    return new ProofError(`invalid v2 proof payload: ${detail}`, "invalid-payload");
+  }
+
+  static mismatch(
+    kind: "account-mismatch" | "machine-mismatch" | "fingerprint-mismatch" | "license-mismatch" | "product-mismatch" | "dataset-mismatch",
+    what: string,
+  ): ProofError {
+    return new ProofError(`proof ${what} does not match the expected value`, kind);
+  }
+
+  static licenseSuspended(): ProofError {
+    return new ProofError("the proof's license is suspended", "license-suspended");
+  }
+
+  static notYetValid(iat: number): ProofError {
+    return new ProofError(
+      `proof was issued in the future (iat ${iat}); the system clock may have been rolled back`,
+      "proof-not-yet-valid",
+    );
+  }
+
+  static tooOld(iat: number, maxAge: number): ProofError {
+    return new ProofError(`proof issued at ${iat} is older than the allowed ${maxAge}s`, "proof-too-old");
+  }
+}
+
+/** Every {@link ProofError.kind}. */
+export type ProofErrorKind =
+  | "malformed-proof"
+  | "invalid-base64"
+  | "verification-failed"
+  | "signature-invalid"
+  | "invalid-payload"
+  | "account-mismatch"
+  | "machine-mismatch"
+  | "fingerprint-mismatch"
+  | "license-mismatch"
+  | "product-mismatch"
+  | "dataset-mismatch"
+  | "license-suspended"
+  | "proof-not-yet-valid"
+  | "proof-too-old";
+
+/** The cross-SDK names of the v2 proof checks. */
+export type ProofErrorCode =
+  | "SIGNATURE_INVALID"
+  | "PRODUCT_MISMATCH"
+  | "LICENSE_MISMATCH"
+  | "FINGERPRINT_MISMATCH"
+  | "LICENSE_SUSPENDED"
+  | "PROOF_NOT_YET_VALID"
+  | "PROOF_TOO_OLD";
+
+const PROOF_ERROR_CODES: Partial<Record<ProofErrorKind, ProofErrorCode>> = {
+  "signature-invalid": "SIGNATURE_INVALID",
+  "product-mismatch": "PRODUCT_MISMATCH",
+  "license-mismatch": "LICENSE_MISMATCH",
+  "fingerprint-mismatch": "FINGERPRINT_MISMATCH",
+  "license-suspended": "LICENSE_SUSPENDED",
+  "proof-not-yet-valid": "PROOF_NOT_YET_VALID",
+  "proof-too-old": "PROOF_TOO_OLD",
+};
+
+/**
+ * A signed validation response failed verification, or was required to be
+ * signed and was not (`responseSigning` on {@link import("./client.js").TamgaClientConfig}).
+ *
+ * Never act on the body of a call that raised this: the verdict it carried is
+ * unauthenticated.
+ */
+export class ResponseSignatureError extends TamgaError {
+  constructor(
+    message: string,
+    readonly kind: "invalid" | "missing",
+  ) {
+    super(message);
+    this.name = "ResponseSignatureError";
+  }
+
+  get code(): "RESPONSE_SIGNATURE_INVALID" | "RESPONSE_SIGNATURE_MISSING" {
+    return this.kind === "invalid" ? "RESPONSE_SIGNATURE_INVALID" : "RESPONSE_SIGNATURE_MISSING";
+  }
+
+  static invalid(reason: string): ResponseSignatureError {
+    return new ResponseSignatureError(`response signature invalid: ${reason}`, "invalid");
+  }
+
+  static missing(): ResponseSignatureError {
+    return new ResponseSignatureError(
+      "the response carries no signature, but responseSigning.require is set",
+      "missing",
+    );
+  }
+}
+
+/**
+ * `activateMachine` created a machine, the validation that followed did not
+ * come back `VALID`, and deleting the new machine **also failed**, so a seat
+ * is leaked.
+ *
+ * Carries both failures: {@link verdict} is what validation said, and
+ * {@link rollbackError} is why the delete failed. `machineId` names the
+ * machine to delete by hand.
+ */
+export class ActivationRollbackError extends TamgaError {
+  constructor(
+    readonly machineId: string,
+    readonly verdict: { code: string; detail: string },
+    readonly rollbackError: unknown,
+  ) {
+    super(
+      `activation did not validate (${verdict.code}: ${verdict.detail}) and rolling back machine ${machineId} failed: ${
+        rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+      }`,
+    );
+    this.name = "ActivationRollbackError";
   }
 }
 

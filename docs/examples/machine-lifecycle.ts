@@ -38,15 +38,15 @@ const licenseId = process.env.TAMGA_LICENSE_ID ?? "00000000-0000-0000-0000-00000
 const fingerprint = process.env.TAMGA_MACHINE_FINGERPRINT ?? "fp-abc123";
 
 // Idempotent: run this twice and you get the same machine both times.
-// Arguments in order: licenseId, fingerprint, create attributes, validate
-// scope, autoDeleteOnOverage, reuseExistingMachine.
+// Arguments in order: licenseId, fingerprint, create attributes, then an options
+// object. Any verdict but VALID deletes the machine this call just created, so
+// a refused activation never leaks a seat (a failed delete throws
+// ActivationRollbackError instead of being swallowed).
 const result = await client.activateMachine(
   licenseId,
   fingerprint,
   { hostname: process.env.HOSTNAME, platform: process.platform },
-  undefined,
-  false,
-  true,
+  { reuseExistingMachine: true },
 );
 
 if (!result.meta.valid) {
@@ -59,7 +59,7 @@ if (!result.meta.valid) {
 const machine = result.machine;
 if (machine === undefined) {
   // Only reachable when a create-time limit refused the create outright, or
-  // when autoDeleteOnOverage rolled the new machine back. Neither can happen
+  // when a non-VALID verdict rolled the new machine back. Neither can happen
   // on the branch above, but the type is honest about it.
   throw new Error("activation reported valid but produced no machine");
 }

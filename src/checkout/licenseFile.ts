@@ -71,6 +71,20 @@ import { deriveLicenseFileKey } from "../crypto/hkdf.js";
 import { base64Decode } from "../internal/base64.js";
 import { findVerifyingKey, labelKeySetFailure, probeKeyIdClaim, type SigningKeySet } from "./keySet.js";
 import type { License } from "../models/license.js";
+import { protectSecrets } from "../internal/redact.js";
+import {
+  CLOCK_SKEW_TOLERANCE_SECONDS,
+  checkPolicy,
+  checkTimeClaims,
+  constantTimeEqual,
+  parseSignedPayload,
+  referenceTime,
+  requireSignedString,
+  type LicenseVerifyOptions,
+} from "./claims.js";
+
+export { CLOCK_SKEW_TOLERANCE_SECONDS } from "./claims.js";
+export type { LicenseVerifyOptions } from "./claims.js";
 
 const PEM_HEADER = "-----BEGIN LICENSE FILE-----";
 const PEM_FOOTER = "-----END LICENSE FILE-----";
@@ -203,8 +217,10 @@ export async function verifyAndDecryptLicenseFile(
   ed25519PublicKey: Uint8Array,
   licenseKey?: string,
   now?: number,
+  options: LicenseVerifyOptions = {},
 ): Promise<License> {
-  return (await verifyLicenseFileWithClaims(pem, ed25519PublicKey, licenseKey, now)).license;
+  return (await verifyLicenseFileWithClaims(pem, ed25519PublicKey, licenseKey, now, options))
+    .license;
 }
 
 /**
@@ -231,22 +247,14 @@ export interface LicenseFileClaims {
 export interface VerifiedLicenseFile {
   license: License;
   claims: LicenseFileClaims;
+  /**
+   * The decrypted payload exactly as the server signed it (`{"data": …,
+   * "meta": …}`), so a field this SDK's types do not know about yet is never
+   * lost. Parse it yourself if you need one.
+   */
+  raw: string;
 }
 
-/**
- * How much clock skew to tolerate when checking `exp`.
- *
- * Deliberately small. The client's clock is under the attacker's control, so a
- * generous allowance is just a free extension on every expired file; this
- * covers ordinary NTP drift and nothing more.
- *
- * Exported so `src/checkout/machineFile.ts` enforces its own `meta.exp` with
- * this exact value rather than a second copy. The two formats carry the same
- * `LicenseFileClaims` and are issued by the same handler; if the constants ever
- * drifted, one of the two file types would silently get a different grace
- * period, and nothing in the build would notice.
- */
-export const CLOCK_SKEW_TOLERANCE_SECONDS = 60;
 
 /**
  * As {@link verifyAndDecryptLicenseFile}, also returning the signed claims.
@@ -263,6 +271,7 @@ export async function verifyLicenseFileWithClaims(
   ed25519PublicKey: Uint8Array,
   licenseKey?: string,
   now?: number,
+  options: LicenseVerifyOptions = {},
 ): Promise<VerifiedLicenseFile> {
   const cert = parseLicenseFile(pem);
   const alg = assertSupportedLicenseFileAlg(cert.alg);
@@ -275,8 +284,16 @@ export async function verifyLicenseFileWithClaims(
     throw CheckoutError.cryptoFailure("signature verification failed", "signature");
   }
 
+  assertEncryptionRequirement(alg, options);
   const plaintext = await decodeLicenseFilePlaintext(cert, alg, licenseKey);
-  return finishLicenseFile(plaintext, now);
+  return finishLicenseFile(plaintext, alg, licenseKey, now, options);
+}
+
+/** Step 2 of the check order: an unsigned `alg` can only fail closed here. */
+function assertEncryptionRequirement(alg: LicenseFileAlgorithm, options: LicenseVerifyOptions): void {
+  if (options.requireEncrypted === true && alg === "base64+ed25519+v2") {
+    throw CheckoutError.encryptionRequired();
+  }
 }
 
 /**
@@ -291,17 +308,18 @@ export async function verifyLicenseFileWithClaims(
  * - no held key verifies the signature and the `kid` is not in the set →
  *   {@link import("../errors.js").SigningKeyError} of kind `"unknown-key-id"`
  *   (or `"no-published-signing-key"` when the file names the id of an empty
- *   key). Fetch the account's key set, or ship an application update, and try
- *   again — do not accuse the file;
+ *   key). Ship an application update carrying the new key (a vendor backend
+ *   may refetch its key set) — do not accuse the file;
  * - no held key verifies and the `kid` *is* in the set →
  *   {@link import("../errors.js").CheckoutError} of kind `"crypto"` with
  *   `reason: "signature"`. Refuse the file.
  *
  * Build the set with
- * {@link import("../client.js").TamgaClient.getSigningKeySet} (one call,
- * cacheable for the life of the process) or, with no network at all, from
- * public keys pinned in the binary via
- * {@link import("./keySet.js").SigningKeySet.fromPublicKeys}.
+ * {@link import("./keySet.js").SigningKeySet.fromPublicKeys} from public keys
+ * compiled into your build. A set fetched with
+ * {@link import("../client.js").TamgaClient.getSigningKeySet} is trustworthy
+ * only in a backend the vendor controls: an installed application must never
+ * merge fetched keys into the set it verifies against.
  *
  * `licenseKey` is required only for an encrypted file, and `meta.exp` is
  * enforced, both exactly as in {@link verifyLicenseFileWithClaims}. `now`
@@ -325,6 +343,7 @@ export async function verifyLicenseFileWithKeySet(
   keySet: SigningKeySet,
   licenseKey?: string,
   now?: number,
+  options: LicenseVerifyOptions = {},
 ): Promise<VerifiedLicenseFile> {
   const cert = parseLicenseFile(pem);
   const alg = assertSupportedLicenseFileAlg(cert.alg);
@@ -341,11 +360,12 @@ export async function verifyLicenseFileWithKeySet(
     );
   }
 
+  assertEncryptionRequirement(alg, options);
   const plaintext = await decodeLicenseFilePlaintext(cert, alg, licenseKey);
   // Every v2 file names its key. A verified payload without a `kid` is
   // malformed, not merely unlabelled — the same rule as tamga-rust's `finish`.
   probeKeyIdClaim(plaintext);
-  return finishLicenseFile(plaintext, now);
+  return finishLicenseFile(plaintext, alg, licenseKey, now, options);
 }
 
 /**
@@ -393,60 +413,89 @@ async function decodeLicenseFilePlaintext(
 }
 
 /**
- * Parses an authenticated payload and enforces its signed `exp` claim.
- *
- * Only ever called on bytes whose signature has verified.
+ * Steps 4–9 of the check order, on an already-verified, already-decoded
+ * payload: shape, key compare, time claims, product/policy, license state,
+ * entitlements. Steps 1–5 never expose the payload; the expiry and state
+ * errors carry it (`error.result`) so an app with a grace period can catch
+ * them and keep reading the signed limits.
  */
-function finishLicenseFile(plaintext: Uint8Array, now: number | undefined): VerifiedLicenseFile {
-  let payload: unknown;
-  try {
-    payload = JSON.parse(new TextDecoder().decode(plaintext));
-  } catch (error) {
-    throw CheckoutError.invalidJson(error instanceof Error ? error.message : String(error));
-  }
+function finishLicenseFile(
+  plaintext: Uint8Array,
+  alg: LicenseFileAlgorithm,
+  licenseKey: string | undefined,
+  now: number | undefined,
+  options: LicenseVerifyOptions,
+): VerifiedLicenseFile {
+  const { raw, data, attributes, meta } = parseSignedPayload(plaintext, "License");
+  const policyId = requireSignedString(attributes, "policy_id", "the license");
+  const productId = requireSignedString(attributes, "product_id", "the license");
+  requireSignedString(data, "id", "the license");
+
+  // Plain file: the key sits in the signed payload, so a caller that supplied
+  // one can check it. (An encrypted file is already bound to the key by
+  // decryption.)
+  const embeddedKey = attributes.key;
   if (
-    typeof payload !== "object" ||
-    payload === null ||
-    !("data" in payload)
+    alg === "base64+ed25519+v2" &&
+    licenseKey !== undefined &&
+    typeof embeddedKey === "string" &&
+    !constantTimeEqual(licenseKey, embeddedKey)
   ) {
-    throw CheckoutError.invalidJson('expected {"data": <License>}');
+    throw CheckoutError.licenseKeyMismatch();
   }
-  // Second line behind the `alg` gate: a file must not reach the expiry check
-  // with nothing to check.
-  // `typeof null === "object"` and so is an array, so neither extra check is
-  // redundant: without the null check a `"meta": null` payload reaches the
-  // expiry check and dies on a property access instead of returning a typed
-  // CheckoutError, and an array `meta` would read `claims.exp` as `undefined`
-  // and skip expiry enforcement silently.
-  const meta = (payload as { meta?: unknown }).meta;
-  if (typeof meta !== "object" || meta === null || Array.isArray(meta)) {
-    throw CheckoutError.invalidJson(
-      "payload is missing the signed 'meta' claims (this looks like a pre-v2 file)",
-    );
+
+  const claims = meta as unknown as LicenseFileClaims;
+  const license = data as unknown as License;
+  protectSecrets(license.attributes, ["key"]);
+  const result: VerifiedLicenseFile = { license, claims, raw };
+  const decorate = (error: CheckoutError): CheckoutError => error.withResult(result);
+
+  const clock = options.now ?? now;
+  checkTimeClaims(claims, clock, options.requireExpiry === true, decorate);
+
+  if (options.expectedProductId !== undefined && options.expectedProductId !== productId) {
+    throw CheckoutError.productMismatch(options.expectedProductId, productId);
   }
-  const claims = meta as LicenseFileClaims;
+  checkPolicy(policyId, options.expectedPolicyIds);
 
-  // The signature proves the file is authentic. It does not prove it is still
-  // valid — that is this check, and skipping it is what made v1 files
-  // permanent.
-  enforceExpiry(claims, now);
+  if (options.enforceLicenseState !== false) {
+    enforceLicenseState(attributes, clock, decorate);
+  }
+  checkEntitlements(attributes, options.requiredEntitlements);
 
-  return { license: (payload as { data: License }).data, claims };
+  return result;
 }
 
-/**
- * Enforces the signed `exp` claim. An absent (or `null`) `exp` is a file that
- * never expires; one that is present but not a finite number is refused rather
- * than read as absent, which would let a malformed claim switch expiry off.
- */
-export function enforceExpiry(claims: { exp?: unknown }, now: number | undefined): void {
-  const exp = claims.exp;
-  if (exp === undefined || exp === null) return;
-  if (typeof exp !== "number" || !Number.isFinite(exp)) {
-    throw CheckoutError.invalidJson("signed 'exp' claim must be a number");
+function enforceLicenseState(
+  attributes: Record<string, unknown>,
+  now: number | undefined,
+  decorate: (error: CheckoutError) => CheckoutError,
+): void {
+  if (attributes.suspended === true) {
+    throw decorate(CheckoutError.licenseSuspended());
   }
-  const reference = now ?? Math.floor(Date.now() / 1000);
-  if (reference - CLOCK_SKEW_TOLERANCE_SECONDS > exp) {
-    throw CheckoutError.expired(exp);
+  const expiry = attributes.expiry;
+  if (typeof expiry !== "string") return;
+  const expiresAt = Date.parse(expiry);
+  if (Number.isNaN(expiresAt)) {
+    throw CheckoutError.invalidJson("the license 'expiry' is not an RFC 3339 timestamp");
+  }
+  if (expiresAt / 1000 + CLOCK_SKEW_TOLERANCE_SECONDS < referenceTime(now)) {
+    throw decorate(CheckoutError.licenseExpired(expiry));
+  }
+}
+
+function checkEntitlements(
+  attributes: Record<string, unknown>,
+  required: readonly string[] | undefined,
+): void {
+  if (required === undefined || required.length === 0) return;
+  const held = attributes.entitlements;
+  if (!Array.isArray(held)) {
+    throw CheckoutError.entitlementsUnavailable();
+  }
+  const missing = required.filter((code) => !held.includes(code));
+  if (missing.length > 0) {
+    throw CheckoutError.entitlementsMissing(missing);
   }
 }

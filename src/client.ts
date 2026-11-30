@@ -32,14 +32,17 @@ import {
   sendFlat,
   sendRaw,
   type AuthCredentials,
+  type ResponseSigningConfig,
   type TransportConfig,
 } from "./transport.js";
 import {
+  ActivationRollbackError,
   FingerprintTakenError,
   NotFoundError,
   TamgaApiErrorException,
   TamgaParseError,
 } from "./errors.js";
+import { protectedCopy, protectSecrets, REDACTED } from "./internal/redact.js";
 import type { License, LicenseScope } from "./models/license.js";
 import type { Entitlement } from "./models/license.js";
 import type { LicenseValidationResult, ValidationCode, ValidationResult } from "./models/validation.js";
@@ -94,6 +97,42 @@ export interface TamgaClientConfig {
    * still hits the deadline.
    */
   timeoutMs?: number;
+  /**
+   * Pins the client to one product. When set, `validateByKey`, `validateById`
+   * and `activateMachine` send `scope.product`, and every verdict is checked
+   * against the product the license actually reports: a license of another
+   * product comes back `valid: false` with `PRODUCT_SCOPE_MISMATCH`, whatever
+   * the server said — including an older server that silently drops the scope.
+   * An explicit `scope.product` on a call wins.
+   *
+   * `quickValidate` (a `GET`) takes no scope and returns no license, so it
+   * cannot be pinned: use `validateById` when the product matters.
+   *
+   * One account has one signing key set for all its products. Set this.
+   */
+  productId?: string;
+  /**
+   * Verify signed validation responses. See {@link ResponseSigningConfig}.
+   * With `require: true` an unsigned or tampered verdict raises
+   * {@link import("./errors.js").ResponseSignatureError}.
+   */
+  responseSigning?: ResponseSigningConfig;
+}
+
+/**
+ * Options for {@link TamgaClient.activateMachine}, in place of the positional
+ * `scope`, `autoDeleteOnOverage` and `reuseExistingMachine` arguments.
+ */
+export interface ActivateMachineOptions {
+  /** Merged over the client's `productId` pin; an explicit `scope.product` wins. */
+  scope?: LicenseScope;
+  /**
+   * @deprecated No effect. A machine this call created is now deleted on
+   * **any** verdict other than `VALID`, not only on the over-limit codes.
+   */
+  autoDeleteOnOverage?: boolean;
+  /** See {@link TamgaClient.activateMachine}. */
+  reuseExistingMachine?: boolean;
 }
 
 /** Optional attributes for {@link TamgaClient.createMachine}/{@link TamgaClient.activateMachine}. */
@@ -181,9 +220,9 @@ export interface ListMachinesOptions {
   /**
    * `filter[license]` — restrict to machines on these licenses.
    *
-   * This is the only way to learn which license a machine belongs to: the
-   * `machines` resource does **not** serialize `license_id`, so a machine that
-   * arrives without this filter carries no evidence of its owner.
+   * The server serializes `license_id` on a machine, but a server older than
+   * 2026-09 did not, and the field is optional on {@link Machine} for that
+   * reason: when it is absent, this filter is the only evidence of ownership.
    */
   licenseId?: string | string[];
   /** `filter[owner]` — restrict to machines owned by these users. */
@@ -375,14 +414,6 @@ function createLimitValidationCode(error: unknown): ValidationCode | undefined {
   return CREATE_LIMIT_CODE_TO_VALIDATION_CODE[error.code];
 }
 
-/** `ValidationCode`s that represent an over-limit outcome — see {@link TamgaClient.activateMachine}. */
-const OVERAGE_CODES: ReadonlySet<ValidationCode> = new Set<ValidationCode>([
-  "TOO_MANY_MACHINES",
-  "TOO_MANY_CORES",
-  "TOO_MUCH_MEMORY",
-  "TOO_MUCH_DISK",
-  "TOO_MANY_PROCESSES",
-]);
 
 /**
  * `{scheme}://{host}` — the configured origin, with no path.
@@ -454,8 +485,76 @@ function clampHeartbeatIntervalMs(intervalMs: number): number {
   );
 }
 
+/** The secret-bearing field of each auth transport. */
+const AUTH_SECRET_FIELDS: Record<AuthCredentials["kind"], readonly string[]> = {
+  bearer: ["token"],
+  basic: ["password", "token", "key"],
+  license: ["key"],
+  cookie: ["sessionId"],
+  query: ["token"],
+};
+
+/**
+ * A copy of `auth` whose secrets are non-enumerable and render as `***`. The
+ * caller's own object is left alone — it prints whatever its owner made it
+ * print — but nothing the client holds or hands back does.
+ */
+function protectAuth(auth: AuthCredentials): AuthCredentials {
+  return protectedCopy(auth, AUTH_SECRET_FIELDS[auth.kind]);
+}
+
+/** Hides `attributes.key` from enumeration, `JSON.stringify` and `util.inspect`. */
+function protectLicense(license: License): License {
+  if (typeof license === "object" && license !== null && typeof license.attributes === "object") {
+    protectSecrets(license.attributes, ["key"]);
+  }
+  return license;
+}
+
+/**
+ * The client-side scope assertion — defence in depth that holds against an
+ * older server which silently drops `scope`, and against a signed-but-wrong
+ * answer for another product: when `scope.product` / `scope.policy` is set and
+ * the license reports a different `product_id` / `policy_id`, the verdict
+ * becomes `valid: false` with `PRODUCT_SCOPE_MISMATCH` / `POLICY_SCOPE_MISMATCH`
+ * whatever the server said. A license that reports no such id is left alone.
+ */
+function assertScope(result: ValidationResult, scope: LicenseScope | undefined): ValidationResult {
+  if (scope === undefined) return result;
+  const attributes = result.license?.attributes;
+  const mismatch = (code: ValidationCode, what: string, expected: string, actual: string): ValidationResult => ({
+    ...result,
+    meta: {
+      ...result.meta,
+      valid: false,
+      code,
+      detail: `license ${what} ${actual} does not match the requested ${what} ${expected}`,
+    },
+  });
+  if (
+    scope.product !== undefined &&
+    typeof attributes?.product_id === "string" &&
+    attributes.product_id !== scope.product
+  ) {
+    return mismatch("PRODUCT_SCOPE_MISMATCH", "product", scope.product, attributes.product_id);
+  }
+  if (
+    scope.policy !== undefined &&
+    typeof attributes?.policy_id === "string" &&
+    attributes.policy_id !== scope.policy
+  ) {
+    return mismatch("POLICY_SCOPE_MISMATCH", "policy", scope.policy, attributes.policy_id);
+  }
+  return result;
+}
+
 /** The Tamga API client — every endpoint method lives here (plan §2). */
 export class TamgaClient {
+  /**
+   * The configuration this client was built from, with the credentials
+   * protected: they stay readable as properties but are non-enumerable and
+   * render as `***` under `JSON.stringify` and `util.inspect`.
+   */
   readonly config: TamgaClientConfig;
   private readonly transport: TransportConfig;
   /**
@@ -476,15 +575,47 @@ export class TamgaClient {
     if (!config.baseUrl) {
       throw new Error("TamgaClientConfig.baseUrl is required");
     }
-    this.config = config;
+    const auth = config.auth !== undefined ? protectAuth(config.auth) : undefined;
+    this.config = protectSecrets(
+      { ...config, ...(auth !== undefined ? { auth } : {}) },
+      ["otp"],
+    );
     const shared = {
       ...(config.apiVersion !== undefined ? { apiVersion: config.apiVersion } : {}),
-      ...(config.auth !== undefined ? { auth: config.auth } : {}),
+      ...(auth !== undefined ? { auth } : {}),
       ...(config.otp !== undefined ? { otp: config.otp } : {}),
       ...(config.timeoutMs !== undefined ? { timeoutMs: config.timeoutMs } : {}),
     };
-    this.transport = { baseUrl: buildBaseUrl(config.baseUrl, config.accountId), ...shared };
+    this.transport = {
+      baseUrl: buildBaseUrl(config.baseUrl, config.accountId),
+      ...shared,
+      ...(config.responseSigning !== undefined ? { responseSigning: config.responseSigning } : {}),
+    };
     this.originTransport = { baseUrl: buildOrigin(config.baseUrl), ...shared };
+    // Nothing that walks this object's keys (`console.log`, `JSON.stringify`,
+    // spread) may reach the transports: they hold the credential.
+    for (const field of ["transport", "originTransport", "timers", "config"] as const) {
+      Object.defineProperty(this, field, { enumerable: false });
+    }
+  }
+
+  /** Never includes a credential. */
+  toJSON(): Record<string, unknown> {
+    return {
+      accountId: this.config.accountId,
+      baseUrl: this.config.baseUrl,
+      ...(this.config.productId !== undefined ? { productId: this.config.productId } : {}),
+      ...(this.config.auth !== undefined ? { auth: { kind: this.config.auth.kind, secret: REDACTED } } : {}),
+    };
+  }
+
+  /** `util.inspect` / `console.log` in Node, and `Deno.inspect`. */
+  [Symbol.for("nodejs.util.inspect.custom")](): Record<string, unknown> {
+    return { client: "TamgaClient", ...this.toJSON() };
+  }
+
+  [Symbol.for("Deno.customInspect")](): Record<string, unknown> {
+    return { client: "TamgaClient", ...this.toJSON() };
   }
 
   /**
@@ -526,13 +657,31 @@ export class TamgaClient {
   // License validation
   // ---------------------------------------------------------------------
 
-  /** `POST /licenses/actions/validate-key` — no scope support on this endpoint. */
-  async validateByKey(key: string): Promise<ValidationResult> {
+  /**
+   * `POST /licenses/actions/validate-key`.
+   *
+   * `opts.scope` is sent as the top-level `scope` member
+   * (`{"key": "...", "scope": {...}}`), merged under the client's `productId`
+   * pin. An older server silently drops it; the client-side assertion
+   * (see {@link TamgaClientConfig.productId}) covers that, so a pinned client
+   * is product-safe either way. `version`/`checksum` are stripped, as in
+   * {@link validateById}.
+   */
+  async validateByKey(
+    key: string,
+    opts: { scope?: LicenseScope } = {},
+  ): Promise<ValidationResult> {
+    const scope = this.effectiveScope(opts.scope);
     const { data, meta } = await sendJsonApiWithMeta<License, LicenseValidationResult>(
       this.transport,
-      { method: "POST", path: "/licenses/actions/validate-key", body: { key } },
+      {
+        method: "POST",
+        path: "/licenses/actions/validate-key",
+        body: { key, ...(scope !== undefined ? { scope } : {}) },
+        signResponse: true,
+      },
     );
-    return { license: data, meta };
+    return assertScope({ license: protectLicense(data), meta }, scope);
   }
 
   /**
@@ -542,7 +691,8 @@ export class TamgaClient {
    * `product`/`policy`/`user`/`environment`, plus `entitlements` (matched on
    * entitlement **codes**, case-insensitively, across both direct and
    * policy-inherited rows) and `fingerprint` (matched against any machine on
-   * the license). See {@link LicenseScope}.
+   * the license). See {@link LicenseScope}. The client's `productId` pin is
+   * merged in; an explicit `scope.product` wins.
    *
    * ⚠️ `scope.version` and `scope.checksum` are **stripped before sending**.
    * The server answers `422 SCOPE_NOT_SUPPORTED` to a scope carrying either
@@ -556,22 +706,31 @@ export class TamgaClient {
     licenseId: string,
     opts: { scope?: LicenseScope; skipTouch?: boolean } = {},
   ): Promise<ValidationResult> {
+    const scope = this.effectiveScope(opts.scope);
     const meta: { scope?: LicenseScope; skip_touch: boolean } = {
       skip_touch: opts.skipTouch ?? false,
     };
-    if (opts.scope !== undefined) meta.scope = enforceableScope(opts.scope);
+    if (scope !== undefined) meta.scope = scope;
     const { data, meta: validationMeta } = await sendJsonApiWithMeta<License, LicenseValidationResult>(
       this.transport,
-      { method: "POST", path: `/licenses/${licenseId}/actions/validate`, body: { meta } },
+      {
+        method: "POST",
+        path: `/licenses/${licenseId}/actions/validate`,
+        body: { meta },
+        signResponse: true,
+      },
     );
-    return { license: data, meta: validationMeta };
+    return assertScope({ license: protectLicense(data), meta: validationMeta }, scope);
   }
 
   /**
    * `GET /licenses/{license_id}/actions/validate` — quick-validate. Flat
    * `{ ts, valid, detail, code }` body, no `data` envelope — cheaper than
    * {@link validateById} when the caller only needs the outcome. No scope
-   * support on this route.
+   * support on this route, and no license in the reply, so neither the
+   * `productId` pin nor the client-side scope assertion can apply: **it cannot
+   * tell you which product the license belongs to.** Use {@link validateById}
+   * when that matters. A signed reply is verified against its top-level `ts`.
    *
    * ⚠️ **This call does not always record the validation.** The server skips
    * the `last_validated_at` write whenever the request carries an `Origin`
@@ -598,8 +757,31 @@ export class TamgaClient {
     const { data } = await sendFlat<LicenseValidationResult>(this.transport, {
       method: "GET",
       path: `/licenses/${licenseId}/actions/validate`,
+      signResponse: true,
     });
     return data;
+  }
+
+  /**
+   * Check-out files default to **encrypted** under license-key auth (a bearer
+   * `License <key>` credential or the `license-key` Basic form): the server
+   * refuses a plain file to such a caller with `422 ENCRYPTION_REQUIRED`, and
+   * a plain file is readable and copyable by anyone who holds it. Any other
+   * credential keeps the old plain default; pass `encrypt` explicitly to
+   * override either way.
+   */
+  private defaultEncrypt(): boolean {
+    const auth = this.config.auth;
+    return auth?.kind === "license" || (auth?.kind === "basic" && auth.form === "license-key");
+  }
+
+  /** The scope to send: the caller's, over the client's product pin; `undefined` when empty. */
+  private effectiveScope(scope: LicenseScope | undefined): LicenseScope | undefined {
+    if (scope === undefined && this.config.productId === undefined) return undefined;
+    return {
+      ...(this.config.productId !== undefined ? { product: this.config.productId } : {}),
+      ...(scope !== undefined ? enforceableScope(scope) : {}),
+    };
   }
 
   // ---------------------------------------------------------------------
@@ -618,7 +800,7 @@ export class TamgaClient {
       method: "POST",
       path: `/licenses/${licenseId}/actions/check-in`,
     });
-    return data;
+    return protectLicense(data);
   }
 
   // ---------------------------------------------------------------------
@@ -650,7 +832,7 @@ export class TamgaClient {
       method: "GET",
       path: `/licenses/${licenseId}`,
     });
-    return data;
+    return protectLicense(data);
   }
 
   /**
@@ -727,6 +909,17 @@ export class TamgaClient {
    * stamps into an offline file's claim, so matching a file to its key needs no
    * local hashing. See {@link import("./models/signingKey.js").SigningKey}.
    *
+   * ⚠️ **Trust anchor: use this in a backend the vendor controls, never to
+   * trust the keys an installed application verifies against.** A key set
+   * fetched at runtime is only as trustworthy as the host, the TLS path and the
+   * configuration that served it. An application installed on a customer's
+   * machine or site must verify only against keys compiled into its build
+   * ({@link SigningKeySet.fromPublicKeys}) and must never merge fetched keys
+   * into that set: a rogue host, a TLS-intercepting proxy or an edited config
+   * would inject its own key and sign any license. Rotation is handled by
+   * shipping the new public key in a release *before* rotating, and keeping
+   * retired keys in the set.
+   *
    * ⚠️ **A raw license key cannot call this route.** It is gated on
    * `account.read`, and the license-key role holds a fixed permission set that
    * does not include it, so an embedded license-key client gets
@@ -735,8 +928,9 @@ export class TamgaClient {
    * there is no equivalent route reachable through a permission the role does
    * hold. Two ways round it: fetch the key set with a back-office token and
    * ship the public keys with the application
-   * ({@link SigningKeySet.fromPublicKeys} takes them directly), or have the
-   * application's own backend proxy this call.
+   * ({@link SigningKeySet.fromPublicKeys} takes them directly — the only
+   * correct source for an installed application), or have the vendor's own
+   * backend proxy this call.
    */
   async listSigningKeys(): Promise<SigningKey[]> {
     const { data } = await sendJsonApi<SigningKey[]>(this.transport, {
@@ -756,8 +950,9 @@ export class TamgaClient {
    * rotation *adds* a key rather than invalidating the ones already there, so a
    * cached set only ever goes stale for files signed *after* it was fetched —
    * which is exactly what an `"unknown-key-id"`
-   * {@link import("./errors.js").SigningKeyError} names, and the signal to
-   * fetch again.
+   * {@link import("./errors.js").SigningKeyError} names. A vendor backend
+   * fetches again on that signal; an installed application does not (see the
+   * trust-anchor note below).
    *
    * Unusable rows (a future non-Ed25519 algorithm, a key that does not decode)
    * are skipped rather than failing the whole set — compare
@@ -767,6 +962,13 @@ export class TamgaClient {
    * `kid` computed from the key itself.
    *
    * Carries the same license-key restriction as {@link listSigningKeys}.
+   *
+   * ⚠️ **Trust anchor: vendor backends only.** An application installed on a
+   * customer's machine or site must verify only against keys compiled into its
+   * build and must never merge a set fetched here into it — see
+   * {@link listSigningKeys}. Refetching on an `"unknown-key-id"` error is
+   * advice for a vendor backend; an installed application ships the new key in
+   * a release before the account rotates.
    */
   async getSigningKeySet(): Promise<SigningKeySet> {
     return SigningKeySet.fromResources(await this.listSigningKeys());
@@ -789,7 +991,7 @@ export class TamgaClient {
     const { data } = await sendRaw(this.transport, {
       method: "GET",
       path: `/licenses/${licenseId}/actions/check-out`,
-      query: { encrypt: opts.encrypt ?? false, ttl: opts.ttl },
+      query: { encrypt: opts.encrypt ?? this.defaultEncrypt(), ttl: opts.ttl },
     });
     return data;
   }
@@ -807,7 +1009,7 @@ export class TamgaClient {
     const { data } = await sendJsonApi<LicenseFileResource>(this.transport, {
       method: "POST",
       path: `/licenses/${licenseId}/actions/check-out`,
-      body: { meta: { encrypt: opts.encrypt ?? false, ttl: opts.ttl ?? null } },
+      body: { meta: { encrypt: opts.encrypt ?? this.defaultEncrypt(), ttl: opts.ttl ?? null } },
     });
     return data;
   }
@@ -829,7 +1031,7 @@ export class TamgaClient {
     const { data } = await sendRaw(this.transport, {
       method: "GET",
       path: `/machines/${machineId}/actions/check-out`,
-      query: { encrypt: opts.encrypt ?? false, ttl: opts.ttl },
+      query: { encrypt: opts.encrypt ?? this.defaultEncrypt(), ttl: opts.ttl },
     });
     return data;
   }
@@ -849,7 +1051,7 @@ export class TamgaClient {
     const { data } = await sendJsonApi<MachineFileResource>(this.transport, {
       method: "POST",
       path: `/machines/${machineId}/actions/check-out`,
-      body: { meta: { encrypt: opts.encrypt ?? false, ttl: opts.ttl ?? null } },
+      body: { meta: { encrypt: opts.encrypt ?? this.defaultEncrypt(), ttl: opts.ttl ?? null } },
     });
     return data;
   }
@@ -928,19 +1130,26 @@ export class TamgaClient {
    *   → `TOO_MANY_CORES`, `MEMORY_LIMIT_EXCEEDED` → `TOO_MUCH_MEMORY`,
    *   `DISK_LIMIT_EXCEEDED` → `TOO_MUCH_DISK` — and returned with
    *   `valid: false` and the server's own `detail`. No machine was created,
-   *   so nothing is rolled back and `autoDeleteOnOverage` does not apply.
+   *   so nothing is rolled back.
    *   The license resource still comes from a real validate call, so
    *   `license.attributes` is current.
-   * - **Reported at validate time** (any overage-permitting strategy). The
-   *   machine exists and counts against the license. If
-   *   `autoDeleteOnOverage` is `true` and the code is one of
-   *   `TOO_MANY_MACHINES` / `TOO_MANY_CORES` / `TOO_MUCH_MEMORY` /
-   *   `TOO_MUCH_DISK` / `TOO_MANY_PROCESSES`, the just-created machine is
-   *   deleted before returning. The SDK does not auto-delete unless the
-   *   caller opts in. Deletion failures are not surfaced (the validation
-   *   result is what the caller asked for); a machine left behind after a
-   *   failed auto-delete is still visible to normal machine-management calls
-   *   for manual cleanup.
+   * - **Reported at validate time** (any overage-permitting strategy, or any
+   *   other non-`VALID` verdict: `SUSPENDED`, `EXPIRED`, a scope mismatch such
+   *   as `PRODUCT_SCOPE_MISMATCH`, …). The machine exists and counts against
+   *   the license, so the just-created machine is **deleted before returning**
+   *   and the invalid verdict is returned without a `machine`. If that delete
+   *   fails the call throws {@link import("./errors.js").ActivationRollbackError},
+   *   carrying the verdict and the delete failure, so a leaked seat is never
+   *   silent. The old `autoDeleteOnOverage` opt-in no longer exists: it only
+   *   covered the over-limit codes and swallowed delete failures. A network
+   *   error during the validate propagates and leaves the machine in place,
+   *   since no verdict was learned.
+   *
+   * The fourth argument is either a {@link LicenseScope} (the legacy
+   * positional form, still accepted) or an {@link ActivateMachineOptions}
+   * object. The client's `productId` pin is merged into the scope either way,
+   * and the client-side scope assertion applies, so activating a license of
+   * another product rolls the machine back.
    *
    * Every other create-time failure — `LICENSE_NOT_ALLOWED`, a network error —
    * is thrown, unchanged.
@@ -975,32 +1184,46 @@ export class TamgaClient {
    * defaults to per-license but can be `UNIQUE_PER_POLICY` or
    * `UNIQUE_PER_ACCOUNT` — under those, the machine holding the fingerprint
    * may sit on a **different** license, and this license really has not been
-   * activated. Since the `machines` resource does not serialize `license_id`, a
-   * machine found outside the filter could not be shown to belong here anyway.
+   * activated. The adopted machine is re-checked against `licenseId` through the
+   * scoped search, not trusted from the conflict alone.
    *
    * ## The machine on the result
    *
    * {@link import("./models/validation.js").ValidationResult.machine} carries
    * the machine this activation resolved to — freshly created, or recovered
    * through the path above. It is absent when the create was refused by a
-   * create-time limit (nothing exists), and when `autoDeleteOnOverage` rolled
+   * create-time limit (nothing exists), and when a non-`VALID` verdict rolled
    * the new machine back (it no longer exists). A **reused** machine is never
-   * rolled back: `autoDeleteOnOverage` only ever deletes a machine this call
-   * created.
+   * rolled back: only a machine this call created is ever deleted.
    */
   async activateMachine(
     licenseId: string,
     fingerprint: string,
     opts: CreateMachineOptions = {},
-    scope?: LicenseScope,
+    scopeOrOptions?: LicenseScope | ActivateMachineOptions,
     autoDeleteOnOverage = false,
     reuseExistingMachine = false,
   ): Promise<ValidationResult> {
+    // The 4th argument is either the legacy positional `scope` or an options
+    // object. A `LicenseScope` never has any of these three keys.
+    const isOptions =
+      scopeOrOptions !== undefined &&
+      ("scope" in scopeOrOptions ||
+        "autoDeleteOnOverage" in scopeOrOptions ||
+        "reuseExistingMachine" in scopeOrOptions);
+    const scope = isOptions
+      ? (scopeOrOptions as ActivateMachineOptions).scope
+      : (scopeOrOptions as LicenseScope | undefined);
+    const reuse = isOptions
+      ? ((scopeOrOptions as ActivateMachineOptions).reuseExistingMachine ?? false)
+      : reuseExistingMachine;
+    void autoDeleteOnOverage; // deprecated: every non-VALID verdict rolls back
+
     let machine: Machine | undefined;
     // Tracked separately from `machine`: a machine recovered through the
     // idempotent path was not created by this call, and must never be rolled
     // back by it. Deleting someone else's already-activated machine because
-    // *this* validate came back over-limit would destroy working state.
+    // *this* validate came back invalid would destroy working state.
     let createdMachine: Machine | undefined;
     let createLimit: { code: ValidationCode; detail: string } | undefined;
 
@@ -1013,7 +1236,7 @@ export class TamgaClient {
       // through the helper's `unknown` parameter, and an `as` cast would
       // silently outlive any change to it.
       if (!(error instanceof TamgaApiErrorException)) throw error;
-      if (reuseExistingMachine && error instanceof FingerprintTakenError) {
+      if (reuse && error instanceof FingerprintTakenError) {
         machine = await this.adoptConflictingMachine(licenseId, fingerprint, error);
         // Not on this license. The conflict came from a wider uniqueness
         // scope (`UNIQUE_PER_POLICY`/`UNIQUE_PER_ACCOUNT`), so the machine
@@ -1028,6 +1251,8 @@ export class TamgaClient {
       }
     }
 
+    // A network error here propagates with the new machine left in place:
+    // nothing was learned about the verdict, so nothing is rolled back.
     const result = await this.validateById(licenseId, scope !== undefined ? { scope } : {});
 
     if (createLimit !== undefined) {
@@ -1041,12 +1266,23 @@ export class TamgaClient {
       };
     }
 
-    if (autoDeleteOnOverage && createdMachine !== undefined && OVERAGE_CODES.has(result.meta.code)) {
-      await this.deleteMachine(createdMachine.id).catch(() => undefined);
-      // The machine is gone (or the delete failed and it is unreachable
-      // bookkeeping either way) — reporting it back would name a row the
-      // caller should not act on.
-      return result;
+    if (result.meta.code !== "VALID" || !result.meta.valid) {
+      // Any verdict but VALID — over-limit, suspended, expired, a scope
+      // mismatch, a code this SDK has never seen — means this activation did
+      // not happen, so the seat it just took must not be left behind.
+      if (createdMachine !== undefined) {
+        try {
+          await this.deleteMachine(createdMachine.id);
+        } catch (rollbackError) {
+          throw new ActivationRollbackError(
+            createdMachine.id,
+            { code: result.meta.code, detail: result.meta.detail },
+            rollbackError,
+          );
+        }
+      }
+      // A reused machine is not ours to delete, so it stays on the result.
+      return createdMachine === undefined && machine !== undefined ? { ...result, machine } : result;
     }
 
     return machine !== undefined ? { ...result, machine } : result;
@@ -1151,10 +1387,10 @@ export class TamgaClient {
    *   on it — returning `undefined`, not a number, until the machine has been
    *   pinged once, so check for that rather than asserting it away with `!`.
    *
-   * ⚠️ The `machines` resource does not serialize `license_id`, so a machine
-   * fetched by id carries no evidence of which license owns it. Use
-   * {@link listMachines} with `licenseId` when that matters — and note that
-   * this is not merely an inconvenience: no machine route applies the server's
+   * ⚠️ A machine fetched by id is not confined to your license: compare its
+   * `attributes.license_id` (present on a current server) with the license you
+   * mean, or use {@link listMachines} with `licenseId`. This is not merely an
+   * inconvenience: no machine route applies the server's
    * `require_license_scope` guard, and `machine.read`/`machine.update`/
    * `machine.delete` are all in the license-key role's default permission set,
    * so a license key can read, patch and delete **any** machine in the
@@ -1225,9 +1461,9 @@ export class TamgaClient {
    * other machine's fingerprint must not be mistaken for this one.
    *
    * The `licenseId` argument is required rather than optional on purpose, and
-   * the search is deliberately **not** widened to the account. The `machines`
-   * resource omits `license_id`, so a machine found without that filter cannot
-   * be shown to belong to the license the caller asked about — and under
+   * the search is deliberately **not** widened to the account. A machine
+   * found without that filter cannot be shown to belong to the license the
+   * caller asked about on a server that omits `license_id` — and under
    * `machine_uniqueness_strategy: UNIQUE_PER_ACCOUNT` the row holding a
    * fingerprint may belong to a completely different license. Handing that one
    * back would be worse than returning nothing: the caller would heartbeat and
@@ -1539,9 +1775,14 @@ export class TamgaClient {
   /**
    * `POST /machines/{machine_id}/actions/generate-offline-proof` —
    * `dataset` defaults to `{}` (must be a JSON object; a non-object fails
-   * server-side with `422 DATASET_INVALID`). Pass the returned `proof`,
-   * plus the exact `accountId`/`machineId`/`fingerprint`/`dataset` tuple
-   * used here, to `verifyOfflineProof` to verify it fully offline.
+   * server-side with `422 DATASET_INVALID`).
+   *
+   * Returns `proofV2` (`null` from a server that predates it) next to the
+   * deprecated `proof`. Verify `proofV2` with `verifyOfflineProofV2`, passing
+   * the account, machine and fingerprint, a `maxAge`, and the same `dataset`
+   * — put a fresh random verifier nonce in it so a captured proof cannot be
+   * replayed. `proof` (`v1x0.…`) has no time or license binding and is
+   * deprecated; `verifyOfflineProof` stays for proofs already in the field.
    *
    * ⚠️ **Role-gated: always `403` for a license-key credential**, same as
    * {@link resetHeartbeat} — the license-key role is not on the allowed list
@@ -1553,13 +1794,16 @@ export class TamgaClient {
   async generateOfflineProof(
     machineId: string,
     dataset: Record<string, unknown> = {},
-  ): Promise<{ machine: Machine; proof: string }> {
-    const { data, meta } = await sendJsonApiWithMeta<Machine, { proof: string }>(this.transport, {
+  ): Promise<{ machine: Machine; proof: string; proofV2: string | null }> {
+    const { data, meta } = await sendJsonApiWithMeta<
+      Machine,
+      { proof: string; proof_v2?: string | null }
+    >(this.transport, {
       method: "POST",
       path: `/machines/${machineId}/actions/generate-offline-proof`,
       body: { meta: { dataset } },
     });
-    return { machine: data, proof: meta.proof };
+    return { machine: data, proof: meta.proof, proofV2: meta.proof_v2 ?? null };
   }
 
   // ---------------------------------------------------------------------

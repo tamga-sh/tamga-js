@@ -113,6 +113,7 @@ export {
   CheckInNotRequiredError,
   TtlInvalidError,
   LicenseNotEncryptedError,
+  EncryptionRequiredError,
   LicenseKeyMissingError,
   SchemeNotSupportedError,
   DatasetInvalidError,
@@ -130,12 +131,22 @@ export {
   CheckoutError,
   SigningKeyError,
   ProofError,
+  ResponseSignatureError,
+  ActivationRollbackError,
   FingerprintError,
   parseApiErrors,
   errorFromApiError,
   apiErrorFromResponseBody,
 } from "./errors.js";
-export type { TamgaApiError, JsonApiErrorObject, JsonApiErrorSource } from "./errors.js";
+export type {
+  CheckoutErrorKind,
+  CheckoutErrorCode,
+  ProofErrorKind,
+  ProofErrorCode,
+  TamgaApiError,
+  JsonApiErrorObject,
+  JsonApiErrorSource,
+} from "./errors.js";
 
 export {
   parseLicenseFile,
@@ -161,6 +172,7 @@ export {
   MAX_TTL_SECS,
 } from "./checkout/machineFile.js";
 export type {
+  MachineKeyMaterial,
   ParsedMachineFile,
   MachineFile,
   MachineFileResource,
@@ -168,7 +180,16 @@ export type {
   VerifiedMachineFile,
 } from "./checkout/machineFile.js";
 
-export { parseProofToken, verifyOfflineProof } from "./proof.js";
+export { verifyLicenseAndMachine } from "./checkout/pair.js";
+export type { VerifiedLicenseAndMachine } from "./checkout/pair.js";
+export type { LicenseVerifyOptions, MachineVerifyOptions } from "./checkout/claims.js";
+export {
+  parseProofToken,
+  verifyOfflineProof,
+  verifyOfflineProofV2,
+  PROOF_V2_PREFIX,
+} from "./proof.js";
+export type { OfflineProofV2Expectations, VerifiedProofV2, ProofV2Payload } from "./proof.js";
 
 export {
   computeFingerprint,

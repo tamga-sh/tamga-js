@@ -100,7 +100,16 @@ import { verifyEcdsaP256 } from "../crypto/ecdsa.js";
 import { deriveHkdfKey, MACHINE_FILE_KEY_SALT } from "../crypto/hkdf.js";
 import { decryptAesGcm } from "../crypto/aesGcm.js";
 import { base64Decode } from "../internal/base64.js";
-import { enforceExpiry } from "./licenseFile.js";
+import {
+  checkPolicy,
+  checkTimeClaims,
+  constantTimeEqual,
+  parseSignedPayload,
+  requireSignedString,
+  type MachineVerifyOptions,
+} from "./claims.js";
+
+export type { MachineVerifyOptions } from "./claims.js";
 import { findVerifyingKey, labelKeySetFailure, probeKeyIdClaim, type SigningKeySet } from "./keySet.js";
 import type { LicenseFileClaims } from "./licenseFile.js";
 import type { Machine } from "../models/machine.js";
@@ -350,10 +359,25 @@ export async function verifyAndDecryptMachineFile(
   pem: string,
   scheme: LicenseScheme,
   publicKey: Uint8Array,
-  keyMaterial?: { licenseKey: string; fingerprint: string },
+  keyMaterial?: MachineKeyMaterial,
   now?: number,
+  options: MachineVerifyOptions = {},
 ): Promise<Machine> {
-  return (await verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial, now)).machine;
+  return (await verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial, now, options))
+    .machine;
+}
+
+/**
+ * What a caller knows about the machine a file is for.
+ *
+ * Both are needed to open an **encrypted** file (they derive its key). For a
+ * **plain** file `fingerprint` alone is enough, and it is then compared with the
+ * signed `attributes.fingerprint`: without that check a plain `.mach` copies to
+ * any number of machines. `licenseKey` is unused for a plain file.
+ */
+export interface MachineKeyMaterial {
+  licenseKey?: string;
+  fingerprint?: string;
 }
 
 /**
@@ -370,6 +394,12 @@ export type MachineFileClaims = LicenseFileClaims;
 export interface VerifiedMachineFile {
   machine: Machine;
   claims: MachineFileClaims;
+  /**
+   * The decrypted payload exactly as the server signed it (`{"data": …,
+   * "meta": …}`), so a field this SDK's types do not know about yet is never
+   * lost.
+   */
+  raw: string;
 }
 
 /**
@@ -385,8 +415,9 @@ export async function verifyMachineFileWithClaims(
   pem: string,
   scheme: LicenseScheme,
   publicKey: Uint8Array,
-  keyMaterial?: { licenseKey: string; fingerprint: string },
+  keyMaterial?: MachineKeyMaterial,
   now?: number,
+  options: MachineVerifyOptions = {},
 ): Promise<VerifiedMachineFile> {
   // ⚠️ Reject up front — before any parsing — rather than let a JWT-scheme
   // signature attempt fail confusingly downstream.
@@ -421,8 +452,19 @@ export async function verifyMachineFileWithClaims(
     throw CheckoutError.cryptoFailure("signature verification failed", "signature");
   }
 
+  assertEncryptionRequirement(encoding, options);
   const plaintext = await decodeMachineFilePlaintext(cert, encoding, keyMaterial);
-  return finishMachineFile(plaintext, now);
+  return finishMachineFile(plaintext, keyMaterial, now, options);
+}
+
+/** Step 2 of the check order: an unsigned `alg` can only fail closed here. */
+function assertEncryptionRequirement(
+  encoding: MachineFileEncoding,
+  options: MachineVerifyOptions,
+): void {
+  if (options.requireEncrypted === true && encoding === ENCODING_PREFIX_PLAIN) {
+    throw CheckoutError.encryptionRequired();
+  }
 }
 
 /**
@@ -460,8 +502,9 @@ export async function verifyMachineFileWithClaims(
 export async function verifyMachineFileWithKeySet(
   pem: string,
   keySet: SigningKeySet,
-  keyMaterial?: { licenseKey: string; fingerprint: string },
+  keyMaterial?: MachineKeyMaterial,
   now?: number,
+  options: MachineVerifyOptions = {},
 ): Promise<VerifiedMachineFile> {
   const cert = parseMachineFile(pem);
 
@@ -495,9 +538,10 @@ export async function verifyMachineFileWithKeySet(
     );
   }
 
+  assertEncryptionRequirement(encoding, options);
   const plaintext = await decodeMachineFilePlaintext(cert, encoding, keyMaterial);
   probeKeyIdClaim(plaintext);
-  return finishMachineFile(plaintext, now);
+  return finishMachineFile(plaintext, keyMaterial, now, options);
 }
 
 /**
@@ -512,7 +556,7 @@ export async function verifyMachineFileWithKeySet(
 async function decodeMachineFilePlaintext(
   cert: ParsedMachineFile,
   encoding: MachineFileEncoding,
-  keyMaterial: { licenseKey: string; fingerprint: string } | undefined,
+  keyMaterial: MachineKeyMaterial | undefined,
 ): Promise<Uint8Array> {
   if (encoding === ENCODING_PREFIX_PLAIN) {
     try {
@@ -522,8 +566,11 @@ async function decodeMachineFilePlaintext(
     }
   }
 
-  if (keyMaterial === undefined) {
+  if (keyMaterial?.licenseKey === undefined) {
     throw CheckoutError.licenseKeyMissing();
+  }
+  if (keyMaterial.fingerprint === undefined) {
+    throw CheckoutError.fingerprintMissing();
   }
   const { nonce, ciphertextAndTag } = decodeEncryptedEnc(cert.enc);
   const key = deriveHkdfKey(
@@ -542,41 +589,64 @@ async function decodeMachineFilePlaintext(
 }
 
 /**
- * Parses an authenticated payload and enforces its signed `exp` claim.
+ * **Test-only.** Passed as a symbol-keyed option, it lets the verifier accept a
+ * payload without the always-signed `license_id` / `policy_id`.
  *
- * Only ever called on bytes whose signature has verified.
+ * It exists for one reason: `test/fixtures/machine-file-v2/` holds the twelve
+ * files the server itself minted, and they predate the server signing those two
+ * ids (tamga-api `748edba`). They are the ground truth for the wire format and
+ * cannot be edited or regenerated here, so the interop suite verifies them
+ * through this seam until the server re-mints them. It is **not** exported from
+ * the package entry point, so it is unreachable from `@tamga/sdk`: a consumer
+ * cannot pass it, and every public entry point requires both ids.
  */
-function finishMachineFile(plaintext: Uint8Array, now: number | undefined): VerifiedMachineFile {
-  let payload: unknown;
-  try {
-    payload = JSON.parse(new TextDecoder().decode(plaintext));
-  } catch (error) {
-    throw CheckoutError.invalidJson(error instanceof Error ? error.message : String(error));
+export const ALLOW_PAYLOAD_WITHOUT_IDS: unique symbol = Symbol("tamga.allowPayloadWithoutIds");
+
+/**
+ * Steps 4–8 of the check order on a verified, decoded payload: shape, the
+ * fingerprint compare, time claims, license and policy. The expiry error
+ * carries the verified machine (`error.result`).
+ */
+function finishMachineFile(
+  plaintext: Uint8Array,
+  keyMaterial: MachineKeyMaterial | undefined,
+  now: number | undefined,
+  options: MachineVerifyOptions,
+): VerifiedMachineFile {
+  const { raw, data, attributes, meta } = parseSignedPayload(plaintext, "Machine");
+  const legacy = (options as Record<symbol, unknown>)[ALLOW_PAYLOAD_WITHOUT_IDS] === true;
+  const licenseId = legacy ? undefined : requireSignedString(attributes, "license_id", "the machine");
+  const policyId = legacy ? undefined : requireSignedString(attributes, "policy_id", "the machine");
+  requireSignedString(data, "id", "the machine");
+
+  // Always on: a plain `.mach` is not bound to a machine by encryption, so
+  // without this it copies to any number of machines.
+  const callerFingerprint = keyMaterial?.fingerprint;
+  if (callerFingerprint !== undefined) {
+    const signedFingerprint = attributes.fingerprint;
+    if (typeof signedFingerprint !== "string" || !constantTimeEqual(callerFingerprint, signedFingerprint)) {
+      throw CheckoutError.fingerprintMismatch();
+    }
   }
-  if (typeof payload !== "object" || payload === null || !("data" in payload)) {
-    throw CheckoutError.invalidJson('expected {"data": <Machine>}');
-  }
-  // Second line behind the `alg` gate: a file must not reach the expiry check
-  // with nothing to check.
-  // `typeof null === "object"` and so is an array, so neither check is
-  // redundant. An array `meta` would read `claims.exp` as `undefined` and skip
-  // expiry enforcement silently — the exact failure this whole change exists to
-  // remove. Only the signing key can produce one, since `meta` lives inside the
-  // authenticated bytes; this is defence in depth against a server regression.
-  const meta = (payload as { meta?: unknown }).meta;
-  if (typeof meta !== "object" || meta === null || Array.isArray(meta)) {
-    throw CheckoutError.invalidJson(
-      "payload is missing the signed 'meta' claims (this looks like a pre-v2 file)",
+
+  const claims = meta as unknown as MachineFileClaims;
+  const machine = data as unknown as Machine;
+  const result: VerifiedMachineFile = { machine, claims, raw };
+  checkTimeClaims(claims, options.now ?? now, options.requireExpiry === true, (error) =>
+    error.withResult(result),
+  );
+
+  if (
+    licenseId !== undefined &&
+    options.expectedLicenseId !== undefined &&
+    options.expectedLicenseId !== licenseId
+  ) {
+    throw CheckoutError.licenseMismatch(
+      `machine belongs to license ${licenseId}, expected ${options.expectedLicenseId}`,
     );
   }
-  const claims = meta as MachineFileClaims;
-
-  // The signature proves the file is authentic. It does not prove it is still
-  // valid — that is this check. `exp` is absent when checkout was made without
-  // a `ttl`, which is a file that genuinely never expires, not an error.
-  enforceExpiry(claims, now);
-
-  return { machine: (payload as { data: Machine }).data, claims };
+  if (policyId !== undefined) checkPolicy(policyId, options.expectedPolicyIds);
+  return result;
 }
 
 /**

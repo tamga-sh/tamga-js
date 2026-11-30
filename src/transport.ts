@@ -56,6 +56,14 @@
  */
 
 import { apiErrorFromResponseBody, TamgaError, TamgaNetworkError, TamgaParseError } from "./errors.js";
+import {
+  acceptSignatureHeader,
+  generateNonce,
+  verifyResponseSignature,
+  type ResponseSigningConfig,
+} from "./internal/responseSignature.js";
+
+export type { ResponseSigningConfig } from "./internal/responseSignature.js";
 
 /** The 3 sub-forms of HTTP Basic auth the server accepts. */
 export type BasicAuthForm =
@@ -111,6 +119,11 @@ export interface TransportConfig {
    * would leave a stalled body unbounded — see {@link doFetch}.
    */
   timeoutMs?: number;
+  /**
+   * Verify the signed validation responses. Applies only to calls that set
+   * {@link RequestOptions.signResponse} — the three validate endpoints.
+   */
+  responseSigning?: ResponseSigningConfig;
 }
 
 /**
@@ -317,7 +330,11 @@ function buildUrl(
 }
 
 /** Builds the common request headers shared by every endpoint call. */
-function buildHeaders(config: TransportConfig, contentType?: string): Headers {
+function buildHeaders(
+  config: TransportConfig,
+  contentType?: string,
+  nonce?: string,
+): Headers {
   const headers = new Headers();
   if (config.auth) {
     for (const [name, value] of Object.entries(authHeaders(config.auth))) {
@@ -327,6 +344,7 @@ function buildHeaders(config: TransportConfig, contentType?: string): Headers {
   headers.set("Tamga-Version", sanitizeVersion(config.apiVersion ?? DEFAULT_API_VERSION));
   if (config.otp !== undefined) headers.set("Tamga-OTP", config.otp);
   if (contentType !== undefined) headers.set("Content-Type", contentType);
+  if (nonce !== undefined) headers.set("Tamga-Accept-Signature", acceptSignatureHeader(nonce));
   return headers;
 }
 
@@ -467,17 +485,21 @@ async function doFetch(
   init: RequestInit,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxRetries = DEFAULT_MAX_RETRIES,
-): Promise<{ response: Response; text: string }> {
+): Promise<{ response: Response; text: string; bytes: Uint8Array }> {
   const retryable = isRetryable(init.method ?? "GET", url.pathname);
 
   for (let attempt = 0; ; attempt++) {
     let response: Response;
     let text: string;
+    let bytes: Uint8Array;
     const deadline = startDeadline(timeoutMs);
     try {
       response = await fetch(url, deadline.signal ? { ...init, signal: deadline.signal } : init);
       // Still inside the deadline: `fetch` above resolved on headers alone.
-      text = await response.text();
+      // Bytes first: a content digest is over the raw body, and decoding to a
+      // string and re-encoding is not an identity for invalid UTF-8.
+      bytes = new Uint8Array(await response.arrayBuffer());
+      text = new TextDecoder().decode(bytes);
     } catch (error) {
       throw new TamgaNetworkError(
         deadline.expired
@@ -490,7 +512,7 @@ async function doFetch(
     }
 
     if (response.status !== 429 || !retryable || attempt >= maxRetries) {
-      return { response, text };
+      return { response, text, bytes };
     }
 
     const delay = retryDelayMs(attempt, parseRetryAfter(response));
@@ -590,6 +612,11 @@ export interface RequestOptions {
    * under it, and it turns a silent credential forward into a thrown error.
    */
   redirect?: RequestRedirect;
+  /**
+   * Ask for, and (when {@link TransportConfig.responseSigning} is set) verify,
+   * a signed response. Set by the three validation calls only.
+   */
+  signResponse?: boolean;
 }
 
 /** A successful response, decoded, plus the response headers a caller may want to inspect. */
@@ -635,6 +662,42 @@ function assertNotRedirect(response: Response, opts: RequestOptions, url: URL): 
   );
 }
 
+/** The nonce to send, or `undefined` when this call is not signed. */
+async function responseNonce(
+  config: TransportConfig,
+  opts: RequestOptions,
+): Promise<string | undefined> {
+  if (opts.signResponse !== true || config.responseSigning === undefined) return undefined;
+  return (config.responseSigning.generateNonce ?? generateNonce)();
+}
+
+/**
+ * Verifies a successful response's signature when this call asked for one.
+ * Error responses are not signed and are never verified: they throw as API
+ * errors, which cannot carry a forged "valid" verdict.
+ */
+function verifySignedResponse(
+  config: TransportConfig,
+  opts: RequestOptions,
+  url: URL,
+  nonce: string | undefined,
+  response: Response,
+  bytes: Uint8Array,
+): void {
+  if (nonce === undefined || config.responseSigning === undefined || !response.ok) return;
+  verifyResponseSignature(
+    {
+      status: response.status,
+      headers: response.headers,
+      bytes,
+      method: opts.method,
+      pathname: url.pathname,
+      nonce,
+    },
+    config.responseSigning,
+  );
+}
+
 /**
  * Sends a JSON:API request (`Content-Type: application/vnd.api+json`,
  * optional JSON body) and decodes a `{ data: T }` envelope on success, or
@@ -672,13 +735,15 @@ export async function sendJsonApiWithMeta<T, M>(
   opts: RequestOptions,
 ): Promise<TransportResultWithMeta<T, M>> {
   const url = buildUrl(config, opts.path, opts.query);
-  const headers = buildHeaders(config, "application/vnd.api+json");
-  const { response, text } = await doFetch(
+  const nonce = await responseNonce(config, opts);
+  const headers = buildHeaders(config, "application/vnd.api+json", nonce);
+  const { response, text, bytes } = await doFetch(
     url,
     buildInit(opts.method, headers, opts.body),
     config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
   );
   const responseInfo = extractResponseInfo(response.headers);
+  verifySignedResponse(config, opts, url, nonce, response, bytes);
   const body = parseJsonText(text);
   if (!response.ok) {
     throw apiErrorFromResponseBody(response.status, body);
@@ -748,13 +813,15 @@ export async function sendFlat<T>(
   opts: RequestOptions,
 ): Promise<TransportResult<T>> {
   const url = buildUrl(config, opts.path, opts.query);
-  const headers = buildHeaders(config);
-  const { response, text } = await doFetch(
+  const nonce = await responseNonce(config, opts);
+  const headers = buildHeaders(config, undefined, nonce);
+  const { response, text, bytes } = await doFetch(
     url,
     { method: opts.method, headers },
     config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
   );
   const responseInfo = extractResponseInfo(response.headers);
+  verifySignedResponse(config, opts, url, nonce, response, bytes);
   const body = parseJsonText(text);
   if (!response.ok) {
     throw apiErrorFromResponseBody(response.status, body);
