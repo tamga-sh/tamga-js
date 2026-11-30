@@ -17,6 +17,21 @@ export interface Machine {
 
 /** Attributes of a {@link Machine}. */
 export interface MachineAttributes {
+  /**
+   * The license this machine is activated on. Always present in a verified
+   * `.mach` payload (the server signs it); optional here because an online
+   * response may omit it. Compare it with the license's `id` — or use
+   * `verifyLicenseAndMachine`, which does.
+   */
+  license_id?: string;
+  /** The policy of that license. Always present in a verified `.mach` payload. */
+  policy_id?: string;
+  /** Owning user, if any. */
+  owner_id?: string | null;
+  /** Owning group, if any. */
+  group_id?: string | null;
+  /** Environment the machine is scoped to, if any. */
+  environment_id?: string | null;
   /** Unique per `(account_id, license_id, fingerprint)`. */
   fingerprint: string;
   /** CPU core count, if reported at registration. */

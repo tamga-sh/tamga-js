@@ -37,12 +37,17 @@ import { TamgaClient } from "@tamga/sdk";
 
 const licenseKey = "YOUR-LICENSE-KEY";
 
+// One account has one signing key set for ALL its products, so say which
+// product this app sells: `productId` pins every validation to it.
 const client = new TamgaClient({
   accountId: "your-account-id",
   baseUrl: "https://api.tamga.sh",
   auth: { kind: "license", key: licenseKey },
+  productId: "your-product-id",
 });
 
+// With the pin, a license of another product comes back `valid: false` with
+// `PRODUCT_SCOPE_MISMATCH` — even from a server that silently ignores scopes.
 const { license, meta } = await client.validateByKey(licenseKey);
 
 if (meta.valid) {
@@ -60,7 +65,7 @@ method sends whatever `auth` transport was configured.
 
 | Method | Endpoint |
 |---|---|
-| `validateByKey(key)` | `POST /licenses/actions/validate-key` |
+| `validateByKey(key, { scope? })` | `POST /licenses/actions/validate-key` |
 | `validateById(licenseId, { scope?, skipTouch? })` | `POST /licenses/{id}/actions/validate` |
 | `quickValidate(licenseId)` | `GET /licenses/{id}/actions/validate` |
 | `checkIn(licenseId)` | `POST /licenses/{id}/actions/check-in` |
@@ -69,7 +74,7 @@ method sends whatever `auth` transport was configured.
 | `checkOutMachine(machineId, { encrypt?, ttl? })` | `GET /machines/{id}/actions/check-out` (raw PEM) |
 | `checkOutMachineJson(machineId, { encrypt?, ttl? })` | `POST /machines/{id}/actions/check-out` (JSON:API resource) |
 | `createMachine(licenseId, fingerprint, opts?)` | `POST /machines` |
-| `activateMachine(licenseId, fingerprint, opts?, scope?, autoDeleteOnOverage?, reuseExistingMachine?)` | composed: create + validate |
+| `activateMachine(licenseId, fingerprint, opts?, { scope?, reuseExistingMachine? })` | composed: create + validate, rolled back on any verdict but `VALID` |
 | `getLicense(licenseId)` | `GET /licenses/{id}` |
 | `getLicensePolicy(licenseId)` | `GET /licenses/{id}/policy` |
 | `getPolicy(policyId)` | `GET /policies/{id}` |
@@ -245,13 +250,15 @@ in your application, so they work in air-gapped environments.
 
 | Function | Purpose |
 |---|---|
-| `verifyAndDecryptLicenseFile(pem, ed25519PublicKey, licenseKey?, now?)` | Verify, decrypt and expiry-check a `.lic` file |
-| `verifyLicenseFileWithClaims(pem, ed25519PublicKey, licenseKey?, now?)` | The same, also returning the signed `iat`/`exp`/`jti`/`kid` |
-| `verifyAndDecryptMachineFile(pem, scheme, publicKey, keyMaterial?, now?)` | Verify, decrypt and expiry-check a `.mach` file (multi-scheme) |
-| `verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial?, now?)` | The same, also returning the signed `iat`/`exp`/`jti`/`kid` |
-| `verifyLicenseFileWithKeySet(pem, keySet, licenseKey?, now?)` | Verify a `.lic` file against the signing key its `kid` names — survives a key rotation |
-| `verifyMachineFileWithKeySet(pem, keySet, keyMaterial?, now?)` | The same for an Ed25519-signed `.mach` file |
-| `verifyOfflineProof(proof, accountId, machineId, fingerprint, dataset, rsaPublicKey)` | Verify a `"v1x0."` offline proof token |
+| `verifyLicenseAndMachine(licPem, machPem, licenseKey, fingerprint, keySet, options?)` | **Recommended.** Verify a `.lic` and its `.mach` as a pair against an embedded key set |
+| `verifyAndDecryptLicenseFile(pem, ed25519PublicKey, licenseKey?, now?, options?)` | Verify, decrypt and check a `.lic` file |
+| `verifyLicenseFileWithClaims(pem, ed25519PublicKey, licenseKey?, now?, options?)` | The same, also returning the signed `iat`/`exp`/`jti`/`kid` and the `raw` payload |
+| `verifyAndDecryptMachineFile(pem, scheme, publicKey, keyMaterial?, now?, options?)` | Verify, decrypt and check a `.mach` file (multi-scheme) |
+| `verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial?, now?, options?)` | The same, also returning the signed claims and the `raw` payload |
+| `verifyLicenseFileWithKeySet(pem, keySet, licenseKey?, now?, options?)` | Verify a `.lic` file against the signing key its `kid` names — survives a key rotation |
+| `verifyMachineFileWithKeySet(pem, keySet, keyMaterial?, now?, options?)` | The same for an Ed25519-signed `.mach` file |
+| `verifyOfflineProofV2(proof, keySet, expectations)` | Verify a `"v2."` offline proof: signed, time-bound and license-bound |
+| `verifyOfflineProof(proof, accountId, machineId, fingerprint, dataset, rsaPublicKey)` | **Deprecated.** Verify a `"v1x0."` proof token — no time or license binding |
 | `computeFingerprint(components)` | Canonicalise labelled components into a stable machine fingerprint |
 | `canonicalFingerprintString(components)` | The string `computeFingerprint` hashes — for debugging a cross-SDK disagreement |
 
@@ -264,22 +271,62 @@ declare const licenseId: string;
 // Fetching it at verify time would defeat the point of offline verification.
 declare const ed25519PublicKey: Uint8Array;
 
+// Encrypted by default under license-key auth; say so anyway.
 const pem = await client.checkOutLicense(licenseId, { encrypt: true, ttl: 24 * 3600 });
 
 try {
-  const license = await verifyAndDecryptLicenseFile(pem, ed25519PublicKey, "YOUR-LICENSE-KEY");
-  console.log(`Verified offline: ${license.id} (${license.attributes.status})`);
+  const license = await verifyAndDecryptLicenseFile(pem, ed25519PublicKey, "YOUR-LICENSE-KEY", undefined, {
+    expectedProductId: "your-product-id", // one account, one key set, many products
+    requireEncrypted: true,
+    requireExpiry: true,
+  });
+  // The signed ids and limits are typed: policy_id, product_id, max_cores, entitlements, ...
+  console.log(`Verified offline: ${license.id} (${license.attributes.status}, product ${license.attributes.product_id})`);
 } catch (error) {
-  if (error instanceof CheckoutError && error.kind === "expired") {
-    console.log("Authentic, but past its signed expiry — check out a fresh file.");
+  if (error instanceof CheckoutError) {
+    // `error.code` is the cross-SDK name; `error.kind` the finer variant.
+    switch (error.code ?? error.kind) {
+      case "LICENSE_EXPIRED":
+      case "LICENSE_SUSPENDED":
+        // The verified file rides on the error, for apps with a grace period.
+        console.log("Authentic, but the license is no longer in force.", error.result?.raw);
+        break;
+      case "expired":
+        console.log("Authentic, but past its signed file expiry — check out a fresh file.");
+        break;
+      default:
+        throw error;
+    }
   } else {
     throw error;
   }
 }
 ```
 
-Pass a trusted timestamp as the fourth argument (`now`, in Unix seconds) when
-you are defending against a user winding the local clock back.
+Beyond the signature, a verified `.lic` is checked in this order: encryption
+requirement, decryption, payload shape (`policy_id`/`product_id` must be
+signed), the key of a plain file against yours (`LICENSE_KEY_MISMATCH`), product
+and policy (`PRODUCT_MISMATCH` / `POLICY_MISMATCH`), `exp` and `iat`
+(`FILE_NOT_YET_VALID` for an `iat` in the future — the signal of a rolled-back
+clock), the license's own state, entitlements. Product and policy come first on
+purpose: an expired or suspended file of another product is a
+`PRODUCT_MISMATCH` that exposes nothing, never a `LICENSE_EXPIRED` whose
+`error.result` would hand the other product's license to a grace-period
+handler. Required entitlement codes are matched **exactly and case-sensitively**
+against the signed list (`"Pro"` is not `"pro"`), unlike the online scope.
+`enforceLicenseState` is **on by default**: a suspended license, or one whose
+`expiry` passed more than 60 s ago, is refused with `LICENSE_SUSPENDED` /
+`LICENSE_EXPIRED`. Pass `enforceLicenseState: false` — or catch the error and
+read `error.result` — if you run a grace period.
+
+The `exp` of a file is `min(now + ttl, license.expiry)` when the license has an
+expiry, and is **absent** when the license has none and no `ttl` was asked for:
+that file never expires, which is what an on-premises product that must keep
+working offline wants. If your app wants a bounded offline period, pass `ttl`
+at check-out and `requireExpiry: true` here.
+
+Pass a trusted timestamp (`options.now` or the fourth argument, in Unix seconds)
+when you are defending against a user winding the local clock back.
 
 Machine files are multi-scheme: the signing algorithm comes from the governing
 license's own `scheme` field, which you pass in — never from the file's
@@ -297,7 +344,7 @@ const scheme: LicenseScheme = "ED25519_SIGN";
 const machine = await verifyAndDecryptMachineFile(machPem, scheme, publicKey, {
   licenseKey: "YOUR-LICENSE-KEY",
   fingerprint: "fp-abc123",
-});
+}, undefined, { requireEncrypted: true });
 ```
 
 `publicKey` is your account's public key for `scheme`: 32 raw bytes for Ed25519,
@@ -306,8 +353,12 @@ RSA public key in DER. Both DER encodings are accepted: the PKCS#1
 `RSAPublicKey` blob the API publishes, and SubjectPublicKeyInfo.
 
 A machine file carries the same signed `meta.exp` a license file does, and it is
-enforced here too, so pass a trusted timestamp as the fifth argument (`now`)
-when the local clock cannot be trusted.
+enforced here too, so pass a trusted timestamp (the fifth argument, `now`)
+when the local clock cannot be trusted. A plain `.mach` is **not** bound to a
+machine by encryption, so its signed `fingerprint` is compared with the one you
+pass (`FINGERPRINT_MISMATCH`) — without that a plain file copies to any number
+of machines. Prefer `requireEncrypted: true`, and `verifyLicenseAndMachine`
+below, which also checks that the machine file belongs to *that* license.
 
 ### Surviving a signing-key rotation
 
@@ -345,8 +396,8 @@ try {
 } catch (error) {
   if (error instanceof SigningKeyError) {
     // The file names a key you do not have. Almost always a key set that
-    // predates a rotation — refresh it or ship an update. Do NOT accuse the
-    // file, and do not lock the customer out over it.
+    // predates a rotation — ship an update carrying the new public key. Do
+    // NOT accuse the file, and do not fetch keys at runtime to "fix" it.
     console.warn(`${error.message} (set holds: ${keySet.keyIds.join(", ")})`);
   } else if (error instanceof CheckoutError && error.kind === "crypto") {
     // The file names a key you DO have, and the signature still failed.
@@ -358,19 +409,16 @@ try {
 }
 ```
 
-If the application can reach the API with an account-level credential, fetch the
-set instead of pinning it — one call, cacheable for the life of the process,
-since a rotation *adds* a key rather than invalidating the ones already there:
-
-```ts
-const keySet = await client.getSigningKeySet();
-```
-
-⚠️ `GET /signing-keys` is gated on `account.read`, which the license-key role
-does **not** hold, so `listSigningKeys()`/`getSigningKeySet()` answer `403` for
-an `Authorization: License <key>` client no matter how the account is
-configured. Fetch the set with a back-office token and ship the public keys with
-your application, or have your own backend proxy the call.
+**Trust anchor — read this before you reach for `getSigningKeySet()`.** A key
+set fetched at runtime (`client.getSigningKeySet()`, `listSigningKeys()`) is
+only trustworthy in a backend the vendor controls. An application installed on
+a customer's machine or site must verify **only against keys compiled into its
+build** and must **never merge fetched keys into that set**: a rogue host, a
+TLS-intercepting proxy or an edited config would inject its own key and sign any
+license. Rotation is handled by shipping the new public key in a release
+*before* rotating, and keeping retired keys in the set. (A raw license key could
+not call `GET /signing-keys` anyway — it is gated on `account.read`, which the
+license-key role does not hold.)
 
 Three things about this are deliberate and worth knowing before you build on it:
 
@@ -410,6 +458,126 @@ outcome for them.
 > `src/checkout/machineFile.ts::verifyMachineFileWithClaims`). This is a real
 > behavioural break for any caller still holding a v1-issued file: re-run
 > checkout to obtain a v2 file.
+
+## Secure integration checklist
+
+One Tamga account has **one** signing key set for **all** its products, so a
+license file of product A verifies in product B unless you say otherwise. An
+integration that is correct does all six of these (the full, type-checked
+version is [`docs/examples/secure-integration.ts`](./docs/examples/secure-integration.ts)):
+
+1. **Embed the public key set; never fetch it at runtime.** An application
+   installed on a customer's machine or site must verify only against keys
+   compiled into its build, and must never merge fetched keys into that set — a
+   rogue host, a TLS-intercepting proxy or an edited config would inject its own
+   key and sign any license. A set fetched from `GET /signing-keys`
+   (`getSigningKeySet()`) is for backends the vendor controls; licence keys
+   cannot call it anyway (`account.read`). Rotation: ship the new public key in a
+   release *before* rotating, and keep retired keys in the set.
+2. **Verify the pair with `verifyLicenseAndMachine`**, with `expectedProductId`,
+   `requireEncrypted: true`, `requireExpiry: true` and a trusted clock.
+3. **Pin the client to your product** with `productId` (or `scope.product` per
+   call). A validate-key reply for another product — or one that names no
+   product at all — then comes back `PRODUCT_SCOPE_MISMATCH`, even from a server
+   that ignores scopes. Use `validateByKey` / `validateById`, **never
+   `quickValidate`**: its reply is flat with no license, so it is not
+   product-bound and the assertion cannot run on it.
+4. **Require signed validation responses**: `responseSigning: { keySet, require: true }`.
+5. **Gate entitlements only on the signed `entitlements` list** (or signed
+   `metadata`) — never on `included`, which is unsigned. A file without the list
+   fails closed with `ENTITLEMENTS_UNAVAILABLE`.
+6. **Use offline proofs v2** with a verifier nonce in `dataset` and a `maxAge`.
+
+```ts
+import {
+  SigningKeySet,
+  TamgaClient,
+  verifyLicenseAndMachine,
+  verifyOfflineProofV2,
+} from "@tamga/sdk";
+
+// 1. Keys compiled into this build: the current one first, retired ones after.
+//    Shipping the NEW key in a release *before* the account rotates is the
+//    rotation procedure. Never merge keys fetched from `GET /signing-keys`
+//    into this set — that endpoint is for vendor backends.
+const KEY_SET = SigningKeySet.fromPublicKeys([
+  process.env.TAMGA_PUBLIC_KEY ?? "<current ed25519 public key, standard base64>",
+]);
+
+const PRODUCT_ID = process.env.TAMGA_PRODUCT_ID ?? "your-product-id";
+const licenseKey = process.env.TAMGA_LICENSE_KEY ?? "YOUR-LICENSE-KEY";
+const fingerprint = process.env.TAMGA_MACHINE_FINGERPRINT ?? "fp-abc123";
+
+// 3 + 4. Product-pinned, and every validation verdict must be signed.
+const client = new TamgaClient({
+  accountId: process.env.TAMGA_ACCOUNT_ID ?? "your-account-id",
+  baseUrl: process.env.TAMGA_BASE_URL ?? "https://api.tamga.sh",
+  auth: { kind: "license", key: licenseKey },
+  productId: PRODUCT_ID,
+  responseSigning: { keySet: KEY_SET, require: true },
+});
+
+const verdict = await client.validateByKey(licenseKey);
+if (!verdict.meta.valid) {
+  throw new Error(`license refused: ${verdict.meta.code}`);
+}
+
+// A trusted clock: here a server-anchored time you obtained earlier. The
+// system clock is the user's to wind back.
+const trustedNowSeconds = Math.floor(Date.now() / 1000);
+
+// 2. Both files, as a pair.
+declare const licPem: string; // checked out with encrypt: true and a ttl
+declare const machPem: string;
+
+const { license, machine } = await verifyLicenseAndMachine(licPem, machPem, licenseKey, fingerprint, KEY_SET, {
+  expectedProductId: PRODUCT_ID,
+  requireEncrypted: true,
+  requireExpiry: true,
+  now: trustedNowSeconds,
+});
+console.log(`Offline OK: license ${license.license.id}, machine ${machine.machine.id}`);
+
+// 5. Gate features on the SIGNED entitlements list, never on `included`
+//    (unsigned). A file without the list fails closed with
+//    ENTITLEMENTS_UNAVAILABLE.
+await verifyLicenseAndMachine(licPem, machPem, licenseKey, fingerprint, KEY_SET, {
+  expectedProductId: PRODUCT_ID,
+  requireEncrypted: true,
+  requireExpiry: true,
+  requiredEntitlements: ["export"],
+  now: trustedNowSeconds,
+});
+
+// 6. A proof minted by your backend over a dataset that carries a fresh
+//    verifier nonce, checked with a maxAge.
+declare const machineId: string;
+declare const proofV2: string;
+declare const nonce: string; // the one you sent the backend, then forgot
+const proof = verifyOfflineProofV2(proofV2, KEY_SET, {
+  accountId: process.env.TAMGA_ACCOUNT_ID ?? "your-account-id",
+  machineId,
+  fingerprint,
+  licenseId: license.license.id,
+  productId: PRODUCT_ID,
+  dataset: { nonce },
+  maxAge: 15 * 60,
+  now: trustedNowSeconds,
+});
+console.log(`Proof OK, issued at ${proof.payload.iat}`);
+```
+
+Defaults worth knowing: `enforceLicenseState` is on (a suspended or expired
+license is refused, with the verified file on `error.result` for a grace
+period); a plain `.mach` is compared with your fingerprint; `activateMachine`
+deletes the machine it just created on any verdict but `VALID` (and but
+`HEARTBEAT_NOT_STARTED`, which a fresh machine reports on every activation under
+a heartbeat policy, so the machine is kept) and throws `ActivationRollbackError`
+(`ACTIVATION_ROLLBACK_FAILED`) if that delete fails; checkout files are encrypted by
+default under license-key auth. `quickValidate` is not product-bound — use `validateById` when the product
+matters. A plain `.mach` verified stand-alone may lack `license_id`/`policy_id`
+(older servers); `verifyLicenseAndMachine`, `expectedLicenseId` and
+`expectedPolicyIds` require them.
 
 ## Fingerprint canonicalisation
 
@@ -482,8 +650,10 @@ claim below names the code that implements it.
   `info = "license-file"` (`src/crypto/hkdf.ts::deriveLicenseFileKey`). Machine
   files bind `salt = "tamga:machine-file-key-v1"`, `ikm = <license key>`,
   `info = <fingerprint>` (`src/checkout/machineFile.ts::verifyAndDecryptMachineFile`,
-  via `src/crypto/hkdf.ts::deriveHkdfKey`), so a machine file cannot be decrypted
-  anywhere but on the machine it was issued for. The pre-v2 transform that
+  via `src/crypto/hkdf.ts::deriveHkdfKey`), so an **encrypted** machine file
+  cannot be decrypted anywhere but on the machine it was issued for. A *plain*
+  machine file has no such binding, which is why its signed `fingerprint` is
+  compared with yours and why `requireEncrypted: true` is the recommendation. The pre-v2 transform that
   zero-padded the raw license key to 32 bytes was **deleted, not deprecated** —
   no code path can produce that key any more.
 - **Both formats' expiry is inside the signature and is enforced for you.**
@@ -492,8 +662,9 @@ claim below names the code that implements it.
   (`src/checkout/licenseFile.ts::verifyLicenseFileWithClaims`,
   `src/checkout/machineFile.ts::verifyMachineFileWithClaims` — one shared
   `CLOCK_SKEW_TOLERANCE_SECONDS`, so the two cannot drift apart). `exp` is
-  absent when checkout was made without a `ttl`, which is a file that genuinely
-  never expires, not an error. The tolerance is
+  absent only when the license has no expiry and checkout was made without a
+  `ttl` (otherwise it is `min(now + ttl, license.expiry)`): that is a file that
+  genuinely never expires, not an error — set `requireExpiry` to refuse it. The tolerance is
   deliberately small: the client's clock belongs to the attacker, so a generous
   allowance would be a free extension on every expired file. The `ttl` / `expiry`
   fields on the checkout *envelope* remain unsigned metadata and must not be

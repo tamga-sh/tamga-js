@@ -32,7 +32,6 @@ import {
   effectiveHeartbeatWindowMs,
   heartbeatWindowMsFromMachine,
   signingKeyId,
-  verifyAndDecryptMachineFile,
   verifyMachineFileWithClaims,
   verifyMachineFileWithKeySet,
   computeFingerprint,
@@ -105,31 +104,39 @@ for (const name of fixtureNames) {
       ? undefined
       : { licenseKey: entry.license_key, fingerprint: entry.fingerprint };
 
-  // A reference clock before any fixture was issued, so the signature and the
-  // decryption are what is under test here rather than the expiry.
-  const { claims } = await verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial, 0);
-  if (claims.kid !== entry.kid) {
-    throw new Error(`smoke test failed: ${name} reported kid ${claims.kid}, expected ${entry.kid}`);
-  }
-
-  // Now anchored to the file's own signed issue time — never the wall clock,
-  // since `exp` is `iat ± 3600`.
+  // Stand-alone verification needs no `license_id` / `policy_id` (TODO-MACH-IDS:
+  // these fixtures predate the server signing them). Anchored to the file's own
+  // issue time — never the wall clock, since `exp` is `iat ± 3600`.
+  const ISSUED_AT = 1_787_279_069;
   let expired = false;
-  let machine;
+  let verified;
   try {
-    machine = await verifyAndDecryptMachineFile(pem, scheme, publicKey, keyMaterial, claims.iat);
+    verified = await verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial, ISSUED_AT);
   } catch (err) {
     if (err?.kind !== "expired") throw err;
     expired = true;
+    verified = err.result;
   }
-
+  if (verified?.claims?.kid !== entry.kid) {
+    throw new Error(`smoke test failed: ${name} reported kid ${verified?.claims?.kid}, expected ${entry.kid}`);
+  }
   if (expired !== entry.expired) {
     throw new Error(
       `smoke test failed: ${name} expiry verdict was ${expired}, manifest says ${entry.expired}`,
     );
   }
-  if (!expired && machine?.attributes?.fingerprint !== entry.fingerprint) {
+  if (verified.machine?.attributes?.fingerprint !== entry.fingerprint) {
     throw new Error(`smoke test failed: ${name} did not yield the expected machine resource`);
+  }
+
+  // An expectation that depends on an id must refuse its absence, not pass.
+  try {
+    await verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial, ISSUED_AT, {
+      expectedLicenseId: "anything",
+    });
+    throw new Error(`smoke test failed: ${name} passed expectedLicenseId without a signed license_id`);
+  } catch (err) {
+    if (err?.kind !== "invalid-json") throw err;
   }
 }
 
@@ -177,16 +184,13 @@ for (const name of ED25519_FIXTURES) {
     throw new Error(`smoke test failed: key set did not index ${name} under ${entry.kid}`);
   }
 
-  let expired = false;
   let verified;
   try {
-    verified = await verifyMachineFileWithKeySet(pem, keySet, keyMaterial, 0);
+    verified = await verifyMachineFileWithKeySet(pem, keySet, keyMaterial, 1_787_279_069);
   } catch (err) {
-    if (err?.kind !== "expired") throw err;
-    expired = true;
-  }
-  if (expired) {
-    throw new Error(`smoke test failed: ${name} reported expired against a pre-issue clock`);
+    // An expired fixture still hands its verified contents to the caller.
+    if (err?.kind !== "expired" || !entry.expired) throw err;
+    verified = err.result;
   }
   if (verified?.claims?.kid !== entry.kid) {
     throw new Error(
@@ -295,5 +299,5 @@ client.dispose();
 // Not linted by `pnpm lint` (scoped to src/test — see eslint.config.js);
 // console output is fine here, this is a script, not library code.
 console.log(
-  `smoke: dist/index.js loaded, TamgaClient constructed, constructor validation ran, heartbeat-window helpers resolved, ${fixtureNames.length} server-produced machine files verified, their kids recomputed, ${ED25519_FIXTURES.length} verified through a rotated signing-key set, and ${fingerprintVectors.vectors.length} fingerprint vectors matched OK`,
+  `smoke: dist/index.js loaded, TamgaClient constructed, constructor validation ran, heartbeat-window helpers resolved, ${fixtureNames.length} server-produced machine files verified, their kids recomputed, ${ED25519_FIXTURES.length} selected through a rotated signing-key set, and ${fingerprintVectors.vectors.length} fingerprint vectors matched OK`,
 );

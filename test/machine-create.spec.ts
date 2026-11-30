@@ -118,7 +118,9 @@ describe("TamgaClient.activateMachine", () => {
     expect(deleteCall[1].method).toBe("DELETE");
   });
 
-  it("does not auto-delete when autoDeleteOnOverage is false (default)", async () => {
+  it("rolls the machine back on an invalid verdict even without autoDeleteOnOverage", async () => {
+    // Before the 2026-11 hardening this was opt-in and covered only the
+    // over-limit codes; a SUSPENDED or mismatched verdict left the seat behind.
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
@@ -135,10 +137,14 @@ describe("TamgaClient.activateMachine", () => {
           }),
           { status: 200, headers: { "Content-Type": "application/vnd.api+json" } },
         ),
-      );
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", fetchMock);
 
-    await client().activateMachine("lic-1", "fp-1");
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const result = await client().activateMachine("lic-1", "fp-1");
+    expect(result.meta.code).toBe("TOO_MANY_MACHINES");
+    expect(result.machine).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect((fetchMock.mock.calls[2] as [URL, RequestInit])[1].method).toBe("DELETE");
   });
 });

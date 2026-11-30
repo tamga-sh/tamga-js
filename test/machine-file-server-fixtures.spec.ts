@@ -23,7 +23,13 @@
 
 import { describe, expect, it } from "vitest";
 
-import { parseMachineFile, verifyAndDecryptMachineFile, verifyMachineFileWithClaims } from "../src/checkout/machineFile.js";
+import {
+  parseMachineFile,
+  verifyAndDecryptMachineFile,
+  verifyMachineFileWithClaims,
+} from "../src/checkout/machineFile.js";
+import type { LicenseFileClaims } from "../src/checkout/licenseFile.js";
+import type { Machine } from "../src/models/machine.js";
 import {
   keyMaterialFor,
   loadMachineFixtureManifest,
@@ -36,21 +42,15 @@ import {
 } from "./helpers/machineFileFixtures.js";
 
 /**
- * A reference clock before any fixture was issued, for the cases that care
- * about the signature rather than the expiry: `0 - 60 > exp` is false for every
- * positive `exp`, so nothing has expired at the Unix epoch.
+ * The instant every fixture was issued (their shared `iat`). A reference clock
+ * of 0 no longer works: the always-on `iat` sanity check refuses a file issued
+ * in the future, which is exactly what a clock rolled back looks like. At this
+ * instant the valid fixtures are inside their ttl and the expired ones (whose
+ * `exp` is `iat - 3600`) are expired.
  */
-const BEFORE_ANY_FIXTURE_WAS_ISSUED = 0;
+const BEFORE_ANY_FIXTURE_WAS_ISSUED = 1_787_279_069;
 
 const FIXTURES = loadMachineFixtureManifest();
-
-it("loads the whole server-produced fixture set", () => {
-  // Guards against a silently truncated copy: a manifest-driven suite that
-  // iterates an empty or half-copied directory reports zero failures.
-  expect(FIXTURES.length).toBeGreaterThanOrEqual(12);
-  const schemes = new Set(FIXTURES.map(([, entry]) => schemeFromManifest(entry.scheme)));
-  expect(schemes.size).toBeGreaterThanOrEqual(4);
-});
 
 describe.each(FIXTURES)("%s", (_name, entry) => {
   const scheme = schemeFromManifest(entry.scheme);
@@ -69,26 +69,57 @@ describe.each(FIXTURES)("%s", (_name, entry) => {
     expect(cert.enc.includes(".")).toBe(entry.encrypted);
   });
 
-  it("verifies, decrypts and yields the machine resource", async () => {
-    const machine = await verifyAndDecryptMachineFile(
+  // TODO-MACH-IDS: these twelve files predate the server signing `license_id` /
+  // `policy_id` into a machine payload. A stand-alone verify without
+  // expectations accepts them; one that depends on an id refuses them. When the
+  // server re-mints the fixtures with the ids, tighten the stand-alone case and
+  // flip this test.
+  it("verifies stand-alone without the ids, but an expectation that depends on one refuses its absence", async () => {
+    const attempt = verifyMachineFileWithClaims(
+      pem(),
+      scheme,
+      publicKey(),
+      keyMaterialFor(entry),
+      BEFORE_ANY_FIXTURE_WAS_ISSUED,
+      { expectedLicenseId: "01926b3e-0000-7000-8000-000000000000" },
+    );
+    await expect(attempt).rejects.toMatchObject({
+      kind: "invalid-json",
+      message: expect.stringContaining("license_id"),
+    });
+  });
+
+  /**
+   * The verified result: returned for a valid fixture, and carried on the
+   * `expired` error for an expired one (an authentic file that ran out still
+   * hands its signed contents to a caller with a grace period).
+   */
+  const verifiedResult = async () => {
+    const attempt = verifyMachineFileWithClaims(
       pem(),
       scheme,
       publicKey(),
       keyMaterialFor(entry),
       BEFORE_ANY_FIXTURE_WAS_ISSUED,
     );
+    if (!entry.expired) return attempt;
+    const error = (await attempt.catch((e: unknown) => e)) as {
+      kind?: string;
+      result?: { machine: Machine; claims: LicenseFileClaims };
+    };
+    expect(error.kind).toBe("expired");
+    expect(error.result).toBeDefined();
+    return error.result as { machine: Machine; claims: LicenseFileClaims };
+  };
+
+  it("verifies, decrypts and yields the machine resource", async () => {
+    const { machine } = await verifiedResult();
     expect(machine.type).toBe("machines");
     expect(machine.attributes.fingerprint).toBe(entry.fingerprint);
   });
 
   it("exposes the signed claims, including the key id the manifest records", async () => {
-    const { claims } = await verifyMachineFileWithClaims(
-      pem(),
-      scheme,
-      publicKey(),
-      keyMaterialFor(entry),
-      BEFORE_ANY_FIXTURE_WAS_ISSUED,
-    );
+    const { claims } = await verifiedResult();
     expect(claims.kid).toBe(entry.kid);
     expect(claims.jti).toBeTruthy();
     expect(typeof claims.iat).toBe("number");

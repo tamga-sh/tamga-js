@@ -36,13 +36,49 @@ import type { LicenseScheme } from "../../src/models/policy.js";
 
 const enc = new TextEncoder();
 
+/** Identifiers the representative payloads carry (the server always signs them). */
+export const FIXTURE_LICENSE_ID = "01926b3e-0000-7000-8000-000000000000";
+export const FIXTURE_POLICY_ID = "01926b3e-0000-7000-8000-0000000000c1";
+export const FIXTURE_PRODUCT_ID = "01926b3e-0000-7000-8000-0000000000d1";
+export const FIXTURE_MACHINE_ID = "01926b3e-2222-7000-8000-000000000000";
+
+/** The representative license payload with `overrides` merged into `data.attributes`. */
+export function licensePayloadJsonWithAttributes(overrides: Record<string, unknown>): string {
+  const parsed = JSON.parse(representativeLicensePayloadJson()) as {
+    data: { attributes: Record<string, unknown> };
+  };
+  Object.assign(parsed.data.attributes, overrides);
+  return JSON.stringify(parsed);
+}
+
+/** The representative machine payload with `overrides` merged into `data.attributes`. */
+export function machinePayloadJsonWithAttributes(overrides: Record<string, unknown>): string {
+  const parsed = JSON.parse(representativeMachinePayloadJson()) as {
+    data: { attributes: Record<string, unknown> };
+  };
+  Object.assign(parsed.data.attributes, overrides);
+  return JSON.stringify(parsed);
+}
+
+/** A payload with `overrides` merged into the signed `meta` claims. */
+export function payloadJsonWithMeta(payloadJson: string, overrides: Record<string, unknown>): string {
+  const parsed = JSON.parse(payloadJson) as { meta: Record<string, unknown> };
+  Object.assign(parsed.meta, overrides);
+  return JSON.stringify(parsed);
+}
+
 export function representativeLicensePayloadJson(): string {
   return JSON.stringify({
     data: {
       type: "licenses",
-      id: "01926b3e-0000-7000-8000-000000000000",
+      id: FIXTURE_LICENSE_ID,
       attributes: {
         name: "Acme Corp",
+        policy_id: FIXTURE_POLICY_ID,
+        product_id: FIXTURE_PRODUCT_ID,
+        owner_id: null,
+        group_id: null,
+        environment_id: null,
         key: "lic-abc123",
         status: "ACTIVE",
         expiry: null,
@@ -82,8 +118,13 @@ export function representativeMachinePayloadJson(): string {
   return JSON.stringify({
     data: {
       type: "machines",
-      id: "01926b3e-2222-7000-8000-000000000000",
+      id: FIXTURE_MACHINE_ID,
       attributes: {
+        license_id: FIXTURE_LICENSE_ID,
+        policy_id: FIXTURE_POLICY_ID,
+        owner_id: null,
+        group_id: null,
+        environment_id: null,
         fingerprint: "fp-abc123",
         cores: 4,
         memory: null,

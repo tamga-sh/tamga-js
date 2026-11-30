@@ -235,8 +235,11 @@ describe("the fingerprint surface only grew", () => {
   });
 
   it("leaves an exhaustive switch over CheckoutError.kind exhaustive", () => {
-    // The compile-time half: a `never` default still type-checks, so no
-    // consumer's exhaustive match was widened by this change.
+    // The compile-time half. The 2026-11 hardening (cross-SDK error codes, B7)
+    // is the one deliberate widening of this union — a compile-time change for
+    // a consumer's exhaustive switch, recorded in the changeset — and the last
+    // twelve cases below are exactly that; every earlier kind keeps its name
+    // and meaning.
     const describeKind = (kind: CheckoutError["kind"]): string => {
       switch (kind) {
         case "malformed-pem":
@@ -249,6 +252,18 @@ describe("the fingerprint surface only grew", () => {
         case "ttl-out-of-range":
         case "expired":
         case "crypto":
+        case "product-mismatch":
+        case "policy-mismatch":
+        case "license-mismatch":
+        case "fingerprint-mismatch":
+        case "license-key-mismatch":
+        case "encryption-required":
+        case "expiry-required":
+        case "file-not-yet-valid":
+        case "license-suspended":
+        case "license-expired":
+        case "entitlements-missing":
+        case "entitlements-unavailable":
           return kind;
         default: {
           const exhaustive: never = kind;

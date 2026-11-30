@@ -20,7 +20,32 @@ export interface License {
 export interface LicenseAttributes {
   /** Optional display name. */
   name: string | null;
-  /** The raw license key string, if one is set (some licenses are keyless/token-only). */
+  /**
+   * The policy this license was issued under. Always present in a verified
+   * `.lic` payload (the server signs it); optional here because an online
+   * response may omit it.
+   */
+  policy_id?: string;
+  /**
+   * The product this license belongs to. One account has one signing key set
+   * for all its products, so a file of product A verifies in product B: pin
+   * this with `expectedProductId` when verifying offline, or `productId` on
+   * the client. Always present in a verified `.lic` payload.
+   */
+  product_id?: string;
+  /** Owning user, if any. */
+  owner_id?: string | null;
+  /** Owning group, if any. */
+  group_id?: string | null;
+  /** Environment the license is scoped to, if any. */
+  environment_id?: string | null;
+  /**
+   * The raw license key string, if one is set (some licenses are keyless/token-only).
+   *
+   * Never printed: on a license this SDK parsed, the property is
+   * non-enumerable and `toJSON` / `util.inspect` render it as `***`. Read it
+   * explicitly (`license.attributes.key`) when you need it.
+   */
   key: string | null;
   /**
    * Server-computed status string (not the same as {@link
@@ -39,7 +64,13 @@ export interface LicenseAttributes {
    * import("./policy.js").LicenseScheme}. `null` means a legacy plain/unsigned key.
    */
   scheme: string | null;
-  /** Whether checkout files for this license are encrypted by default. */
+  /**
+   * Whether this license's checkout files must be encrypted. A license-key
+   * credential, or a policy with `encrypted = true`, is refused a plain file
+   * with `422 ENCRYPTION_REQUIRED`; an older server ignored the flag at
+   * checkout and returned plain files regardless, so offline verification
+   * should still pass `requireEncrypted: true`.
+   */
   encrypted: boolean;
   /** Strict mode flag (server-side semantics not yet SDK-relevant). */
   strict: boolean;
@@ -49,6 +80,22 @@ export interface LicenseAttributes {
   max_machines: number | null;
   /** Per-license override of `policy.max_users`, if set. */
   max_users: number | null;
+  /** Per-license override of `policy.max_cores`, if set. */
+  max_cores?: number | null;
+  /** Per-license override of `policy.max_memory` (megabytes), if set. */
+  max_memory?: number | null;
+  /** Per-license override of `policy.max_disk` (megabytes), if set. */
+  max_disk?: number | null;
+  /** Per-license override of `policy.max_processes`, if set. */
+  max_processes?: number | null;
+  /**
+   * Entitlement **codes** the license holds, sorted ascending. Present only in
+   * checkout payloads from a server that signs them; `undefined` on ordinary
+   * license JSON and on files an older server produced. Gate on this signed
+   * list (offline: `requiredEntitlements`), never on `included`, which is
+   * unsigned.
+   */
+  entitlements?: string[] | null;
   /** Timestamp of the last successful validation, unless suppressed via `skip_touch`. */
   last_validated_at: string | null;
   /** Timestamp of the last successful check-in. */

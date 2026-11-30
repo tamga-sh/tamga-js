@@ -12,8 +12,9 @@
  * its signing key, is authentic and its license may well still be valid — but
  * it fails against the current key with exactly the error a forgery produces,
  * and the caller has no way to tell "my key set is stale" from "this file was
- * tampered with". The first calls for fetching the key set or shipping an
- * update; the second calls for refusing the customer. A paying customer holding
+ * tampered with". The first calls for shipping an update with the new key (a
+ * vendor backend may refetch its key set); the second calls for refusing the
+ * customer. A paying customer holding
  * a valid file gets locked out, and the error sends support to the wrong place.
  *
  * ## How the `kid` is used, and why that is safe
@@ -30,10 +31,9 @@
  * in 0.4.4 is that a file no longer chooses which key its signature is checked
  * against, and no unverified ciphertext is decrypted except to read that one
  * claim. Trying every key is sound because a `SigningKeySet` can only be built
- * from keys the caller supplies — the account's published key set
- * ({@link import("../client.js").TamgaClient.getSigningKeySet}) or public keys
- * embedded in the application binary ({@link SigningKeySet.fromPublicKeys}) —
- * never from anything the file carries.
+ * from keys the caller supplies, never from anything the file carries. Which
+ * source is acceptable depends on who runs the code: see the trust-anchor note
+ * on {@link SigningKeySet}.
  *
  * ## Ed25519 only
  *
@@ -78,19 +78,25 @@ export interface SigningKeyIdMismatch {
 /**
  * A set of trusted Ed25519 public keys, indexed by `kid`.
  *
- * Build one from the account's published key set with
- * {@link import("../client.js").TamgaClient.getSigningKeySet}, from already
- * fetched resources with {@link SigningKeySet.fromResources}, or from keys
- * embedded in the binary — no network at all — with
- * {@link SigningKeySet.fromPublicKeys}. Then pass it to
+ * ⚠️ **Trust anchor.** An application installed on a customer's machine or
+ * site must build this with {@link SigningKeySet.fromPublicKeys} from keys
+ * compiled into its build, and must never merge keys fetched at runtime into
+ * it: a rogue host, a TLS-intercepting proxy or an edited config could inject
+ * its own key and sign any license. Rotation is handled by shipping the new
+ * public key in a release *before* rotating, and keeping retired keys in the
+ * set. {@link import("../client.js").TamgaClient.getSigningKeySet} and
+ * {@link SigningKeySet.fromResources} are for backends the vendor controls.
+ *
+ * Pass the set to
  * {@link import("./licenseFile.js").verifyLicenseFileWithKeySet} or
  * {@link import("./machineFile.js").verifyMachineFileWithKeySet}.
  *
  * Immutable once built, and cheap to hold: a rotation *adds* a key rather than
  * invalidating the ones already there, so a cached set only ever goes stale for
  * files signed *after* it was fetched — which is exactly what an
- * `"unknown-key-id"` {@link import("../errors.js").SigningKeyError} names, and
- * the signal to fetch again.
+ * `"unknown-key-id"` {@link import("../errors.js").SigningKeyError} names. For
+ * an installed application the remedy is a release carrying the new key; only
+ * a vendor backend refetches.
  */
 export class SigningKeySet {
   /** `kid` → raw 32-byte public key, in insertion order. */
@@ -145,6 +151,9 @@ export class SigningKeySet {
   /**
    * Builds a key set from the account's published key set, as returned by
    * {@link import("../client.js").TamgaClient.listSigningKeys}.
+   *
+   * ⚠️ Vendor backends only — an installed application must not trust keys it
+   * fetched at runtime; see the trust-anchor note on {@link SigningKeySet}.
    *
    * **The `kid` is taken from each resource's `id`, which *is* the `kid`** —
    * the server sets it from the same value it writes into a file's claim, so no
