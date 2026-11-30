@@ -72,5 +72,13 @@
     "license-key",
     "activation",
     "entitlements"
-  ]
+  ],
+  "pnpm": {
+    "overrides": {
+      "tsup>esbuild": "^0.28.2",
+      "test-exclude>glob": "^13.0.7",
+      "test-exclude>minimatch": "^11.0.1",
+      "glob>minimatch": "^11.0.1"
+    }
+  }
 }
