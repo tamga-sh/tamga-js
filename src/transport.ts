@@ -481,8 +481,8 @@ async function doFetch(
     } catch (error) {
       throw new TamgaNetworkError(
         deadline.expired
-          ? `network request to ${url.toString()} timed out after ${timeoutMs}ms`
-          : `network request to ${url.toString()} failed: ${error instanceof Error ? error.message : String(error)}`,
+          ? `network request to ${describeUrl(url)} timed out after ${timeoutMs}ms`
+          : `network request to ${describeUrl(url)} failed: ${error instanceof Error ? error.message : String(error)}`,
         error,
       );
     } finally {
@@ -496,6 +496,17 @@ async function doFetch(
     const delay = retryDelayMs(attempt, parseRetryAfter(response));
     await new Promise((resolve) => setTimeout(resolve, delay));
   }
+}
+
+/**
+ * The URL as it may appear in an error message: origin and path only.
+ *
+ * The query string is dropped because the `{ kind: "query" }` auth transport
+ * puts the credential there, and error messages end up in logs and crash
+ * reports.
+ */
+function describeUrl(url: URL): string {
+  return `${url.origin}${url.pathname}`;
 }
 
 /**

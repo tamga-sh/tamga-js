@@ -429,12 +429,24 @@ function finishLicenseFile(plaintext: Uint8Array, now: number | undefined): Veri
   // The signature proves the file is authentic. It does not prove it is still
   // valid — that is this check, and skipping it is what made v1 files
   // permanent.
-  if (typeof claims.exp === "number") {
-    const reference = now ?? Math.floor(Date.now() / 1000);
-    if (reference - CLOCK_SKEW_TOLERANCE_SECONDS > claims.exp) {
-      throw CheckoutError.expired(claims.exp);
-    }
-  }
+  enforceExpiry(claims, now);
 
   return { license: (payload as { data: License }).data, claims };
+}
+
+/**
+ * Enforces the signed `exp` claim. An absent (or `null`) `exp` is a file that
+ * never expires; one that is present but not a finite number is refused rather
+ * than read as absent, which would let a malformed claim switch expiry off.
+ */
+export function enforceExpiry(claims: { exp?: unknown }, now: number | undefined): void {
+  const exp = claims.exp;
+  if (exp === undefined || exp === null) return;
+  if (typeof exp !== "number" || !Number.isFinite(exp)) {
+    throw CheckoutError.invalidJson("signed 'exp' claim must be a number");
+  }
+  const reference = now ?? Math.floor(Date.now() / 1000);
+  if (reference - CLOCK_SKEW_TOLERANCE_SECONDS > exp) {
+    throw CheckoutError.expired(exp);
+  }
 }

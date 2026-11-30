@@ -100,7 +100,7 @@ import { verifyEcdsaP256 } from "../crypto/ecdsa.js";
 import { deriveHkdfKey, MACHINE_FILE_KEY_SALT } from "../crypto/hkdf.js";
 import { decryptAesGcm } from "../crypto/aesGcm.js";
 import { base64Decode } from "../internal/base64.js";
-import { CLOCK_SKEW_TOLERANCE_SECONDS } from "./licenseFile.js";
+import { enforceExpiry } from "./licenseFile.js";
 import { findVerifyingKey, labelKeySetFailure, probeKeyIdClaim, type SigningKeySet } from "./keySet.js";
 import type { LicenseFileClaims } from "./licenseFile.js";
 import type { Machine } from "../models/machine.js";
@@ -574,12 +574,7 @@ function finishMachineFile(plaintext: Uint8Array, now: number | undefined): Veri
   // The signature proves the file is authentic. It does not prove it is still
   // valid — that is this check. `exp` is absent when checkout was made without
   // a `ttl`, which is a file that genuinely never expires, not an error.
-  if (typeof claims.exp === "number") {
-    const reference = now ?? Math.floor(Date.now() / 1000);
-    if (reference - CLOCK_SKEW_TOLERANCE_SECONDS > claims.exp) {
-      throw CheckoutError.expired(claims.exp);
-    }
-  }
+  enforceExpiry(claims, now);
 
   return { machine: (payload as { data: Machine }).data, claims };
 }
