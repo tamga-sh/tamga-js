@@ -17,7 +17,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ["18", "20", "22"]
+        # 22.12 is the floor (`engines.node`): the oldest release that runs
+        # vite 7 / vitest 4 and loads the ESM-only @noble packages from CJS
+        # via require(esm). 24 is the current LTS, 26 the newest line.
+        # Node 20 reached end of life on 2026-04-30 and is not tested.
+        node: ["22.12", "24", "26"]
     steps:
       - uses: actions/checkout@v7
 
@@ -25,6 +29,12 @@ jobs:
         timeout-minutes: 10
         with:
           node-version: ${{ matrix.node }}
+
+      # The corepack bundled with Node 22.12.0 predates npm's signing-key
+      # rotation and cannot verify the registry's signatures ("Cannot find
+      # matching keyid"), so every leg gets a current one.
+      - run: npm install -g corepack@latest
+        timeout-minutes: 5
 
       - run: corepack enable
 
@@ -91,7 +101,7 @@ jobs:
       - uses: actions/setup-node@v7
         timeout-minutes: 10
         with:
-          node-version: "20"
+          node-version: "22"
 
       - run: corepack enable
 

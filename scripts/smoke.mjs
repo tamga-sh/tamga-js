@@ -104,39 +104,29 @@ for (const name of fixtureNames) {
       ? undefined
       : { licenseKey: entry.license_key, fingerprint: entry.fingerprint };
 
-  // Stand-alone verification needs no `license_id` / `policy_id` (TODO-MACH-IDS:
-  // these fixtures predate the server signing them). Anchored to the file's own
-  // issue time — never the wall clock, since `exp` is `iat ± 3600`.
+  // LEGACY, NO IDS: these files predate the server signing `license_id` /
+  // `policy_id` (2026-09-06), and every public entry point now refuses such a
+  // file. The refusal must come AFTER the signature and the decryption pass —
+  // that is what makes it an interop check on every runtime: a runtime whose
+  // WebCrypto or hashing differs fails earlier with a "crypto" error, and a
+  // corrupted public key must still fail as "crypto"/"signature".
+  // TODO: assert the verified machine here once the API team supplies
+  // server-regenerated fixtures that carry the ids.
   const ISSUED_AT = 1_787_279_069;
-  let expired = false;
-  let verified;
   try {
-    verified = await verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial, ISSUED_AT);
+    await verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial, ISSUED_AT);
+    throw new Error(`smoke test failed: ${name} was accepted without its signed license_id`);
   } catch (err) {
-    if (err?.kind !== "expired") throw err;
-    expired = true;
-    verified = err.result;
-  }
-  if (verified?.claims?.kid !== entry.kid) {
-    throw new Error(`smoke test failed: ${name} reported kid ${verified?.claims?.kid}, expected ${entry.kid}`);
-  }
-  if (expired !== entry.expired) {
-    throw new Error(
-      `smoke test failed: ${name} expiry verdict was ${expired}, manifest says ${entry.expired}`,
-    );
-  }
-  if (verified.machine?.attributes?.fingerprint !== entry.fingerprint) {
-    throw new Error(`smoke test failed: ${name} did not yield the expected machine resource`);
+    if (err?.kind !== "invalid-json" || !String(err.message).includes("license_id")) throw err;
   }
 
-  // An expectation that depends on an id must refuse its absence, not pass.
+  const wrongKey = publicKey.slice();
+  wrongKey[wrongKey.length - 1] ^= 0xff;
   try {
-    await verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial, ISSUED_AT, {
-      expectedLicenseId: "anything",
-    });
-    throw new Error(`smoke test failed: ${name} passed expectedLicenseId without a signed license_id`);
+    await verifyMachineFileWithClaims(pem, scheme, wrongKey, keyMaterial, ISSUED_AT);
+    throw new Error(`smoke test failed: ${name} verified against a corrupted public key`);
   } catch (err) {
-    if (err?.kind !== "invalid-json") throw err;
+    if (err?.kind !== "crypto" || err?.reason !== "signature") throw err;
   }
 }
 
@@ -184,18 +174,14 @@ for (const name of ED25519_FIXTURES) {
     throw new Error(`smoke test failed: key set did not index ${name} under ${entry.kid}`);
   }
 
-  let verified;
+  // Key selection by `kid` and the signature are proven by the refusal's kind:
+  // `invalid-json` about `license_id` is only reachable after a key in the set
+  // verified the signature and the payload's `kid` claim was read.
   try {
-    verified = await verifyMachineFileWithKeySet(pem, keySet, keyMaterial, 1_787_279_069);
+    await verifyMachineFileWithKeySet(pem, keySet, keyMaterial, 1_787_279_069);
+    throw new Error(`smoke test failed: ${name} was accepted without its signed license_id`);
   } catch (err) {
-    // An expired fixture still hands its verified contents to the caller.
-    if (err?.kind !== "expired" || !entry.expired) throw err;
-    verified = err.result;
-  }
-  if (verified?.claims?.kid !== entry.kid) {
-    throw new Error(
-      `smoke test failed: ${name} verified through a key set but reported kid ${verified?.claims?.kid}`,
-    );
+    if (err?.kind !== "invalid-json" || !String(err.message).includes("license_id")) throw err;
   }
 
   // ...and a set that predates the rotation must fail distinguishably rather
@@ -299,5 +285,5 @@ client.dispose();
 // Not linted by `pnpm lint` (scoped to src/test — see eslint.config.js);
 // console output is fine here, this is a script, not library code.
 console.log(
-  `smoke: dist/index.js loaded, TamgaClient constructed, constructor validation ran, heartbeat-window helpers resolved, ${fixtureNames.length} server-produced machine files verified, their kids recomputed, ${ED25519_FIXTURES.length} selected through a rotated signing-key set, and ${fingerprintVectors.vectors.length} fingerprint vectors matched OK`,
+  `smoke: dist/index.js loaded, TamgaClient constructed, constructor validation ran, heartbeat-window helpers resolved, ${fixtureNames.length} legacy (no-ids) server-produced machine files signature-and-decryption checked, their kids recomputed, ${ED25519_FIXTURES.length} selected through a rotated signing-key set, and ${fingerprintVectors.vectors.length} fingerprint vectors matched OK`,
 );

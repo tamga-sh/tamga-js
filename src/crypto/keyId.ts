@@ -33,7 +33,7 @@
  * key-set construction to become `async` for no benefit.
  */
 
-import { sha256 } from "@noble/hashes/sha2";
+import { sha256 } from "@noble/hashes/sha2.js";
 
 /** How many leading digest bytes the server takes. */
 const KEY_ID_BYTE_LENGTH = 8;

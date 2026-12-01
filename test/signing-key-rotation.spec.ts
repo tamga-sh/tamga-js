@@ -13,7 +13,7 @@
  * vectors in `test/signing-key-id.spec.ts`.
  */
 
-import { ed25519 } from "@noble/curves/ed25519";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { describe, expect, it } from "vitest";
 
 import { SigningKeySet } from "../src/checkout/keySet.js";

@@ -22,7 +22,7 @@
  * strictly worse trust posture for a *verifier*.
  */
 
-import { ed25519 } from "@noble/curves/ed25519";
+import { ed25519 } from "@noble/curves/ed25519.js";
 
 /**
  * Verifies an Ed25519 `signature` over `message` using the account's raw

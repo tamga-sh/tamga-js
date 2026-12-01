@@ -4,13 +4,14 @@
  * options work, and `verifyLicenseAndMachine` cross-checks the pair.
  */
 
-import { ed25519 } from "@noble/curves/ed25519";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { describe, expect, it } from "vitest";
 
 import { SigningKeySet } from "../src/checkout/keySet.js";
 import {
   verifyAndDecryptMachineFile,
   verifyMachineFileWithClaims,
+  verifyMachineFileWithKeySet,
 } from "../src/checkout/machineFile.js";
 import { verifyLicenseAndMachine } from "../src/checkout/pair.js";
 import { deriveHkdfKey, deriveLicenseFileKey, MACHINE_FILE_KEY_SALT } from "../src/crypto/hkdf.js";
@@ -63,30 +64,64 @@ describe("B1: lossless verified machine", () => {
     expect(machine.attributes.environment_id).toBe("e-1");
   });
 
-  // TODO-MACH-IDS: stand-alone verification may leave the ids absent until the
-  // server-produced fixtures are regenerated with them.
-  it.each(["license_id", "policy_id"])("a stand-alone verify without expectations accepts a payload lacking %s", async (field) => {
-    const { pem, publicKey } = await buildMachinePem(
-      "ED25519_SIGN",
-      machinePayloadJsonWithAttributes({ [field]: undefined }),
-    );
-    const machine = await verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW);
-    expect(machine.attributes[field as "license_id" | "policy_id"]).toBeUndefined();
+  // `license_id` and `policy_id` are signed by the server since 2026-09-06
+  // (tamga-api 748edba) and are required on EVERY verified `.mach`, at every
+  // entry point. Machine files issued earlier lack them and are refused:
+  // check them out again.
+  describe.each(["license_id", "policy_id"] as const)("a payload lacking the signed %s", (field) => {
+    const payload = () => machinePayloadJsonWithAttributes({ [field]: undefined });
+
+    it("is refused by verifyAndDecryptMachineFile, with no expectations set", async () => {
+      const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", payload());
+      const error = await rejection(verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW));
+      expect(error.kind).toBe("invalid-json");
+      expect(error.message).toContain(field);
+    });
+
+    it("is refused by verifyMachineFileWithClaims", async () => {
+      const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", payload());
+      const error = await rejection(verifyMachineFileWithClaims(pem, "ED25519_SIGN", publicKey, undefined, NOW));
+      expect(error.message).toContain(field);
+    });
+
+    it("is refused by verifyMachineFileWithKeySet", async () => {
+      const { secretKey, publicKey } = ed25519.keygen();
+      const pem = await buildEd25519MachinePemWithKey(payload(), secretKey);
+      const keySet = SigningKeySet.fromPublicKeys([base64Encode(publicKey)]);
+      const error = await rejection(verifyMachineFileWithKeySet(pem, keySet, undefined, NOW));
+      expect(error.kind).toBe("invalid-json");
+      expect(error.message).toContain(field);
+    });
+
+    it("is refused through an encrypted file too", async () => {
+      const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", payload(), machineKey());
+      const error = await rejection(
+        verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, { licenseKey: KEY, fingerprint: FINGERPRINT }, NOW),
+      );
+      expect(error.message).toContain(field);
+    });
+
+    it("is refused by the pair helper", async () => {
+      const { secretKey, publicKey } = ed25519.keygen();
+      const lic = await buildLicensePem(representativeLicensePayloadJson(), secretKey);
+      const mach = await buildEd25519MachinePemWithKey(payload(), secretKey);
+      const keySet = SigningKeySet.fromPublicKeys([base64Encode(publicKey)]);
+      const error = await rejection(verifyLicenseAndMachine(lic, mach, KEY, FINGERPRINT, keySet, { now: NOW }));
+      expect(error.kind).toBe("invalid-json");
+      expect(error.message).toContain(field);
+    });
   });
 
-  it.each([
-    ["license_id", { expectedLicenseId: FIXTURE_LICENSE_ID }],
-    ["policy_id", { expectedPolicyIds: [FIXTURE_POLICY_ID] }],
-  ] as const)("an expectation that depends on %s makes its absence a payload error, never a pass", async (field, options) => {
-    const { pem, publicKey } = await buildMachinePem(
-      "ED25519_SIGN",
-      machinePayloadJsonWithAttributes({ [field]: undefined }),
-    );
-    const error = await rejection(
-      verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW, options),
-    );
-    expect(error.kind).toBe("invalid-json");
-    expect(error.message).toContain(field);
+  it("accepts a fully formed machine payload at every entry point", async () => {
+    const payload = machinePayloadJsonWithAttributes({ owner_id: "o-1", group_id: "g-1", environment_id: "e-1" });
+    const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", payload);
+    await expect(verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW)).resolves.toBeDefined();
+    const { secretKey, publicKey: keySetKey } = ed25519.keygen();
+    const keySetPem = await buildEd25519MachinePemWithKey(payload, secretKey);
+    const keySet = SigningKeySet.fromPublicKeys([base64Encode(keySetKey)]);
+    await expect(verifyMachineFileWithKeySet(keySetPem, keySet, undefined, NOW)).resolves.toMatchObject({
+      machine: { attributes: { license_id: FIXTURE_LICENSE_ID, policy_id: FIXTURE_POLICY_ID } },
+    });
   });
 
   it("a present id of the wrong type is a payload error even without expectations", async () => {
