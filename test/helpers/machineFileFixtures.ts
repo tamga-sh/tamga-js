@@ -35,6 +35,11 @@ export interface MachineFixtureEntry {
   license_key: string | null;
   fingerprint: string;
   expired: boolean;
+  /** `data.id` of the machine the file describes. */
+  machine_id: string;
+  /** The signed `license_id` / `policy_id` of that machine. */
+  license_id: string;
+  policy_id: string;
   /** The server's Rust variant name — map with {@link schemeFromManifest}. */
   scheme: string;
 }

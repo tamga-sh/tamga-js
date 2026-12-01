@@ -104,22 +104,36 @@ for (const name of fixtureNames) {
       ? undefined
       : { licenseKey: entry.license_key, fingerprint: entry.fingerprint };
 
-  // LEGACY, NO IDS: these files predate the server signing `license_id` /
-  // `policy_id` (2026-09-06), and every public entry point now refuses such a
-  // file. The refusal must come AFTER the signature and the decryption pass —
-  // that is what makes it an interop check on every runtime: a runtime whose
-  // WebCrypto or hashing differs fails earlier with a "crypto" error, and a
-  // corrupted public key must still fail as "crypto"/"signature".
-  // TODO: assert the verified machine here once the API team supplies
-  // server-regenerated fixtures that carry the ids.
-  const ISSUED_AT = 1_787_279_069;
+  // Evaluated at the file's own issue time (`iat` = 2026-12-01T00:00:00Z) —
+  // never the wall clock, since `exp` is `iat ± 3600`.
+  const ISSUED_AT = 1_796_083_200;
+  let expired = false;
+  let verified;
   try {
-    await verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial, ISSUED_AT);
-    throw new Error(`smoke test failed: ${name} was accepted without its signed license_id`);
+    verified = await verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial, ISSUED_AT);
   } catch (err) {
-    if (err?.kind !== "invalid-json" || !String(err.message).includes("license_id")) throw err;
+    // An expired fixture still hands its verified contents to the caller.
+    if (err?.kind !== "expired") throw err;
+    expired = true;
+    verified = err.result;
+  }
+  if (expired !== entry.expired) {
+    throw new Error(
+      `smoke test failed: ${name} expiry verdict was ${expired}, manifest says ${entry.expired}`,
+    );
+  }
+  const attributes = verified?.machine?.attributes;
+  if (
+    verified?.claims?.kid !== entry.kid ||
+    verified.machine.id !== entry.machine_id ||
+    attributes?.fingerprint !== entry.fingerprint ||
+    attributes?.license_id !== entry.license_id ||
+    attributes?.policy_id !== entry.policy_id
+  ) {
+    throw new Error(`smoke test failed: ${name} did not yield the machine the manifest records`);
   }
 
+  // A corrupted public key must still fail as a signature failure.
   const wrongKey = publicKey.slice();
   wrongKey[wrongKey.length - 1] ^= 0xff;
   try {
@@ -138,8 +152,11 @@ for (const name of fixtureNames) {
 // that catches a runtime whose SHA-256 or text encoding differs, and it is
 // checked against values this SDK did not produce.
 
+// The server stamps the kid of the account's Ed25519 key into every file, so
+// it is the hash of the signing key only for the Ed25519 fixtures.
 for (const name of fixtureNames) {
   const entry = manifest[name];
+  if (entry.scheme !== "Ed25519Sign") continue;
   const computed = signingKeyId(entry.public_key_b64);
   if (computed !== entry.kid) {
     throw new Error(
@@ -174,14 +191,18 @@ for (const name of ED25519_FIXTURES) {
     throw new Error(`smoke test failed: key set did not index ${name} under ${entry.kid}`);
   }
 
-  // Key selection by `kid` and the signature are proven by the refusal's kind:
-  // `invalid-json` about `license_id` is only reachable after a key in the set
-  // verified the signature and the payload's `kid` claim was read.
+  let verified;
   try {
-    await verifyMachineFileWithKeySet(pem, keySet, keyMaterial, 1_787_279_069);
-    throw new Error(`smoke test failed: ${name} was accepted without its signed license_id`);
+    verified = await verifyMachineFileWithKeySet(pem, keySet, keyMaterial, 1_796_083_200);
   } catch (err) {
-    if (err?.kind !== "invalid-json" || !String(err.message).includes("license_id")) throw err;
+    // An expired fixture still hands its verified contents to the caller.
+    if (err?.kind !== "expired" || !entry.expired) throw err;
+    verified = err.result;
+  }
+  if (verified?.claims?.kid !== entry.kid || verified.machine.attributes.license_id !== entry.license_id) {
+    throw new Error(
+      `smoke test failed: ${name} verified through a key set but reported kid ${verified?.claims?.kid}`,
+    );
   }
 
   // ...and a set that predates the rotation must fail distinguishably rather
@@ -285,5 +306,5 @@ client.dispose();
 // Not linted by `pnpm lint` (scoped to src/test — see eslint.config.js);
 // console output is fine here, this is a script, not library code.
 console.log(
-  `smoke: dist/index.js loaded, TamgaClient constructed, constructor validation ran, heartbeat-window helpers resolved, ${fixtureNames.length} legacy (no-ids) server-produced machine files signature-and-decryption checked, their kids recomputed, ${ED25519_FIXTURES.length} selected through a rotated signing-key set, and ${fingerprintVectors.vectors.length} fingerprint vectors matched OK`,
+  `smoke: dist/index.js loaded, TamgaClient constructed, constructor validation ran, heartbeat-window helpers resolved, ${fixtureNames.length} server-produced machine files verified, their kids recomputed, ${ED25519_FIXTURES.length} verified through a rotated signing-key set, and ${fingerprintVectors.vectors.length} fingerprint vectors matched OK`,
 );
