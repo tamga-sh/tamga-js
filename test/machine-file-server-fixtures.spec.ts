@@ -24,16 +24,14 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  LEGACY_PAYLOAD_WITHOUT_IDS,
   parseMachineFile,
-  verifyAndDecryptMachineFile as verifyAndDecryptStrict,
-  verifyMachineFileWithClaims as verifyClaimsStrict,
-  type MachineVerifyOptions,
+  verifyAndDecryptMachineFile,
+  verifyMachineFileWithClaims,
 } from "../src/checkout/machineFile.js";
-import type { LicenseScheme } from "../src/models/policy.js";
 import type { LicenseFileClaims } from "../src/checkout/licenseFile.js";
 import type { Machine } from "../src/models/machine.js";
 import {
+  type MachineFixtureEntry,
   keyMaterialFor,
   loadMachineFixtureManifest,
   publicKeyFor,
@@ -44,48 +42,16 @@ import {
   signedClaimsOf,
 } from "./helpers/machineFileFixtures.js";
 
-/**
- * The instant every fixture was issued (their shared `iat`). A reference clock
- * of 0 no longer works: the always-on `iat` sanity check refuses a file issued
- * in the future, which is exactly what a clock rolled back looks like. At this
- * instant the valid fixtures are inside their ttl and the expired ones (whose
- * `exp` is `iat - 3600`) are expired.
- */
-const BEFORE_ANY_FIXTURE_WAS_ISSUED = 1_787_279_069;
-
 const FIXTURES = loadMachineFixtureManifest();
 
 /**
- * LEGACY, NO IDS. These twelve server-minted files were issued before the
- * server signed `license_id` / `policy_id` into a machine payload (2026-09-06,
- * tamga-api 748edba), and every public entry point now refuses such a file. They
- * stay because they are the only ground truth for the CRYPTO STAGE (alg
- * grammar, the four signature schemes, the dot-separated `enc`, HKDF, expiry),
- * and are verified through the non-exported {@link LEGACY_PAYLOAD_WITHOUT_IDS}
- * seam. The payload stage — what a file with the ids looks like — is covered by
- * `test/machine-verify-options.spec.ts` with files from this repo's own test
- * signer that mirror the real attribute set.
- *
- * TODO: when the API team supplies server-regenerated fixtures carrying the ids,
- * swap them in, delete the seam and these two wrappers, and remove the
- * "refused by the public entry point" test below.
+ * The reference clock for a fixture: its own signed `meta.iat`, never the wall
+ * clock. `exp` is `iat ± 3600`, so at `iat` the valid fixtures are inside their
+ * ttl and the expired ones are expired, on any machine at any date — and the
+ * always-on `iat` sanity check is satisfied (a file issued in the future is
+ * refused).
  */
-const LEGACY_NO_IDS = { [LEGACY_PAYLOAD_WITHOUT_IDS]: true } as unknown as MachineVerifyOptions;
-type KeyMaterial = Parameters<typeof verifyAndDecryptStrict>[3];
-const verifyAndDecryptMachineFile = (
-  pem: string,
-  scheme: LicenseScheme,
-  publicKey: Uint8Array,
-  keyMaterial?: KeyMaterial,
-  now?: number,
-) => verifyAndDecryptStrict(pem, scheme, publicKey, keyMaterial, now, LEGACY_NO_IDS);
-const verifyMachineFileWithClaims = (
-  pem: string,
-  scheme: LicenseScheme,
-  publicKey: Uint8Array,
-  keyMaterial?: KeyMaterial,
-  now?: number,
-) => verifyClaimsStrict(pem, scheme, publicKey, keyMaterial, now, LEGACY_NO_IDS);
+const issuedAt = async (entry: MachineFixtureEntry): Promise<number> => (await signedClaimsOf(entry)).iat;
 
 describe.each(FIXTURES)("%s", (_name, entry) => {
   const scheme = schemeFromManifest(entry.scheme);
@@ -104,20 +70,37 @@ describe.each(FIXTURES)("%s", (_name, entry) => {
     expect(cert.enc.includes(".")).toBe(entry.encrypted);
   });
 
-  it("is refused by the public entry point for lacking the signed ids — after the signature and decryption pass", async () => {
-    // These files were issued before 2026-09-06. A caller must check them out
-    // again. Reaching this error proves the signature and (for encrypted files)
-    // the decryption already succeeded.
-    await expect(
-      verifyAndDecryptStrict(
-        pem(),
-        scheme,
-        publicKey(),
-        keyMaterialFor(entry),
-        BEFORE_ANY_FIXTURE_WAS_ISSUED,
-      ),
-    ).rejects.toMatchObject({ kind: "invalid-json", message: expect.stringContaining("license_id") });
+  it("carries the ids the manifest records, signed by the server", async () => {
+    const { machine } = await verifiedResult();
+    expect(machine.id).toBe(entry.machine_id);
+    expect(machine.attributes.license_id).toBe(entry.license_id);
+    expect(machine.attributes.policy_id).toBe(entry.policy_id);
+    // The regenerated files come from the real serializer: a machine that has
+    // not heartbeated yet.
+    expect(machine.attributes.heartbeat_status).toBe("NOT_STARTED");
+    expect(machine.attributes.last_heartbeat_at).toBeNull();
+    expect(machine.attributes.next_heartbeat_at).toBeNull();
   });
+
+  // The expiry check precedes the license/policy expectations, so an expired
+  // fixture can only show the expiry; the valid ones show the expectations.
+  if (!entry.expired) {
+    it("is refused when the caller expects another license or policy", async () => {
+      const attempt = async (options: { expectedLicenseId?: string; expectedPolicyIds?: string[] }) =>
+        verifyMachineFileWithClaims(
+          pem(),
+          scheme,
+          publicKey(),
+          keyMaterialFor(entry),
+          await issuedAt(entry),
+          options,
+        );
+      await expect(attempt({ expectedLicenseId: entry.license_id })).resolves.toBeDefined();
+      await expect(attempt({ expectedLicenseId: "other" })).rejects.toMatchObject({ code: "LICENSE_MISMATCH" });
+      await expect(attempt({ expectedPolicyIds: [entry.policy_id] })).resolves.toBeDefined();
+      await expect(attempt({ expectedPolicyIds: ["other"] })).rejects.toMatchObject({ code: "POLICY_MISMATCH" });
+    });
+  }
 
   /**
    * The verified result: returned for a valid fixture, and carried on the
@@ -130,7 +113,7 @@ describe.each(FIXTURES)("%s", (_name, entry) => {
       scheme,
       publicKey(),
       keyMaterialFor(entry),
-      BEFORE_ANY_FIXTURE_WAS_ISSUED,
+      await issuedAt(entry),
     );
     if (!entry.expired) return attempt;
     const error = (await attempt.catch((e: unknown) => e)) as {
@@ -191,7 +174,7 @@ describe.each(FIXTURES)("%s", (_name, entry) => {
         scheme,
         publicKey(),
         keyMaterialFor(entry),
-        BEFORE_ANY_FIXTURE_WAS_ISSUED,
+        await issuedAt(entry),
       ),
     ).rejects.toMatchObject({ kind: "crypto" });
   });
@@ -207,7 +190,7 @@ describe.each(FIXTURES)("%s", (_name, entry) => {
         scheme,
         publicKey(),
         keyMaterialFor(entry),
-        BEFORE_ANY_FIXTURE_WAS_ISSUED,
+        await issuedAt(entry),
       ),
     ).rejects.toMatchObject({ kind: "crypto" });
   });
@@ -224,7 +207,7 @@ describe.each(FIXTURES)("%s", (_name, entry) => {
         scheme,
         publicKey(),
         keyMaterialFor(entry),
-        BEFORE_ANY_FIXTURE_WAS_ISSUED,
+        await issuedAt(entry),
       ),
     ).rejects.toMatchObject({ kind: "unsupported-algorithm" });
   });
@@ -241,7 +224,7 @@ describe.each(FIXTURES)("%s", (_name, entry) => {
         scheme,
         publicKey(),
         keyMaterialFor(entry),
-        BEFORE_ANY_FIXTURE_WAS_ISSUED,
+        await issuedAt(entry),
       ),
     ).rejects.toMatchObject({ kind: "unsupported-algorithm" });
   });
@@ -253,7 +236,7 @@ describe.each(FIXTURES)("%s", (_name, entry) => {
         "RSA_2048_JWT_RS256",
         publicKey(),
         keyMaterialFor(entry),
-        BEFORE_ANY_FIXTURE_WAS_ISSUED,
+        await issuedAt(entry),
       ),
     ).rejects.toMatchObject({ kind: "scheme-not-supported" });
   });
@@ -268,7 +251,7 @@ describe.each(FIXTURES)("%s", (_name, entry) => {
           scheme,
           publicKey(),
           { licenseKey: entry.license_key ?? "", fingerprint: "not-this-machine" },
-          BEFORE_ANY_FIXTURE_WAS_ISSUED,
+          await issuedAt(entry),
         ),
       ).rejects.toMatchObject({ kind: "crypto" });
     });
@@ -280,7 +263,7 @@ describe.each(FIXTURES)("%s", (_name, entry) => {
           scheme,
           publicKey(),
           { licenseKey: "TAMGA-WRONG-KEY", fingerprint: entry.fingerprint },
-          BEFORE_ANY_FIXTURE_WAS_ISSUED,
+          await issuedAt(entry),
         ),
       ).rejects.toMatchObject({ kind: "crypto" });
     });
@@ -292,7 +275,7 @@ describe.each(FIXTURES)("%s", (_name, entry) => {
           scheme,
           publicKey(),
           undefined,
-          BEFORE_ANY_FIXTURE_WAS_ISSUED,
+          await issuedAt(entry),
         ),
       ).rejects.toMatchObject({ kind: "license-key-missing" });
     });
@@ -319,7 +302,7 @@ describe("the signing scheme comes from the caller, not from alg", () => {
         "RSA_2048_PKCS1_SIGN",
         publicKeyFor(entry),
         undefined,
-        BEFORE_ANY_FIXTURE_WAS_ISSUED,
+        await issuedAt(entry),
       ),
     ).resolves.toBeDefined();
 
@@ -329,7 +312,7 @@ describe("the signing scheme comes from the caller, not from alg", () => {
         "RSA_2048_JWT_RS256",
         publicKeyFor(entry),
         undefined,
-        BEFORE_ANY_FIXTURE_WAS_ISSUED,
+        await issuedAt(entry),
       ),
     ).rejects.toMatchObject({ kind: "scheme-not-supported" });
   });
@@ -352,7 +335,7 @@ describe("the signing scheme comes from the caller, not from alg", () => {
           claimed,
           publicKeyFor(entry),
           undefined,
-          BEFORE_ANY_FIXTURE_WAS_ISSUED,
+          await issuedAt(entry),
         ),
       ).rejects.toMatchObject({ kind: "unsupported-algorithm" });
     },

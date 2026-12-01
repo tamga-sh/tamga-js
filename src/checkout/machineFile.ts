@@ -589,23 +589,6 @@ async function decodeMachineFilePlaintext(
 }
 
 /**
- * **Test-only, not exported from the package.** A symbol-keyed option that lets
- * the verifier accept a payload without the signed `license_id` / `policy_id`.
- *
- * Why it exists: the twelve server-minted fixtures in
- * `test/fixtures/machine-file-v2/` were issued before the server signed those
- * ids. They are ground truth for the *crypto stage* (alg grammar, the four
- * signature schemes, the dot-separated `enc`, HKDF) and cannot be edited, so the
- * interop suite reads them through this seam, labelled "legacy, no ids".
- * Every public entry point requires both ids, and this symbol is unreachable
- * from `@tamga/sdk`.
- *
- * TODO: when the API team supplies server-regenerated fixtures that carry the
- * ids, replace the legacy fixtures and delete this seam.
- */
-export const LEGACY_PAYLOAD_WITHOUT_IDS: unique symbol = Symbol("tamga.legacyPayloadWithoutIds");
-
-/**
  * Steps 4–8 of the check order on a verified, decoded payload: shape, the
  * fingerprint compare, time claims, license and policy. The expiry error
  * carries the verified machine (`error.result`).
@@ -622,9 +605,8 @@ function finishMachineFile(
   // (tamga-api 748edba, `MachineResource`) and are REQUIRED here, at every
   // entry point: an absent id is a payload error, never a pass. A machine file
   // issued before that date lacks them and is refused — check it out again.
-  const legacy = (options as Record<symbol, unknown>)[LEGACY_PAYLOAD_WITHOUT_IDS] === true;
-  const licenseId = legacy ? undefined : requireSignedString(attributes, "license_id", "the machine");
-  const policyId = legacy ? undefined : requireSignedString(attributes, "policy_id", "the machine");
+  const licenseId = requireSignedString(attributes, "license_id", "the machine");
+  const policyId = requireSignedString(attributes, "policy_id", "the machine");
   requireSignedString(data, "id", "the machine");
 
   // Always on: a plain `.mach` is not bound to a machine by encryption, so
@@ -644,16 +626,12 @@ function finishMachineFile(
     error.withResult(result),
   );
 
-  if (
-    licenseId !== undefined &&
-    options.expectedLicenseId !== undefined &&
-    options.expectedLicenseId !== licenseId
-  ) {
+  if (options.expectedLicenseId !== undefined && options.expectedLicenseId !== licenseId) {
     throw CheckoutError.licenseMismatch(
       `machine belongs to license ${licenseId}, expected ${options.expectedLicenseId}`,
     );
   }
-  if (policyId !== undefined) checkPolicy(policyId, options.expectedPolicyIds);
+  checkPolicy(policyId, options.expectedPolicyIds);
   return result;
 }
 

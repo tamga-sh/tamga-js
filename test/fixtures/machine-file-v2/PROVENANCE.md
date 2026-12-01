@@ -1,7 +1,14 @@
 # Machine file v2 fixtures — provenance
 
-**These files were produced by the Tamga API server's own encoder. They were
-not written by hand and not produced by this SDK.**
+**These files were produced by the Tamga API server's own encoder and
+serializer. They were not written by hand and not produced by this SDK.** This
+is the regenerated set (the one carrying `license_id`, `policy_id` and the other
+id attributes, with `heartbeat_status` `NOT_STARTED`); its provenance — the
+generator, the commit it ran at, and what changed against the previous set — is
+documented in the contract folder's
+`docs/plans/2026-11-30-security-hardening/vectors/machine-files/README.md`. It
+is copied here as a whole, files and `manifest.json` together: each signing
+scheme has its own generated keys, so old and new files must never be mixed.
 
 Every `.machine` file here is the output of `encode_machine_file`
 (`tamga-api`, `src/shared/crypto/machine_file.rs`) — the same function that

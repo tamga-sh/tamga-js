@@ -128,30 +128,36 @@ describe("the server's own certificates agree with signingKeyId", () => {
     expect(entries.length).toBe(12);
   });
 
-  it.each(entries)("%s — the stamped kid is the hash of the key that signed it", (_name, entry) => {
-    expect(signingKeyId(entry.public_key_b64)).toBe(entry.kid);
-  });
+  /**
+   * The server stamps `key_id(<account Ed25519 public key>)` into every file,
+   * whichever scheme signed it (see the README of the server-regenerated
+   * fixtures). So the kid is the hash of the signing key **only for Ed25519
+   * files**. For an ECDSA or RSA file it names the account's Ed25519 key, which
+   * signed nothing there: the manifest records the scheme's own key, and the
+   * Ed25519 key behind the kid is not part of the fixtures.
+   */
+  it.each(entries.filter(([, entry]) => entry.scheme === "Ed25519Sign"))(
+    "%s — the stamped kid is the hash of the key that signed it",
+    (_name, entry) => {
+      expect(signingKeyId(entry.public_key_b64)).toBe(entry.kid);
+    },
+  );
+
+  it.each(entries.filter(([, entry]) => entry.scheme !== "Ed25519Sign"))(
+    "%s — the stamped kid names the account's Ed25519 key, not the key that signed the file",
+    (_name, entry) => {
+      expect(entry.kid).toMatch(/^[0-9a-f]{16}$/);
+      expect(signingKeyId(entry.public_key_b64)).not.toBe(entry.kid);
+    },
+  );
 
   /**
-   * ⚠️ Recorded because it contradicts a claim carried by `tamga-rust`'s
-   * `src/models/signing_key.rs` — that both checkout handlers compute the `kid`
-   * from `account.ed25519_public_key` whatever scheme actually signed the
-   * bytes, so on an RSA- or ECDSA-signed file the claim names a key that did
-   * not sign it.
-   *
-   * These 12 server-minted certificates do not show that. They carry four
-   * distinct kids, one per signing scheme, and each is the hash of that
-   * scheme's own public key — a 65-byte P-256 point for the ECDSA files and a
-   * 270-byte RSA key for the RSA ones, neither of which is an Ed25519 key. Were
-   * the claim true of the code that produced these files, all 12 would share a
-   * single kid.
-   *
-   * This does not change what this SDK does: a key set is built from the
-   * published `signing-keys` route, which serves Ed25519 keys only, so a
-   * non-Ed25519 file cannot be verified through one either way. It is pinned
-   * here so the question is settled by measurement if it is ever revisited.
+   * One kid per scheme group: each group was generated with its own account key
+   * set, so four groups give four kids. Settled by measurement; it does not
+   * change what this SDK does — a key set holds Ed25519 keys only, so a
+   * non-Ed25519 file cannot be verified through one either way.
    */
-  it("stamps a distinct kid per signing scheme, not one account-wide kid", () => {
+  it("stamps one kid per generated account key set: four groups, four kids", () => {
     const kids = new Set(entries.map(([, entry]) => entry.kid));
     const schemes = new Set(entries.map(([, entry]) => entry.scheme));
 
