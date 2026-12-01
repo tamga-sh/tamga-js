@@ -9,7 +9,7 @@
  * structured-field parser: anything it does not recognise is a failure.
  */
 
-import { sha256 } from "@noble/hashes/sha2";
+import { sha256 } from "@noble/hashes/sha2.js";
 
 import { findVerifyingKey, type SigningKeySet } from "../checkout/keySet.js";
 import { verifyEd25519 } from "../crypto/ed25519.js";

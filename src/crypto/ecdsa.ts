@@ -1,7 +1,7 @@
 /**
  * ECDSA P-256/SHA-256 signature verification.
  *
- * Backed by `@noble/curves/p256` for the same cross-runtime-consistency
+ * Backed by `@noble/curves/nist.js` for the same cross-runtime-consistency
  * reasons as `src/crypto/ed25519.ts`.
  *
  * Used by `src/checkout/machineFile.ts` — `ECDSA_P256_SIGN` branch of the
@@ -19,12 +19,12 @@
  * perfectly while rejecting every certificate the server has ever produced.
  * That is exactly what happened here, and it survived because the only ECDSA
  * fixture in the suite was one this repository generated. The digest is
- * computed explicitly below rather than through the `prehash` option, which is
- * not present across the whole `^1.6.0` range this package allows.
+ * computed explicitly below, with `prehash: false`, so the digest does not depend
+ * on a default that has changed between `@noble/curves` majors.
  */
 
-import { p256 } from "@noble/curves/nist";
-import { sha256 } from "@noble/hashes/sha2";
+import { p256 } from "@noble/curves/nist.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 
 /**
  * Verifies an ECDSA P-256/SHA-256 ASN.1 DER `signature` over `message`.
@@ -39,7 +39,16 @@ export function verifyEcdsaP256(
   publicKey: Uint8Array,
 ): boolean {
   try {
-    return p256.verify(signature, sha256(message), publicKey, { format: "der" });
+    // All three options are explicit because `@noble/curves` 2.x changed every
+    // default: `prehash` is on (we hash above, so a second SHA-256 would verify
+    // against the wrong digest), `lowS` is on (the server's aws-lc-rs signer
+    // emits high-S signatures half the time, and rejecting them would refuse
+    // genuine machine files), and `format` is `compact` (the server sends DER).
+    return p256.verify(signature, sha256(message), publicKey, {
+      prehash: false,
+      lowS: false,
+      format: "der",
+    });
   } catch {
     return false;
   }

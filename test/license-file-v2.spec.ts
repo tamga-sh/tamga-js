@@ -17,7 +17,7 @@ import {
   licensePayloadJsonExpiringAt,
   representativeLicensePayloadJson,
 } from "./helpers/checkoutFixtures.js";
-import { ed25519 } from "@noble/curves/ed25519";
+import { ed25519 } from "@noble/curves/ed25519.js";
 
 const EXP = 1_767_229_200;
 

@@ -3,7 +3,7 @@
  * and the raw payload, and each verify option passes and fails as specified.
  */
 
-import { ed25519 } from "@noble/curves/ed25519";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { describe, expect, it } from "vitest";
 
 import { verifyAndDecryptLicenseFile, verifyLicenseFileWithClaims, verifyLicenseFileWithKeySet } from "../src/checkout/licenseFile.js";

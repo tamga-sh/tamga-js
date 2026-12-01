@@ -9,7 +9,7 @@ corepack enable   # once per machine, if pnpm isn't shimmed yet
 pnpm install
 ```
 
-Node.js ≥18 is required (see `.nvmrc` / `engines.node` in `package.json`).
+Node.js ≥22.12 is required (see `.nvmrc` / `engines.node` in `package.json`).
 
 ## Commands
 

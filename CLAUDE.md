@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-`@tamga/sdk` is the official JavaScript/TypeScript SDK for Tamga (license activation, offline verification, machine management), one of eight hand-written per-language SDKs rather than a binding over the shared `tamga-c` core. It is the only Tamga SDK that must run correctly across four distinct runtimes — Node.js ≥18, Deno, Bun, and browsers — from one codebase and a single dual ESM/CJS build.
+`@tamga/sdk` is the official JavaScript/TypeScript SDK for Tamga (license activation, offline verification, machine management), one of eight hand-written per-language SDKs rather than a binding over the shared `tamga-c` core. It is the only Tamga SDK that must run correctly across four distinct runtimes — Node.js ≥22.12, Deno, Bun, and browsers — from one codebase and a single dual ESM/CJS build.
 
 The Tamga API protocol specification is the source of truth for wire format, endpoint paths, and enum values. It is not a public document and is not part of this repository — never link to it from any file published to npm or visible to external readers; link to <https://tamga.sh> instead.
 
@@ -13,7 +13,7 @@ The Tamga API protocol specification is the source of truth for wire format, end
 ## Architecture
 
 ```
-package.json                # "type": "module", exports map (import/require/types), engines.node >=18, packageManager (pnpm via Corepack)
+package.json                # "type": "module", exports map (import/require/types), engines.node >=22.12, packageManager (pnpm via Corepack)
 tsup.config.ts               # format: ["esm", "cjs"], dts: true, target: "es2022"
 tsconfig.json                 # strict: true, target ES2022, moduleResolution "bundler"
 eslint.config.js               # flat config built with the typescript-eslint meta-package (its recommended preset supplies the parser and plugin; neither is a direct dependency) + no-console

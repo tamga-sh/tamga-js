@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { ed25519 } from "@noble/curves/ed25519";
-import { p256 } from "@noble/curves/nist";
-import { sha256 } from "@noble/hashes/sha2";
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { p256 } from "@noble/curves/nist.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { verifyEd25519 } from "../src/crypto/ed25519.js";
 import { verifyEcdsaP256 } from "../src/crypto/ecdsa.js";
 import { toRsaSpki, verifyRsaPkcs1, verifyRsaPss } from "../src/crypto/rsa.js";
@@ -52,7 +52,7 @@ function uncompressedPublicKey(secretKey: Uint8Array): Uint8Array {
  * this suite used to make on both sides at once.
  */
 function signEcdsaLikeTheServer(message: Uint8Array, secretKey: Uint8Array): Uint8Array {
-  return p256.sign(sha256(message), secretKey).toBytes("der");
+  return p256.sign(sha256(message), secretKey, { prehash: false, format: "der" });
 }
 
 describe("verifyEcdsaP256", () => {
@@ -65,6 +65,23 @@ describe("verifyEcdsaP256", () => {
     );
   });
 
+  it("accepts a high-S signature, which the server's signer emits about half the time", () => {
+    // `@noble/curves` 2.x rejects high-S unless `lowS: false` is passed. The
+    // server's aws-lc-rs signer does not normalise S, so refusing it would
+    // reject genuine machine files at random. `s' = n - s` is the same
+    // signature in its other, equally valid, form.
+    const { secretKey } = p256.keygen();
+    const publicKey = uncompressedPublicKey(secretKey);
+    const message = enc.encode("data");
+    const low = p256.Signature.fromBytes(signEcdsaLikeTheServer(message, secretKey), "der");
+    const order = p256.Point.Fn.ORDER;
+    const high = new p256.Signature(low.r, order - low.s).toBytes("der");
+
+    expect(order - low.s).toBeGreaterThan(order / 2n);
+    expect(verifyEcdsaP256(message, high, publicKey)).toBe(true);
+    expect(verifyEcdsaP256(message, signEcdsaLikeTheServer(message, secretKey), publicKey)).toBe(true);
+  });
+
   it("rejects a signature taken over the unhashed message", () => {
     // Regression guard for the defect this module shipped with: noble's
     // `verify` accepts any byte string as a "digest" and silently truncates it,
@@ -72,7 +89,7 @@ describe("verifyEcdsaP256", () => {
     const { secretKey } = p256.keygen();
     const publicKey = uncompressedPublicKey(secretKey);
     const message = enc.encode("data");
-    const unhashed = p256.sign(message, secretKey).toBytes("der");
+    const unhashed = p256.sign(message, secretKey, { prehash: false, format: "der" });
     expect(verifyEcdsaP256(message, unhashed, publicKey)).toBe(false);
   });
 

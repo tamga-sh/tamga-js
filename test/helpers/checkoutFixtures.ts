@@ -26,9 +26,9 @@
  * `test/license-file-*.spec.ts`/`test/machine-file-*.spec.ts`.
  */
 
-import { ed25519 } from "@noble/curves/ed25519";
-import { p256 } from "@noble/curves/nist";
-import { sha256 } from "@noble/hashes/sha2";
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { p256 } from "@noble/curves/nist.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { base64Encode } from "../../src/internal/base64.js";
 import { getWebCrypto } from "../../src/internal/webcrypto.js";
 import { encryptAesGcm } from "../../src/crypto/aesGcm.js";
@@ -238,7 +238,7 @@ async function signForScheme(
       // making the identical mistake and matched nothing the server produces.
       const { secretKey } = p256.keygen();
       const publicKey = p256.getPublicKey(secretKey, false);
-      const signature = p256.sign(sha256(message), secretKey).toBytes("der");
+      const signature = p256.sign(sha256(message), secretKey, { prehash: false, format: "der" });
       return { publicKey, signature };
     }
     case "RSA_2048_JWT_RS256":

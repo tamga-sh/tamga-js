@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ed25519 } from "@noble/curves/ed25519";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { verifyEd25519 } from "../src/crypto/ed25519.js";
 import { verifyAndDecryptLicenseFile } from "../src/checkout/licenseFile.js";
 import { base64Encode, base64Decode } from "../src/internal/base64.js";

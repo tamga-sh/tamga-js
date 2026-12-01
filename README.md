@@ -19,10 +19,16 @@ Also available via `pnpm add @tamga/sdk` or `yarn add @tamga/sdk`. Published on
 the npm registry under the `@tamga` scope; the bare `tamga` name on npm belongs
 to an unrelated package.
 
-Node.js ≥18, Deno, Bun, and browsers are all supported from a single dual
-ESM/CJS build. CI runs lint, typecheck and tests on Node 18/20/22, then executes
-the built `dist/` output on Deno and Bun in a separate job
+Node.js ≥22.12, Deno, Bun, and browsers are all supported from a single dual
+ESM/CJS build. CI runs lint, typecheck and tests on Node 22.12 (the floor), 24
+and 26, then executes the built `dist/` output on Deno and Bun in a separate job
 (`.github/workflows/ci.yml`).
+
+`@noble/curves` and `@noble/hashes` 2.x are ESM-only, so the CJS build loads them
+through `require(esm)`, which is why the floor is Node 22.12. On exactly 22.12.x
+Node prints a one-line `ExperimentalWarning` the first time a CommonJS caller
+`require`s the package; Node ≥22.13 does not. Node 20 (end of life since
+2026-04-30) and Node 18 are no longer supported.
 
 - **Node.js / Bun** — install as above.
 - **Deno** — import via an `npm:` specifier, no install step:
@@ -575,9 +581,7 @@ deletes the machine it just created on any verdict but `VALID` (and but
 a heartbeat policy, so the machine is kept) and throws `ActivationRollbackError`
 (`ACTIVATION_ROLLBACK_FAILED`) if that delete fails; checkout files are encrypted by
 default under license-key auth. `quickValidate` is not product-bound — use `validateById` when the product
-matters. A plain `.mach` verified stand-alone may lack `license_id`/`policy_id`
-(older servers); `verifyLicenseAndMachine`, `expectedLicenseId` and
-`expectedPolicyIds` require them.
+matters. Every verified `.mach` must carry the signed `license_id` and `policy_id` (the server signs them since 2026-09-06): a machine file issued earlier is refused at every verify entry point, so check it out again.
 
 ## Fingerprint canonicalisation
 
