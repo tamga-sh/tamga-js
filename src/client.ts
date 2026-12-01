@@ -425,7 +425,11 @@ function createLimitValidationCode(error: unknown): ValidationCode | undefined {
  * unconditionally.
  */
 function buildOrigin(host: string): string {
-  const trimmed = host.replace(/\/+$/, "");
+  // Not `host.replace(/\/+$/, "")`: that pattern is quadratic on a long run of
+  // slashes that does not end the string (CodeQL js/polynomial-redos).
+  let end = host.length;
+  while (end > 0 && host.charCodeAt(end - 1) === 0x2f) end--;
+  const trimmed = host.slice(0, end);
   if (trimmed.startsWith("http://")) {
     return `http://${trimmed.slice("http://".length)}`;
   }
