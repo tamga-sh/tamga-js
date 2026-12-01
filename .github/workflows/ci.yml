@@ -30,6 +30,12 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
+      # The corepack bundled with Node 22.12.0 predates npm's signing-key
+      # rotation and cannot verify the registry's signatures ("Cannot find
+      # matching keyid"), so every leg gets a current one.
+      - run: npm install -g corepack@latest
+        timeout-minutes: 5
+
       - run: corepack enable
 
       - run: pnpm install --frozen-lockfile
