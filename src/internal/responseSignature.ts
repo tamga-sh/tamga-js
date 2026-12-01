@@ -128,6 +128,15 @@ export function verifyResponseSignature(
     throw ResponseSignatureError.invalid("a signature header is missing");
   }
 
+  // A signed reply carries no content-coding: the digest is over the bytes the
+  // server sent. A coded reply (whose wire bytes `fetch` may already have
+  // decompressed before we see them) cannot be checked against that digest, so
+  // it is refused rather than hashed as something it is not.
+  const coding = (response.headers.get("Content-Encoding") ?? "").trim().toLowerCase();
+  if (coding !== "" && coding !== "identity") {
+    throw ResponseSignatureError.invalid("the reply is content-coded, so its digest cannot be checked");
+  }
+
   // 1. The form is chosen by what was sent. The other form — in particular a
   // 4-component reply to a request that had a body — is a downgrade.
   const sentBody = response.requestBody !== undefined && response.requestBody.length > 0;
