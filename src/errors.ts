@@ -482,7 +482,10 @@ export class LicenseNotAllowedError extends TamgaApiErrorException {
  * `422 SIGNING_KEY_MISSING` — the account has no Ed25519 signing key, so the
  * server cannot sign what was asked of it. Reachable from `checkOutLicense`,
  * `checkOutMachine` and `generateOfflineProof` (it was a `500` before the API
- * patch). Not retryable: the key has to be provisioned. A post-patch server
+ * patch), and from the three validation calls when a response signature was
+ * requested (`responseSigning`): the server then never answers unsigned, it
+ * answers this `422` — so it surfaces here even with `require: false`, never as
+ * a silent downgrade to an unverified verdict. Not retryable: the key has to be provisioned. A post-patch server
  * creates one with every account and backfills existing accounts at startup,
  * so seeing this is a repair signal, not a routine outcome.
  */

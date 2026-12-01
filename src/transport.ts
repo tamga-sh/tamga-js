@@ -344,7 +344,13 @@ function buildHeaders(
   headers.set("Tamga-Version", sanitizeVersion(config.apiVersion ?? DEFAULT_API_VERSION));
   if (config.otp !== undefined) headers.set("Tamga-OTP", config.otp);
   if (contentType !== undefined) headers.set("Content-Type", contentType);
-  if (nonce !== undefined) headers.set("Tamga-Accept-Signature", acceptSignatureHeader(nonce));
+  if (nonce !== undefined) {
+    headers.set("Tamga-Accept-Signature", acceptSignatureHeader(nonce));
+    // The digest is over the exact bytes the server sent, so ask for no
+    // content-coding. (A browser ignores this forbidden header; a coded reply is
+    // then refused by the verifier.)
+    headers.set("Accept-Encoding", "identity");
+  }
   return headers;
 }
 
