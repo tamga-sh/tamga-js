@@ -157,6 +157,17 @@ describe("the reserved metadata.fingerprint key", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("accepts Object.create(Object.create(null)), which a realm-independent check cannot tell from a foreign plain object", async () => {
+    const fetchMock = happyPath();
+    await client().activateMachine("lic-1", "fp", {
+      metadata: Object.assign(Object.create(Object.create(null)), { a: 1 }),
+    });
+    expect((createdMetadata(fetchMock) as { metadata: unknown }).metadata).toEqual({
+      a: 1,
+      fingerprint: { scheme: "custom" },
+    });
+  });
+
   it("accepts an object with no prototype", async () => {
     const fetchMock = happyPath();
     await client().activateMachine("lic-1", "fp", { metadata: Object.assign(Object.create(null), { a: 1 }) });

@@ -87,6 +87,7 @@ const AF_UNSPEC = 0;
 const GAA_FLAGS = 0x2 | 0x4 | 0x8;
 const MAX_ADAPTER_ADDRESS_LENGTH = 8;
 const MAX_ADAPTERS = 1024;
+const MAX_PATH_CHARS = 260;
 const ADAPTER_ADDRESSES_ATTEMPTS = 4;
 const MAX_ADAPTER_TABLE_BYTES = 4 * 1024 * 1024;
 
@@ -117,23 +118,28 @@ interface WinBindings {
 /** koffi type names are global per module instance, so bindings are built once per instance. */
 const bindingsCache = new WeakMap<KoffiModule, WinBindings>();
 
-/**
- * The system libraries are loaded by full path, so a DLL planted earlier in the
- * default search order (the application directory, `PATH`) is never picked up.
- */
-function system32(dll: string): string {
-  const root = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[
-    "SystemRoot"
-  ];
-  return `${root !== undefined && /^[A-Za-z]:\\/.test(root) ? root : "C:\\Windows"}\\System32\\${dll}`;
+/** `GetSystemDirectoryW`: the `System32` directory, from the OS and not from the environment. */
+function systemDirectoryOf(kernel32: { func(prototype: string): NativeFunction }): string {
+  const GetSystemDirectoryW = kernel32.func(
+    "uint32 __stdcall GetSystemDirectoryW(_Out_ uint8_t *buffer, uint32 size)",
+  );
+  const buffer = Buffer.alloc(2 * MAX_PATH_CHARS);
+  const chars = toNumber(GetSystemDirectoryW(buffer, MAX_PATH_CHARS));
+  if (!(chars > 0) || chars >= MAX_PATH_CHARS) throw new Error("GetSystemDirectoryW failed");
+  return buffer.toString("utf16le", 0, chars * 2);
 }
 
 function bindingsFor(koffi: KoffiModule): WinBindings {
   const cached = bindingsCache.get(koffi);
   if (cached !== undefined) return cached;
-  const kernel32 = koffi.load(system32("kernel32.dll"));
-  const iphlpapi = koffi.load(system32("iphlpapi.dll"));
-  const advapi32 = koffi.load(system32("advapi32.dll"));
+  // kernel32 is a KnownDLL: Windows maps it from its own section object, whatever the
+  // search path, the application directory or the environment say. It is loaded by bare
+  // name, asked for the system directory, and the other libraries are loaded from there
+  // by full path, so nothing here reads the environment (`SystemRoot`, `PATH`).
+  const kernel32 = koffi.load("kernel32.dll");
+  const systemDirectory = systemDirectoryOf(kernel32);
+  const iphlpapi = koffi.load(`${systemDirectory}\\iphlpapi.dll`);
+  const advapi32 = koffi.load(`${systemDirectory}\\advapi32.dll`);
   const bindings: WinBindings = {
     GetSystemFirmwareTable: kernel32.func(
       "uint32 __stdcall GetSystemFirmwareTable(uint32 provider, uint32 tableId, _Out_ uint8_t *buffer, uint32 size)",

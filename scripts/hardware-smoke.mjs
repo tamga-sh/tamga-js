@@ -25,6 +25,7 @@ import { createRequire } from "node:module";
 import { parseArgs } from "node:util";
 
 import {
+  computeFingerprint,
   detectFingerprint,
   detectFingerprintSync,
   HARDWARE_SOURCES,
@@ -152,8 +153,8 @@ if (platform === "win32" || platform === "darwin") {
  */
 function windowsDiskFacts() {
   const koffi = createRequire(import.meta.url)("koffi");
-  const root = process.env.SystemRoot ?? "C:\\Windows";
-  const kernel32 = koffi.load(`${root}\\System32\\kernel32.dll`);
+  // kernel32 is a KnownDLL, so the bare name cannot be redirected by the environment or the search path.
+  const kernel32 = koffi.load("kernel32.dll");
   const GetSystemWindowsDirectoryW = kernel32.func(
     "uint32 __stdcall GetSystemWindowsDirectoryW(_Out_ uint8_t *buffer, uint32 size)",
   );
@@ -210,23 +211,62 @@ function windowsDiskFacts() {
   if (facts.serialOffset < 36 || facts.serialOffset >= descriptor.bytes) return { ...facts, stage: "offset-out-of-range" };
   const end = d.indexOf(0, facts.serialOffset);
   if (end < 0 || end >= descriptor.bytes) return { ...facts, stage: "unterminated" };
-  const length = end - facts.serialOffset;
+  const serial = Buffer.from(d.subarray(facts.serialOffset, end));
   d.fill(0);
-  return { ...facts, serialLength: length, stage: "present" };
+  return { ...facts, serialLength: serial.length, stage: "present", serial };
 }
+
+/** The six ASCII whitespace bytes, then printable ASCII only: the contract's serial normalisation. */
+function normaliseSerialBytes(bytes) {
+  let start = 0;
+  let end = bytes.length;
+  const white = (b) => b === 0x20 || (b >= 0x09 && b <= 0x0d);
+  while (start < end && white(bytes[start])) start++;
+  while (end > start && white(bytes[end - 1])) end--;
+  const trimmed = bytes.subarray(start, end);
+  if (trimmed.length === 0 || trimmed.some((b) => b < 0x20 || b > 0x7e)) return undefined;
+  return trimmed.toString("latin1");
+}
+
+/** The contract's placeholder strings (section 3.5), copied here because the smoke runs without the repo. */
+const PLACEHOLDER_STRINGS = new Set([
+  "none", "not specified", "not settable", "not applicable", "n/a", "default string",
+  "to be filled by o.e.m.", "system serial number", "chassis serial number", "base board serial number",
+  "0", "123456789", "0123456789",
+]);
+const isPlaceholder = (value) =>
+  PLACEHOLDER_STRINGS.has(value.replace(/[A-Z]/g, (c) => c.toLowerCase())) ||
+  (value.length > 0 && [...value].every((c) => c === value[0]));
+
+/** The fingerprint this serial must hash to: the same four components, through the public `computeFingerprint`. */
+const expectedBootDiskFingerprint = (value) =>
+  computeFingerprint([
+    { label: "scheme", value: "tamga-hw-v1" },
+    { label: "ns", value: NAMESPACE },
+    { label: "source", value: "boot-disk-serial" },
+    { label: "value", value },
+  ]);
 
 if (platform === "win32" && withKoffi) {
   const describeFacts = (facts) =>
     Object.entries(facts)
+      // The serial bytes are compared and zeroed, never printed.
+      .filter(([key]) => key !== "serial")
       .map(([key, value]) => `${key}=${value}`)
       .join(" ");
   const before = windowsDiskFacts();
   process.stdout.write(`windows boot disk facts: ${describeFacts(before)}\n`);
   const disk = perSource.get("boot-disk-serial");
   const reason = disk?.ok === true ? "ok" : disk?.attempts[0]?.reason;
+  const normalised = before.serial === undefined ? undefined : normaliseSerialBytes(before.serial);
   if (reason === "ok") {
     check(before.stage === "present", `boot-disk-serial was read but the descriptor stage is ${before.stage}`);
-    check((before.serialLength ?? 0) > 0, "boot-disk-serial was read from an empty serial string");
+    check(normalised !== undefined, "boot-disk-serial was read but the serial in the descriptor is not usable");
+    // A wrong read cannot pass: the value must be the hash of the serial bytes seen independently.
+    check(
+      normalised !== undefined && disk.value === expectedBootDiskFingerprint(normalised),
+      "the SDK's boot-disk-serial fingerprint is not the hash of the serial the descriptor holds",
+    );
   } else if (reason === "missing") {
     // The only legitimate reason: the disk reports no serial. Any other stage would be a bug.
     check(
@@ -235,9 +275,14 @@ if (platform === "win32" && withKoffi) {
     );
   } else if (reason === "placeholder") {
     check(before.stage === "present", `boot-disk-serial is a placeholder but the descriptor stage is ${before.stage}`);
+    check(
+      normalised !== undefined && isPlaceholder(normalised),
+      "boot-disk-serial is a placeholder but the descriptor's serial is not on the placeholder list",
+    );
   } else {
     check(false, `boot-disk-serial on win32 answered ${reason}, which no disk state explains`);
   }
+  before.serial?.fill(0);
 
   // One VM must not flip within a process: 50 pinned reads give one answer, and the facts agree.
   const answers = new Set();
@@ -247,7 +292,9 @@ if (platform === "win32" && withKoffi) {
   }
   check(answers.size === 1, `50 pinned boot-disk-serial reads gave ${answers.size} different answers: ${[...answers].map((a) => a.slice(0, 6)).join(", ")}`);
   const after = windowsDiskFacts();
-  check(JSON.stringify(before) === JSON.stringify(after), "the boot disk facts changed within one process");
+  const printable = (facts) => describeFacts(facts);
+  check(printable(before) === printable(after), "the boot disk facts changed within one process");
+  after.serial?.fill(0);
 }
 
 if (values.example !== undefined) {

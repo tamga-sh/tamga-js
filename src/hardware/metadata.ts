@@ -29,7 +29,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value);
   // A plain object of this realm, a bare one, or one from another realm (a vm context, an
-  // iframe), whose `Object.prototype` is a different object but also ends the chain.
+  // iframe), whose `Object.prototype` is a different object but also ends the chain. The same
+  // test also admits `Object.create(Object.create(null))`: a realm-independent check cannot tell
+  // it from a foreign plain object, and the cost of admitting it is only that its own keys are
+  // copied, exactly as for any other plain object.
   return prototype === null || prototype === Object.prototype || Object.getPrototypeOf(prototype) === null;
 }
 

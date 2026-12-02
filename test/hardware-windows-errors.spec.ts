@@ -292,9 +292,9 @@ describe("registry", () => {
 });
 
 describe("library loading", () => {
-  it("loads the system DLLs by full System32 path, never by bare name", () => {
+  const loadedPaths = (state: Win32State): string[] => {
     const loaded: string[] = [];
-    const base = buildKoffi(newState());
+    const base = buildKoffi(state);
     const koffi: KoffiModule = {
       ...base,
       load: (path) => {
@@ -303,9 +303,31 @@ describe("library loading", () => {
       },
     };
     read(koffi, "os-machine-id");
-    for (const dll of ["advapi32.dll", "iphlpapi.dll", "kernel32.dll"]) {
-      expect(loaded.filter((path) => /^[A-Za-z]:\\.+\\System32\\/.test(path) && path.endsWith(`\\${dll}`))).toHaveLength(1);
+    return loaded;
+  };
+
+  it("loads kernel32 by bare name (a KnownDLL) and every other system DLL from the directory the OS reports", () => {
+    const state = newState();
+    state.systemDirectory = "D:\\Sys\\System32";
+    expect(loadedPaths(state)).toEqual(["kernel32.dll", "D:\\Sys\\System32\\iphlpapi.dll", "D:\\Sys\\System32\\advapi32.dll"]);
+  });
+
+  it("never reads the environment to decide where to load from", () => {
+    const before = process.env["SystemRoot"];
+    process.env["SystemRoot"] = "Z:\\attacker";
+    try {
+      expect(loadedPaths(newState()).join("|")).not.toContain("attacker");
+    } finally {
+      if (before === undefined) delete process.env["SystemRoot"];
+      else process.env["SystemRoot"] = before;
     }
-    expect(loaded).toHaveLength(3);
+  });
+
+  it("reports an io-error rather than guessing a path when the system directory cannot be determined", () => {
+    const state = newState();
+    state.systemDirectory = "";
+    expect(read(buildKoffi(state), "os-machine-id")).toEqual([
+      { ok: false, reason: "io-error", osCode: "koffi" },
+    ]);
   });
 });

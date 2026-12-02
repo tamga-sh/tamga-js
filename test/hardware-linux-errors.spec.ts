@@ -172,12 +172,40 @@ describe("boot-disk-serial failures", () => {
     });
 
   it("takes a plain file named dm or md for no marker: the markers are subdirectories", () => {
+    // /disk carries plain FILES named dm and md, and a slaves/ entry that leads to another
+    // device with a different serial. Wrongly treated as stacked, the reader would follow the
+    // slave and answer WRONG; read as the physical disk it answers RIGHT.
     const fs = memoryFs({
-      files: { "/proc/self/mountinfo": MOUNTINFO, "/disk/dm": "", "/disk/md": "", "/disk/dev": "8:0\n" },
-      real: { "/sys/dev/block/8:1": "/disk" },
+      files: {
+        "/proc/self/mountinfo": MOUNTINFO,
+        "/disk/dm": "",
+        "/disk/md": "",
+        "/disk/dev": "8:0\n",
+        "/run/udev/data/b8:0": "E:ID_SERIAL_SHORT=RIGHT\n",
+        "/other/dev": "9:9\n",
+        "/run/udev/data/b9:9": "E:ID_SERIAL_SHORT=WRONG\n",
+      },
+      dirs: { "/disk/slaves": ["sdb"] },
+      real: { "/sys/dev/block/8:1": "/disk", "/disk/slaves/sdb": "/other" },
     });
-    // Treated as the physical disk: its udev file is read, not a slave followed.
-    expect(new LinuxReader(fs, paths).read("boot-disk-serial")[0]).toMatchObject({ ok: false, reason: "missing", absent: true });
+    const [udev] = new LinuxReader(fs, paths).read("boot-disk-serial");
+    expect(udev).toEqual({ ok: true, raw: { kind: "udev", text: "E:ID_SERIAL_SHORT=RIGHT\n" } });
+  });
+
+  it("does follow the slaves of a device whose dm marker is a directory", () => {
+    const fs = memoryFs({
+      files: {
+        "/proc/self/mountinfo": MOUNTINFO,
+        "/disk/dev": "8:0\n",
+        "/run/udev/data/b8:0": "E:ID_SERIAL_SHORT=WRONG\n",
+        "/other/dev": "9:9\n",
+        "/run/udev/data/b9:9": "E:ID_SERIAL_SHORT=RIGHT\n",
+      },
+      dirs: { "/disk/dm": [], "/disk/slaves": ["sdb"] },
+      real: { "/sys/dev/block/8:1": "/disk", "/disk/slaves/sdb": "/other" },
+    });
+    const [udev] = new LinuxReader(fs, paths).read("boot-disk-serial");
+    expect(udev).toEqual({ ok: true, raw: { kind: "udev", text: "E:ID_SERIAL_SHORT=RIGHT\n" } });
   });
 
   it("reports a refused slaves directory of a stacked device", () => {

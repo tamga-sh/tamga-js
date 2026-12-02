@@ -816,6 +816,18 @@ form; a slug is refused with `InvalidNamespaceError`, because one application us
 another the UUID would split one machine into two seats. If your client was configured with a slug,
 pass the UUID: `client.detectFingerprint({ accountId })`.
 
+### What the tests prove, and their limits
+
+The shared cross-SDK vectors prove the parsers and the Linux reader byte for byte. The Windows and macOS
+readers are proven by the `hardware` CI job, which runs them against the real OS from a packed install,
+with and without `koffi`. On Windows the job also re-implements the boot-disk queries independently and
+requires the SDK's answer to agree with them: an `ok` fingerprint must be the hash of the serial the
+descriptor holds, a `placeholder` must be on the placeholder list, and `missing` must mean the disk
+reports no serial (`SerialNumberOffset` 0). What that cannot show: an implementation that wrongly
+answered `missing` on a host whose disk really reports no serial would look correct on that host, and a
+runner that answers differently from another runner of the same image shows only in the logged,
+non-raw facts, which are printed for exactly that reason.
+
 A runnable example that prints `<fingerprint> <source>` is in
 [`docs/examples/fingerprint.mjs`](./docs/examples/fingerprint.mjs).
 

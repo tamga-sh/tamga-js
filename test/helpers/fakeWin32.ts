@@ -23,6 +23,8 @@ export interface Win32State {
   openErrors: Map<string, number>;
   adapters: { name: string; type: number; mac: number[]; length?: number }[];
   guid: string | undefined;
+  /** What `GetSystemDirectoryW` answers. */
+  systemDirectory: string;
   registryError: number | undefined;
 }
 
@@ -37,6 +39,7 @@ export function newState(): Win32State {
     openErrors: new Map(),
     adapters: [],
     guid: undefined,
+    systemDirectory: "C:\\Windows\\System32",
     registryError: undefined,
   };
 }
@@ -62,6 +65,11 @@ export function buildKoffi(state: Win32State) {
       if (buffer === null || (size as number) < state.firmware.length) return state.firmware.length;
       writeOut(buffer, state.firmware);
       return state.firmware.length;
+    },
+    GetSystemDirectoryW: (buffer) => {
+      const directory = state.systemDirectory;
+      writeOut(buffer, Buffer.from(directory, "utf16le"));
+      return directory.length;
     },
     GetSystemWindowsDirectoryW: (buffer) => {
       writeOut(buffer, Buffer.from("C:\\Windows", "utf16le"));
