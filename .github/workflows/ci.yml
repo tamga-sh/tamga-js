@@ -162,7 +162,9 @@ jobs:
         with:
           node-version: "22.12"
 
-      - run: npm install -g corepack@latest
+      # `--force`: the Windows runner image ships a `yarn` shim in npm's global prefix that
+      # `corepack` also installs, and without it npm stops with EEXIST on that file.
+      - run: npm install -g --force corepack@latest
         timeout-minutes: 5
 
       - run: corepack enable
