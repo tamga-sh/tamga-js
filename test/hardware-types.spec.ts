@@ -106,3 +106,11 @@ describe("errors", () => {
     );
   });
 });
+
+describe("inspection hooks and ordering", () => {
+  it("renders the redacted form for Deno's inspector too", () => {
+    const fingerprint = new HardwareFingerprint(VALUE, "permanent-mac", "hardware-weak");
+    const hook = (fingerprint as unknown as Record<symbol, () => string>)[Symbol.for("Deno.customInspect")];
+    expect(hook?.call(fingerprint)).toBe(String(fingerprint));
+  });
+});

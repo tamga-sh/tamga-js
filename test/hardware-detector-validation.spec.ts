@@ -86,3 +86,25 @@ describe("nothing to try", () => {
     expect(reads).toEqual([]);
   });
 });
+
+describe("attempts", () => {
+  it("carry the OS code and hint a reader reported, and nothing a reader did not", () => {
+    const reader: SourceReader = {
+      platform: "linux",
+      read: (source): readonly ReadOutcome[] =>
+        source === "boot-disk-serial"
+          ? [{ ok: false, reason: "io-error", osCode: "EIO", hint: "a fixed hint" }]
+          : [{ ok: false, reason: "missing" }],
+    };
+    let caught: unknown;
+    try {
+      detectWith(reader, UUID);
+    } catch (error) {
+      caught = error;
+    }
+    expect((caught as NoUsableSourceError).attempts).toEqual([
+      { source: "boot-disk-serial", reason: "io-error", osCode: "EIO", hint: "a fixed hint" },
+      { source: "permanent-mac", reason: "missing" },
+    ]);
+  });
+});
