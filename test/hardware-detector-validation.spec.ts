@@ -42,10 +42,14 @@ describe("namespace", () => {
   });
 
   it("does not check the version or variant digits", async () => {
-    // Must get past the namespace check; whatever happens after is a read outcome.
-    await expect(
-      detectFingerprint("00000000-0000-0000-0000-000000000000", { sources: ["platform-uuid"] }),
-    ).rejects.not.toBeInstanceOf(InvalidNamespaceError);
+    // Must get past the namespace check; whatever happens after is a read outcome of this machine.
+    const outcome = await detectFingerprint("00000000-0000-0000-0000-000000000000", {
+      sources: ["platform-uuid"],
+    }).then(
+      () => "detected",
+      (error: unknown) => error,
+    );
+    expect(outcome).not.toBeInstanceOf(InvalidNamespaceError);
   });
 });
 

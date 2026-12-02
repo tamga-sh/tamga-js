@@ -161,7 +161,13 @@ function buildKoffi(state: Win32State) {
 }
 
 function textOf(outcomes: readonly ReadOutcome[]): string[] {
-  return outcomes.map((o) => (o.ok && o.raw.kind === "text" ? o.raw.text : "<not text>"));
+  return outcomes.map((o) =>
+    o.ok && o.raw.kind === "text"
+      ? o.raw.text
+      : o.ok && o.raw.kind === "bytes"
+        ? Buffer.from(o.raw.bytes).toString("latin1")
+        : "<not text>",
+  );
 }
 
 describe("WindowsReader", () => {
@@ -426,14 +432,14 @@ describe("WindowsReader", () => {
       const state = newState();
       state.registryError = 3;
       expect(new WindowsReader(buildKoffi(state)).read("os-machine-id")).toEqual([
-        { ok: false, reason: "missing" },
+        { ok: false, reason: "missing", absent: true },
       ]);
     });
 
-    it("reports missing when the value does not exist", () => {
+    it("reports missing, and absent from an ordered fallback, when the value does not exist", () => {
       const state = newState();
       expect(new WindowsReader(buildKoffi(state)).read("os-machine-id")).toEqual([
-        { ok: false, reason: "missing" },
+        { ok: false, reason: "missing", absent: true },
       ]);
     });
 

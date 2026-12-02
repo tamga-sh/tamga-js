@@ -38,7 +38,34 @@ function prepare(
   return { namespace, order: resolveOrder(readerPlatform(), options) };
 }
 
-/** Runs the detection against a reader. Exported for tests, which inject their own. */
+/** The fingerprint hash for a normalised value: scheme, namespace, source label and value. */
+export function hardwareFingerprintValue(
+  namespace: string,
+  source: HardwareSource,
+  value: string,
+): string {
+  return computeFingerprint([
+    { label: "scheme", value: HARDWARE_SCHEME },
+    { label: "ns", value: namespace },
+    { label: "source", value: source },
+    { label: "value", value },
+  ]);
+}
+
+/**
+ * Validates, then detects against `reader`: namespace first, then the pin, both
+ * before anything is read. Exported for tests, which inject their own readers.
+ */
+export function detectWith(
+  reader: SourceReader,
+  accountId: string,
+  options: DetectFingerprintOptions = {},
+): HardwareFingerprint {
+  const namespace = assertNamespace(accountId);
+  return detectWithReader(namespace, resolveOrder(reader.platform, options), reader);
+}
+
+/** Runs the detection against a reader, with an already-validated namespace and order. */
 export function detectWithReader(
   namespace: string,
   order: readonly HardwareSource[],
@@ -51,13 +78,11 @@ export function detectWithReader(
   for (const source of order) {
     const result = finalizeSource(source, reader.read(source));
     if (result.ok) {
-      const value = computeFingerprint([
-        { label: "scheme", value: HARDWARE_SCHEME },
-        { label: "ns", value: namespace },
-        { label: "source", value: source },
-        { label: "value", value: result.value },
-      ]);
-      return new HardwareFingerprint(value, source, SOURCE_STRENGTH[source]);
+      return new HardwareFingerprint(
+        hardwareFingerprintValue(namespace, source, result.value),
+        source,
+        SOURCE_STRENGTH[source],
+      );
     }
     attempts.push({
       source,

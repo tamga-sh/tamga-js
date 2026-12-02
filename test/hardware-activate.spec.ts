@@ -121,9 +121,13 @@ describe("TamgaClient.detectFingerprint", () => {
   });
 
   it("lets the caller pass the UUID explicitly when the client was configured with a slug", async () => {
-    // Fails later (no usable source or no reader), but never with the namespace error.
-    await expect(client("acme").detectFingerprint({ accountId: UUID })).rejects.not.toBeInstanceOf(
-      InvalidNamespaceError,
-    );
+    // Whatever this machine yields, it is never the namespace error.
+    const outcome = await client("acme")
+      .detectFingerprint({ accountId: UUID })
+      .then(
+        () => "detected",
+        (error: unknown) => error,
+      );
+    expect(outcome).not.toBeInstanceOf(InvalidNamespaceError);
   });
 });

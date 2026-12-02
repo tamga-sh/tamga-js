@@ -9,7 +9,7 @@
 import { compareBytewise } from "./bytewise.js";
 import { failure } from "./reading.js";
 import type { ReadFailure, ReadOutcome, SourceReader } from "./reading.js";
-import type { HardwareSource, UnavailableReason } from "./types.js";
+import type { HardwareSource } from "./types.js";
 
 /** The slice of `node:fs` the reader uses, so tests can substitute an in-memory tree. */
 export interface LinuxFs {
@@ -22,6 +22,26 @@ export interface LinuxFs {
   /** The target of a symlink, unresolved. Throws if the path is not a symlink. */
   readlink(path: string): string;
   exists(path: string): boolean;
+}
+
+/** The slice of `node:fs` that {@link linuxFsFromNode} needs. */
+export interface NodeFsLike {
+  readFileSync(path: string, encoding: "utf8"): string;
+  readdirSync(path: string): string[];
+  realpathSync(path: string): string;
+  readlinkSync(path: string): string;
+  existsSync(path: string): boolean;
+}
+
+/** Adapts `node:fs` to the reader's file-system interface. */
+export function linuxFsFromNode(fs: NodeFsLike): LinuxFs {
+  return {
+    readText: (path) => fs.readFileSync(path, "utf8"),
+    list: (path) => fs.readdirSync(path),
+    realpath: (path) => fs.realpathSync(path),
+    readlink: (path) => fs.readlinkSync(path),
+    exists: (path) => fs.existsSync(path),
+  };
 }
 
 /**
@@ -63,13 +83,10 @@ function errorCode(error: unknown): string | undefined {
 /** Maps a file-system error to the one reason it stands for. */
 export function reasonForFsError(error: unknown): ReadFailure {
   const code = errorCode(error);
-  let reason: UnavailableReason;
-  if (code === "EACCES" || code === "EPERM") reason = "permission-denied";
-  else if (code === "ENOENT" || code === "ENOTDIR") reason = "missing";
-  else reason = "io-error";
-  return reason === "io-error" && code !== undefined
-    ? { ok: false, reason, osCode: code }
-    : { ok: false, reason };
+  if (code === "EACCES" || code === "EPERM") return { ok: false, reason: "permission-denied" };
+  // The file or object does not exist: `missing`, and absent from an ordered fallback.
+  if (code === "ENOENT" || code === "ENOTDIR") return { ok: false, reason: "missing", absent: true };
+  return code !== undefined ? { ok: false, reason: "io-error", osCode: code } : { ok: false, reason: "io-error" };
 }
 
 function baseName(path: string): string {
@@ -154,7 +171,8 @@ export class LinuxReader implements SourceReader {
     } catch (error) {
       return reasonForFsError(error);
     }
-    for (let step = 0; step < MAX_DEVICE_CHAIN_STEPS; step++) {
+    // A hop (partition to parent, or stacked device to slave) is one step.
+    for (let hops = 0; hops <= MAX_DEVICE_CHAIN_STEPS; hops++) {
       if (this.fs.exists(`${device}/partition`)) {
         device = parentOf(device);
         continue;
@@ -222,10 +240,10 @@ export class LinuxReader implements SourceReader {
       const dir = `${netRoot}/${name}`;
       if (!this.isPermanentHardwareInterface(dir)) continue;
       const address = this.readFile(`${dir}/address`);
-      // An interface whose address file does not exist is skipped, never an error.
-      if (address.ok || address.reason !== "missing") outcomes.push(address);
+      // An interface that fails any test is skipped, never an error.
+      if (address.ok) outcomes.push(address);
     }
-    return outcomes.length > 0 ? outcomes : [{ ok: false, reason: "missing" }];
+    return outcomes.length > 0 ? outcomes : [{ ok: false, reason: "missing", absent: true }];
   }
 
   private isPermanentHardwareInterface(dir: string): boolean {

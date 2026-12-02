@@ -40,6 +40,12 @@ export interface ReadFailure {
   readonly osCode?: string | number;
   /** A fixed hint such as `npm i koffi`. */
   readonly hint?: string;
+  /**
+   * The candidate does not exist at all (a file or object that is not there).
+   * In an ordered fallback an absent candidate is skipped, whereas an existing
+   * but unusable one is not: it can still supply the reason.
+   */
+  readonly absent?: true;
 }
 
 export type ReadOutcome = ReadSuccess | ReadFailure;

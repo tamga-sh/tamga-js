@@ -15,7 +15,9 @@
 import type { KoffiModule, NativeFunction } from "./koffi.js";
 import { failure, success } from "./reading.js";
 import type { ReadFailure, ReadOutcome, SourceReader } from "./reading.js";
-import { compareBytewise } from "./bytewise.js";
+import { descriptorSerial, eligibleAdapterAddresses, lowestDiskNumber } from "./parse/windowsBuffers.js";
+import type { AdapterInfo } from "./parse/windowsBuffers.js";
+import { parseRawSmbios } from "./parse/smbios.js";
 import type { HardwareSource } from "./types.js";
 
 const ERROR_ACCESS_DENIED = 5;
@@ -31,9 +33,6 @@ const FIRMWARE_PROVIDER_RSMB = 0x52534d42;
 
 /** `RawSMBIOSData`: Used20CallingMethod, SMBIOSMajorVersion, SMBIOSMinorVersion, DmiRevision (1 byte each), then Length (u32). */
 const RAW_SMBIOS_HEADER_BYTES = 8;
-const RAW_SMBIOS_MAJOR_OFFSET = 1;
-const RAW_SMBIOS_MINOR_OFFSET = 2;
-const RAW_SMBIOS_LENGTH_OFFSET = 4;
 /** SMBIOS tables are tens of KiB in practice; this bounds a hostile or broken size. */
 const MAX_FIRMWARE_TABLE_BYTES = 4 * 1024 * 1024;
 
@@ -72,8 +71,6 @@ const STORAGE_PROPERTY_QUERY_BYTES = 12;
  * RawPropertiesLength (32).
  */
 const DESCRIPTOR_SIZE_OFFSET = 4;
-const DESCRIPTOR_SERIAL_OFFSET = 24;
-const DESCRIPTOR_MIN_BYTES = 36;
 const INITIAL_DESCRIPTOR_BYTES = 1024;
 const MAX_DESCRIPTOR_BYTES = 64 * 1024;
 
@@ -84,9 +81,6 @@ const AF_UNSPEC = 0;
  * pins the exact flag set, because the adapters returned depend on it.
  */
 const GAA_FLAGS = 0x2 | 0x4 | 0x8;
-const MAC_BYTES = 6;
-const IF_TYPE_ETHERNET_CSMACD = 6;
-const IF_TYPE_IEEE80211 = 71;
 const MAX_ADAPTER_ADDRESS_LENGTH = 8;
 const MAX_ADAPTERS = 1024;
 const ADAPTER_ADDRESSES_ATTEMPTS = 4;
@@ -187,7 +181,7 @@ function isNull(pointer: unknown): boolean {
 function failureFromWin32(code: number): ReadFailure {
   if (code === ERROR_ACCESS_DENIED) return { ok: false, reason: "permission-denied" };
   if (code === ERROR_FILE_NOT_FOUND || code === ERROR_PATH_NOT_FOUND) {
-    return { ok: false, reason: "missing" };
+    return { ok: false, reason: "missing", absent: true };
   }
   return { ok: false, reason: "io-error", osCode: code };
 }
@@ -269,23 +263,10 @@ export class WindowsReader implements SourceReader {
   }
 
   private parseRawSmbiosData(data: Buffer): ReadOutcome {
-    if (data.length < RAW_SMBIOS_HEADER_BYTES) return { ok: false, reason: "missing" };
-    const declared = data.readUInt32LE(RAW_SMBIOS_LENGTH_OFFSET);
-    // The firmware's own length is never trusted past what was actually returned.
-    const available = data.length - RAW_SMBIOS_HEADER_BYTES;
-    const length = Math.min(declared, available);
-    return {
-      ok: true,
-      raw: {
-        kind: "smbios",
-        major: data.readUInt8(RAW_SMBIOS_MAJOR_OFFSET),
-        minor: data.readUInt8(RAW_SMBIOS_MINOR_OFFSET),
-        // Copied out so the wiped scratch buffer is not the one handed on.
-        table: Uint8Array.from(
-          data.subarray(RAW_SMBIOS_HEADER_BYTES, RAW_SMBIOS_HEADER_BYTES + length),
-        ),
-      },
-    };
+    const parsed = parseRawSmbios(data);
+    if (parsed === undefined) return { ok: false, reason: "missing" };
+    // Copied out so the wiped scratch buffer is not the one handed on.
+    return { ok: true, raw: { kind: "smbios", ...parsed, table: Uint8Array.from(parsed.table) } };
   }
 
   // --- handles -------------------------------------------------------------
@@ -378,16 +359,8 @@ export class WindowsReader implements SourceReader {
           if (result.error === ERROR_MORE_DATA) continue;
           return abort(failureFromWin32(result.error));
         }
-        if (result.bytes < EXTENTS_FIRST_OFFSET) return abort({ ok: false, reason: "missing" });
-        const count = output.readUInt32LE(0);
-        const fitting = Math.floor((result.bytes - EXTENTS_FIRST_OFFSET) / EXTENT_BYTES);
-        // A count larger than what the driver actually wrote is not believed.
-        if (count === 0 || count > fitting) return abort({ ok: false, reason: "missing" });
-        let lowest = Number.POSITIVE_INFINITY;
-        for (let i = 0; i < count; i++) {
-          lowest = Math.min(lowest, output.readUInt32LE(EXTENTS_FIRST_OFFSET + i * EXTENT_BYTES));
-        }
-        return lowest;
+        const lowest = lowestDiskNumber(output.subarray(0, result.bytes));
+        return lowest === undefined ? abort({ ok: false, reason: "missing" }) : lowest;
       }
       return abort({ ok: false, reason: "io-error", osCode: ERROR_MORE_DATA });
     });
@@ -410,7 +383,7 @@ export class WindowsReader implements SourceReader {
             if (result.error === ERROR_MORE_DATA) continue;
             return [failureFromWin32(result.error)];
           }
-          if (result.bytes < DESCRIPTOR_MIN_BYTES) return failure("missing");
+          if (result.bytes < DESCRIPTOR_SIZE_OFFSET + 4) return failure("missing");
           const declaredSize = output.readUInt32LE(DESCRIPTOR_SIZE_OFFSET);
           if (declaredSize > capacity && capacity < MAX_DESCRIPTOR_BYTES) continue;
           return this.serialFromDescriptor(output, result.bytes);
@@ -423,15 +396,8 @@ export class WindowsReader implements SourceReader {
   }
 
   private serialFromDescriptor(descriptor: Buffer, validBytes: number): readonly ReadOutcome[] {
-    const offset = descriptor.readUInt32LE(DESCRIPTOR_SERIAL_OFFSET);
-    // 0 means no serial; an offset inside the 36-byte header, or at or past the
-    // returned length, is not a string we can trust.
-    if (offset < DESCRIPTOR_MIN_BYTES || offset >= validBytes) return failure("missing");
-    let end = offset;
-    while (end < validBytes && descriptor[end] !== 0) end++;
-    // A string with no terminator inside the returned bytes is not trusted.
-    if (end >= validBytes) return failure("missing");
-    return success({ kind: "text", text: descriptor.toString("latin1", offset, end) });
+    const serial = descriptorSerial(descriptor.subarray(0, validBytes));
+    return serial === undefined ? failure("missing") : success({ kind: "bytes", bytes: serial });
   }
 
   // --- adapters ------------------------------------------------------------
@@ -463,7 +429,7 @@ export class WindowsReader implements SourceReader {
   }
 
   private collectAdapters(native: WinBindings, memory: unknown): readonly ReadOutcome[] {
-    const candidates: { name: string; address: Uint8Array }[] = [];
+    const adapters: AdapterInfo[] = [];
     let cursor: unknown = memory;
     for (let i = 0; i < MAX_ADAPTERS && !isNull(cursor); i++) {
       // SAFETY: `cursor` is either the start of the buffer GetAdaptersAddresses
@@ -477,22 +443,20 @@ export class WindowsReader implements SourceReader {
         IfType: number;
       };
       cursor = adapter.Next;
-      const type = toNumber(adapter.IfType);
-      if (type !== IF_TYPE_ETHERNET_CSMACD && type !== IF_TYPE_IEEE80211) continue;
-      // Only a six-byte address that is neither all-zero nor broadcast.
-      if (toNumber(adapter.PhysicalAddressLength) !== MAC_BYTES) continue;
-      if (typeof adapter.AdapterName !== "string") continue;
-      const address = Uint8Array.from(Array.from(adapter.PhysicalAddress).slice(0, MAC_BYTES));
-      if (address.every((byte) => byte === 0x00) || address.every((byte) => byte === 0xff)) continue;
-      candidates.push({ name: adapter.AdapterName, address });
+      const length = toNumber(adapter.PhysicalAddressLength);
+      if (typeof adapter.AdapterName !== "string" || !(length >= 0) || length > MAX_ADAPTER_ADDRESS_LENGTH) {
+        continue;
+      }
+      adapters.push({
+        name: adapter.AdapterName,
+        ifType: toNumber(adapter.IfType),
+        address: Uint8Array.from(Array.from(adapter.PhysicalAddress).slice(0, length)),
+      });
     }
-    if (candidates.length === 0) return failure("missing");
-    // The adapter GUID is stable across reboots; IfIndex is not.
-    candidates.sort((a, b) => compareBytewise(a.name, b.name));
-    return candidates.map<ReadOutcome>((candidate) => ({
-      ok: true,
-      raw: { kind: "bytes", bytes: candidate.address },
-    }));
+    const addresses = eligibleAdapterAddresses(adapters);
+    return addresses.length === 0
+      ? failure("missing")
+      : addresses.map<ReadOutcome>((bytes) => ({ ok: true, raw: { kind: "bytes", bytes } }));
   }
 
   // --- registry ------------------------------------------------------------

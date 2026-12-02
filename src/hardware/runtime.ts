@@ -9,20 +9,12 @@
 
 import { importKoffi, KOFFI_INSTALL_HINT, KOFFI_LOAD_FAILED_HINT, requireKoffi } from "./koffi.js";
 import type { KoffiLoad } from "./koffi.js";
-import { LinuxReader } from "./linux.js";
-import type { LinuxFs } from "./linux.js";
+import { LinuxReader, linuxFsFromNode } from "./linux.js";
+import type { NodeFsLike } from "./linux.js";
 import { MacReader } from "./macos.js";
 import type { ReaderPlatform, SourceReader } from "./reading.js";
 import { UnavailableReader, UNSUPPORTED_RUNTIME_HINT } from "./unavailable.js";
 import { WindowsReader } from "./windows.js";
-
-interface NodeFs {
-  readFileSync(path: string, encoding: "utf8"): string;
-  readdirSync(path: string): string[];
-  realpathSync(path: string): string;
-  readlinkSync(path: string): string;
-  existsSync(path: string): boolean;
-}
 
 interface NodeModule {
   createRequire(url: string): (id: string) => unknown;
@@ -46,16 +38,6 @@ function builtin<T>(proc: NodeProcess, id: string): T {
   return (proc.getBuiltinModule as (id: string) => unknown)(id) as T;
 }
 
-function linuxFs(fs: NodeFs): LinuxFs {
-  return {
-    readText: (path) => fs.readFileSync(path, "utf8"),
-    list: (path) => fs.readdirSync(path),
-    realpath: (path) => fs.realpathSync(path),
-    readlink: (path) => fs.readlinkSync(path),
-    exists: (path) => fs.existsSync(path),
-  };
-}
-
 /** The platform of the reader {@link createReader} would build, without loading anything. */
 export function readerPlatform(): ReaderPlatform {
   const proc = nodeProcess();
@@ -66,7 +48,7 @@ export function readerPlatform(): ReaderPlatform {
 }
 
 function readerFor(platform: ReaderPlatform, proc: NodeProcess, koffi: () => KoffiLoad): SourceReader {
-  if (platform === "linux") return new LinuxReader(linuxFs(builtin<NodeFs>(proc, "node:fs")));
+  if (platform === "linux") return new LinuxReader(linuxFsFromNode(builtin<NodeFsLike>(proc, "node:fs")));
   if (platform === "win32" || platform === "darwin") {
     const loaded = koffi();
     if (loaded.ok) {
