@@ -683,7 +683,9 @@ for a string, `{ scheme: "tamga-hw-v1", source, strength }` for a detected one. 
 its machine columns from that and can flag a fingerprint below a policy minimum. **`metadata.fingerprint`
 is reserved**: if your own `metadata` already holds the key, `activateMachine` throws a
 `FingerprintUsageError` (`kind: "reserved-metadata-key"`) before sending anything, instead of
-overwriting or dropping it. Every other metadata key passes through unchanged.
+overwriting or dropping it. Every other metadata key passes through unchanged. `metadata` must be a plain object (or omitted):
+a string, number, array or `Map` throws `FingerprintUsageError` (`kind: "invalid-metadata"`) instead of
+being reshaped.
 
 ### Sources
 
@@ -799,8 +801,10 @@ the result.
 ### Privacy
 
 Only a namespaced SHA-256 leaves the machine. The identifiers themselves (serials, UUIDs, MAC
-addresses) never leave the detecting function: they are not logged, not put in an error message or in
-`toString()`, and not written to disk. The hash covers the scheme, **your account UUID**, the source
+addresses) never leave the detecting function: they are not logged, not put in an error message, a `cause` chain or
+`toString()`, and not written to disk. Byte buffers that held them are zeroed once used; JavaScript
+strings are immutable and cannot be wiped, so a text value (and the hash input built from it) stays in
+memory until the garbage collector reclaims it. That narrows the exposure, it does not remove it. The hash covers the scheme, **your account UUID**, the source
 label and the value, so one machine has the same fingerprint across all of one vendor's products and a
 different one for every other vendor. The account id must be the account's UUID in lowercase hyphenated
 form; a slug is refused with `InvalidNamespaceError`, because one application using the slug and

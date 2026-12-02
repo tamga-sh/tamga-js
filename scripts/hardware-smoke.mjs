@@ -92,9 +92,35 @@ for (const source of HARDWARE_SOURCES) {
 }
 
 const platform = process.platform;
+
+/**
+ * Sources every CI runner of that OS has been observed to read (see the logs of
+ * the `hardware` job). A source that is not listed here is reported, not asserted.
+ * `boot-disk-serial` on Windows is asserted only to be `ok` or `missing`: the
+ * runner images differ in whether their virtual disk reports a serial, and both
+ * answers prove the volume and descriptor queries ran without error.
+ */
+const MUST_READ = {
+  linux: ["boot-disk-serial", "permanent-mac", "os-machine-id"],
+  win32: ["smbios-system-uuid", "smbios-serial", "permanent-mac", "os-machine-id"],
+  darwin: ["platform-uuid", "smbios-serial"],
+};
+
+if (platform === "linux" || withKoffi) {
+  for (const source of MUST_READ[platform] ?? []) {
+    check(perSource.get(source)?.ok === true, `${source} should be readable on ${platform}`);
+  }
+  if (platform === "win32") {
+    const disk = perSource.get("boot-disk-serial");
+    check(
+      disk?.ok === true || disk?.attempts[0]?.reason === "missing",
+      "boot-disk-serial on win32 should be ok or missing, never an error",
+    );
+  }
+}
+
 if (platform === "win32" || platform === "darwin") {
   if (withKoffi) {
-    // The Node can load koffi from here at all?
     check(
       (() => {
         try {
@@ -106,8 +132,6 @@ if (platform === "win32" || platform === "darwin") {
       })(),
       "koffi was expected to be installed in the scratch project",
     );
-    const anchor = platform === "darwin" ? "platform-uuid" : "os-machine-id";
-    check(perSource.get(anchor)?.ok === true, `${anchor} should be readable on ${platform} with koffi`);
   } else {
     // Sources that exist on the platform are what the missing bridge hides.
     const bridged =

@@ -11,6 +11,7 @@ import { computeFingerprint } from "../fingerprint.js";
 import { InvalidNamespaceError, NoUsableSourceError } from "./errors.js";
 import { finalizeSource } from "./finalize.js";
 import { resolveOrder } from "./order.js";
+import { wipeOutcomes } from "./reading.js";
 import type { SourceReader } from "./reading.js";
 import { createReader, createReaderSync, readerPlatform } from "./runtime.js";
 import { HARDWARE_SCHEME, HardwareFingerprint, SOURCE_STRENGTH } from "./types.js";
@@ -75,21 +76,31 @@ export function detectWithReader(
   // list that carries `not-on-this-platform` itself.
   if (order.length === 0) throw new NoUsableSourceError([], reader.unavailableHint);
   const attempts: SourceAttempt[] = [];
-  for (const source of order) {
-    const result = finalizeSource(source, reader.read(source));
-    if (result.ok) {
-      return new HardwareFingerprint(
-        hardwareFingerprintValue(namespace, source, result.value),
+  try {
+    for (const source of order) {
+      const outcomes = reader.read(source);
+      let result;
+      try {
+        result = finalizeSource(source, outcomes);
+      } finally {
+        wipeOutcomes(outcomes);
+      }
+      if (result.ok) {
+        return new HardwareFingerprint(
+          hardwareFingerprintValue(namespace, source, result.value),
+          source,
+          SOURCE_STRENGTH[source],
+        );
+      }
+      attempts.push({
         source,
-        SOURCE_STRENGTH[source],
-      );
+        reason: result.reason,
+        ...(result.osCode !== undefined ? { osCode: result.osCode } : {}),
+        ...(result.hint !== undefined ? { hint: result.hint } : {}),
+      });
     }
-    attempts.push({
-      source,
-      reason: result.reason,
-      ...(result.osCode !== undefined ? { osCode: result.osCode } : {}),
-      ...(result.hint !== undefined ? { hint: result.hint } : {}),
-    });
+  } finally {
+    reader.dispose?.();
   }
   throw new NoUsableSourceError(attempts);
 }

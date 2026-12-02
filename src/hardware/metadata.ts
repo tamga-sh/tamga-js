@@ -25,6 +25,12 @@ export interface ResolvedFingerprint {
   readonly metadata: Record<string, unknown>;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
 /**
  * Resolves what `activateMachine` was given into the fingerprint string and the
  * metadata to send. Returns a new metadata object; the caller's is not touched.
@@ -34,9 +40,15 @@ export interface ResolvedFingerprint {
  */
 export function resolveFingerprintInput(
   input: string | HardwareFingerprint,
-  callerMetadata: Readonly<Record<string, unknown>> | undefined,
+  callerMetadata: Readonly<Record<string, unknown>> | null | undefined,
 ): ResolvedFingerprint {
-  if (callerMetadata !== undefined && Object.hasOwn(callerMetadata, FINGERPRINT_METADATA_KEY)) {
+  // `null` and `undefined` both mean "no metadata", as for `createMachine`. Anything
+  // else that is not a plain object (a string, a number, an array, a Map) would be
+  // silently reshaped by the spread below, so it is refused instead.
+  if (callerMetadata !== undefined && callerMetadata !== null && !isPlainObject(callerMetadata)) {
+    throw FingerprintUsageError.invalidMetadata();
+  }
+  if (callerMetadata != null && Object.hasOwn(callerMetadata, FINGERPRINT_METADATA_KEY)) {
     throw FingerprintUsageError.reservedMetadataKey();
   }
   const own: FingerprintMetadata = isHardwareFingerprint(input)

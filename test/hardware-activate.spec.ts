@@ -108,6 +108,38 @@ describe("the reserved metadata.fingerprint key", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["a string", "fingerprint"],
+    ["an empty string", ""],
+    ["a number", 42],
+    ["an array", ["fingerprint"]],
+    ["an empty array", []],
+    ["a Map", new Map([["fingerprint", 1]])],
+  ])("refuses %s as metadata before any request, instead of reshaping it", async (_name, metadata) => {
+    const fetchMock = mockSequence();
+    await expect(
+      client().activateMachine("lic-1", "fp", { metadata: metadata as never }),
+    ).rejects.toMatchObject({ kind: "invalid-metadata" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("treats null metadata as none, like createMachine does", async () => {
+    const fetchMock = happyPath();
+    await client().activateMachine("lic-1", "fp", { metadata: null as never });
+    expect((createdMetadata(fetchMock) as { metadata: unknown }).metadata).toEqual({
+      fingerprint: { scheme: "custom" },
+    });
+  });
+
+  it("accepts an object with no prototype", async () => {
+    const fetchMock = happyPath();
+    await client().activateMachine("lic-1", "fp", { metadata: Object.assign(Object.create(null), { a: 1 }) });
+    expect((createdMetadata(fetchMock) as { metadata: unknown }).metadata).toEqual({
+      a: 1,
+      fingerprint: { scheme: "custom" },
+    });
+  });
+
   it("is not triggered by a key that merely contains the word", async () => {
     const fetchMock = happyPath();
     await client().activateMachine("lic-1", "fp", { metadata: { fingerprints: 1, "x-fingerprint": 2 } });

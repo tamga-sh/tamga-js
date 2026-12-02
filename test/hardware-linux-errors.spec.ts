@@ -98,6 +98,22 @@ describe("boot-disk-serial failures", () => {
     ]);
   });
 
+  it("reads a mountinfo of any size: a long one must not make boot-disk-serial fall back to the MAC", () => {
+    // 3000 mounts is well over 100 KB; the real root is the last line.
+    const filler = Array.from(
+      { length: 3000 },
+      (_, i) => `${100 + i} 28 0:${100 + i} / /mnt/volume-${i} rw,relatime shared:${i} - tmpfs tmpfs rw\n`,
+    ).join("");
+    const mountinfo = `${filler}${MOUNTINFO}`;
+    expect(mountinfo.length).toBeGreaterThan(100_000);
+    const fs = memoryFs({
+      files: { "/proc/self/mountinfo": mountinfo, "/disk/dev": "8:0\n", "/run/udev/data/b8:0": "E:ID_SERIAL_SHORT=SN-1\n" },
+      real: { "/sys/dev/block/8:1": "/disk" },
+    });
+    const [udev] = new LinuxReader(fs, paths).read("boot-disk-serial");
+    expect(udev).toEqual({ ok: true, raw: { kind: "udev", text: "E:ID_SERIAL_SHORT=SN-1\n" } });
+  });
+
   it("ignores a root line whose device number is malformed", () => {
     const fs = memoryFs({ files: { "/proc/self/mountinfo": "28 1 x:y / / rw - ext4 /dev/root rw\n" } });
     expect(new LinuxReader(fs, paths).read("boot-disk-serial")).toEqual([{ ok: false, reason: "missing" }]);

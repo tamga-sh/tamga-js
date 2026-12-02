@@ -127,12 +127,10 @@ describe("MacReader", () => {
     expect(state.releasedServices).toEqual([]);
   });
 
-  it("reports io-error and releases the service when the string copy fails", () => {
+  it("reports missing, and releases everything, when the string cannot be copied out as UTF-8", () => {
     const state = newState();
     state.copyFails = true;
-    expect(new MacReader(build(state)).read("platform-uuid")).toEqual([
-      { ok: false, reason: "io-error", osCode: "CFStringGetCString" },
-    ]);
+    expect(new MacReader(build(state)).read("platform-uuid")).toEqual([{ ok: false, reason: "missing" }]);
     expect(state.liveObjects.size).toBe(0);
     expect(state.releasedServices).toEqual([77]);
   });
@@ -152,6 +150,13 @@ describe("MacReader", () => {
     expect(new MacReader(build(state)).read("platform-uuid")).toEqual([
       { ok: false, reason: "io-error", osCode: "IOServiceMatching" },
     ]);
+  });
+
+  it("reports missing for a string that holds a NUL, instead of cutting it short", () => {
+    const state = newState();
+    state.properties.set("IOPlatformSerialNumber", "ABC\0DEF");
+    expect(new MacReader(build(state)).read("smbios-serial")).toEqual([{ ok: false, reason: "missing" }]);
+    expect(state.liveObjects.size).toBe(0);
   });
 
   it("refuses a property longer than any real id", () => {

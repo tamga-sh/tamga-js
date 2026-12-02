@@ -229,12 +229,22 @@ export class WindowsReader implements SourceReader {
     return toNumber(native.GetLastError());
   }
 
-  /** One firmware-table read serves all three SMBIOS fields, so it is made once per detection. */
+  /**
+   * One firmware-table read serves all three SMBIOS fields, so it is made once
+   * per detection. Each caller gets its own copy of the table, which the
+   * detector wipes after use; {@link dispose} wipes the cached original.
+   */
   private readSmbios(native: WinBindings): ReadOutcome {
-    if (this.smbiosOutcome !== undefined) return this.smbiosOutcome;
-    const outcome = this.fetchSmbios(native);
-    this.smbiosOutcome = outcome;
-    return outcome;
+    this.smbiosOutcome ??= this.fetchSmbios(native);
+    const cached = this.smbiosOutcome;
+    if (!cached.ok || cached.raw.kind !== "smbios") return cached;
+    return { ok: true, raw: { ...cached.raw, table: Uint8Array.from(cached.raw.table) } };
+  }
+
+  dispose(): void {
+    const cached = this.smbiosOutcome;
+    if (cached?.ok && cached.raw.kind === "smbios") cached.raw.table.fill(0);
+    this.smbiosOutcome = undefined;
   }
 
   private fetchSmbios(native: WinBindings): ReadOutcome {
@@ -494,8 +504,11 @@ export class WindowsReader implements SourceReader {
         if (readStatus !== ERROR_SUCCESS) return [failureFromWin32(readStatus)];
         if (toNumber(type[0]) !== REG_SZ) return failure("missing");
         const written = Math.max(0, Math.min(toNumber(dataSize[0]), bytes));
-        // REG_SZ is UTF-16LE and normally includes its NUL terminator.
-        const text = data.toString("utf16le", 0, written - (written % 2)).replace(/\0+$/, "");
+        // REG_SZ is UTF-16LE and includes exactly one NUL terminator. Only that
+        // one is dropped: any other NUL stays in the text, which then has no
+        // usable value, instead of being cut short silently.
+        let text = data.toString("utf16le", 0, written - (written % 2));
+        if (text.endsWith("\0")) text = text.slice(0, -1);
         return success({ kind: "text", text });
       } finally {
         data.fill(0);

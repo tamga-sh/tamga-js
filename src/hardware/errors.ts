@@ -55,6 +55,7 @@ export class NoUsableSourceError extends TamgaError {
 /** What a rejected call asked for that the SDK refuses to do. */
 export type FingerprintUsageErrorKind =
   | "reserved-metadata-key"
+  | "invalid-metadata"
   | "os-install-id-not-allowed"
   | "unknown-source"
   | "duplicate-source"
@@ -81,6 +82,13 @@ export class FingerprintUsageError extends TamgaError {
       'metadata.fingerprint is reserved: the SDK writes it on activation and will not overwrite or drop one the caller supplied',
       "reserved-metadata-key",
       "fingerprint",
+    );
+  }
+
+  static invalidMetadata(): FingerprintUsageError {
+    return new FingerprintUsageError(
+      "metadata must be a plain object (or omitted); the SDK will not guess what to do with anything else",
+      "invalid-metadata",
     );
   }
 

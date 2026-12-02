@@ -159,9 +159,14 @@ export class MacReader implements SourceReader {
       // SAFETY: `buffer` is `capacity` bytes and is passed with that exact size,
       // so CoreFoundation cannot write past it; it is only used during the call.
       const copied = native.CFStringGetCString(value, buffer, capacity, CF_STRING_ENCODING_UTF8);
-      if (copied === 0) return failure("io-error", { osCode: "CFStringGetCString" });
+      // The string cannot be expressed as UTF-8 (a lone surrogate, say): it has no usable value.
+      if (copied === 0) return failure("missing");
       const end = buffer.indexOf(0);
-      return success({ kind: "text", text: buffer.toString("utf8", 0, end < 0 ? capacity : end) });
+      const text = buffer.toString("utf8", 0, end < 0 ? capacity : end);
+      // CFStringGetCString stops at the first NUL it writes. A shorter result than the
+      // string's own length means the value held a NUL: unusable, never silently cut short.
+      if (text.length !== length) return failure("missing");
+      return success({ kind: "text", text });
     } finally {
       buffer.fill(0);
     }

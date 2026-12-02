@@ -66,6 +66,22 @@ export interface SourceReader {
   /** Why nothing can be read here, shown when there is nothing to try. */
   readonly unavailableHint?: string;
   read(source: HardwareSource): readonly ReadOutcome[];
+  /** Wipes anything the reader kept between reads. Called once, when the detection is over. */
+  dispose?(): void;
+}
+
+/**
+ * Zeroes the byte buffers inside readings once they have been used. JavaScript
+ * strings are immutable and cannot be wiped, so text values (and the hash
+ * input built from them) stay in memory until the garbage collector reclaims
+ * them: this narrows the window for the buffers, it does not close it.
+ */
+export function wipeOutcomes(outcomes: readonly ReadOutcome[]): void {
+  for (const outcome of outcomes) {
+    if (!outcome.ok) continue;
+    if (outcome.raw.kind === "bytes") outcome.raw.bytes.fill(0);
+    else if (outcome.raw.kind === "smbios") outcome.raw.table.fill(0);
+  }
 }
 
 /** A one-element failure list, the usual way a reader reports that a source cannot be read. */

@@ -264,6 +264,20 @@ describe("registry", () => {
     expect(read(koffi, "os-machine-id")).toEqual([{ ok: false, reason: "permission-denied" }]);
   });
 
+  it("keeps a NUL inside the value, so it is unusable rather than cut short", () => {
+    const state = newState();
+    state.guid = "1111\0" + "2222";
+    const [outcome] = read(buildKoffi(state), "os-machine-id");
+    expect(outcome?.ok && outcome.raw.kind === "text" ? outcome.raw.text : "").toBe("1111\0" + "2222");
+  });
+
+  it("drops only the one terminator, not every trailing NUL", () => {
+    const state = newState();
+    state.guid = "abcd\0";
+    const [outcome] = read(buildKoffi(state), "os-machine-id");
+    expect(outcome?.ok && outcome.raw.kind === "text" ? outcome.raw.text : "").toBe("abcd\0");
+  });
+
   it("closes the key on every path", () => {
     const state = newState();
     guid(state);
