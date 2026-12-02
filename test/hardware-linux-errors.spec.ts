@@ -114,6 +114,39 @@ describe("boot-disk-serial failures", () => {
     expect(udev).toEqual({ ok: true, raw: { kind: "udev", text: "E:ID_SERIAL_SHORT=SN-1\n" } });
   });
 
+  it("finds the root line when another field holds a non-breaking space or other Unicode whitespace", () => {
+    // mountinfo escapes only space, tab, newline and backslash, so U+00A0 and friends appear raw.
+    const mountinfo = [
+      "36 35 9:9 /a\u00a0b /mnt/x\u2003y rw - ext4 /dev/sdz1 rw",
+      "36 35 8:1 /a\u00a0b / rw - ext4 /dev/sda1 rw",
+      "37 35 9:8 /\u00a0 /srv rw - ext4 /dev/sdz2 rw",
+    ].join("\n");
+    const fs = memoryFs({
+      files: { "/proc/self/mountinfo": mountinfo, "/disk/dev": "8:0\n", "/run/udev/data/b8:0": "E:ID_SERIAL_SHORT=SN-1\n" },
+      real: { "/sys/dev/block/8:1": "/disk" },
+    });
+    expect(new LinuxReader(fs, paths).read("boot-disk-serial")[0]).toMatchObject({ ok: true });
+  });
+
+  it("does not treat a mount point of non-breaking space as the root", () => {
+    const fs = memoryFs({ files: { "/proc/self/mountinfo": "36 35 8:1 / \u00a0/ rw - ext4 /dev/sda1 rw\n" } });
+    expect(new LinuxReader(fs, paths).read("boot-disk-serial")).toEqual([{ ok: false, reason: "missing" }]);
+  });
+
+  it("judges the dev file and addr_assign_type by ASCII whitespace only", () => {
+    const withNbsp = memoryFs({
+      files: { "/proc/self/mountinfo": MOUNTINFO, "/disk/dev": "8:0\u00a0\n" },
+      real: { "/sys/dev/block/8:1": "/disk" },
+    });
+    expect(new LinuxReader(withNbsp, paths).read("boot-disk-serial")).toEqual([{ ok: false, reason: "missing" }]);
+    const nic = memoryFs({
+      dirs: { "/sys/class/net": ["eth0"] },
+      files: { "/sys/class/net/eth0/addr_assign_type": "0\u00a0\n", "/sys/class/net/eth0/address": "aa:bb:cc:dd:ee:ff\n" },
+      links: { "/sys/class/net/eth0/device": "../x", "/sys/class/net/eth0/device/subsystem": "../../bus/pci" },
+    });
+    expect(new LinuxReader(nic, paths).read("permanent-mac")).toEqual([{ ok: false, reason: "missing", absent: true }]);
+  });
+
   it("ignores a root line whose device number is malformed", () => {
     const fs = memoryFs({ files: { "/proc/self/mountinfo": "28 1 x:y / / rw - ext4 /dev/root rw\n" } });
     expect(new LinuxReader(fs, paths).read("boot-disk-serial")).toEqual([{ ok: false, reason: "missing" }]);

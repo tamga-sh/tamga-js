@@ -7,6 +7,7 @@
  */
 
 import { compareBytewise } from "./bytewise.js";
+import { asciiString, asciiTrim, toBytes } from "./parse/ascii.js";
 import { failure } from "./reading.js";
 import type { ReadFailure, ReadOutcome, SourceReader } from "./reading.js";
 import type { HardwareSource } from "./types.js";
@@ -87,6 +88,11 @@ export function reasonForFsError(error: unknown): ReadFailure {
   // The file or object does not exist: `missing`, and absent from an ordered fallback.
   if (code === "ENOENT" || code === "ENOTDIR") return { ok: false, reason: "missing", absent: true };
   return code !== undefined ? { ok: false, reason: "io-error", osCode: code } : { ok: false, reason: "io-error" };
+}
+
+/** Trims the six ASCII whitespace bytes only: `String.prototype.trim` would also strip U+00A0 and more. */
+function asciiTrimmed(text: string): string {
+  return asciiString(asciiTrim(toBytes(text)));
 }
 
 function baseName(path: string): string {
@@ -203,7 +209,7 @@ export class LinuxReader implements SourceReader {
 
     let diskNumber: string;
     try {
-      diskNumber = this.fs.readText(`${disk}/dev`).trim();
+      diskNumber = asciiTrimmed(this.fs.readText(`${disk}/dev`));
     } catch (error) {
       return [reasonForFsError(error)];
     }
@@ -249,7 +255,7 @@ export class LinuxReader implements SourceReader {
   private isPermanentHardwareInterface(dir: string): boolean {
     let assignType: string;
     try {
-      assignType = this.fs.readText(`${dir}/addr_assign_type`).trim();
+      assignType = asciiTrimmed(this.fs.readText(`${dir}/addr_assign_type`));
     } catch {
       return false;
     }
