@@ -50,6 +50,7 @@ test/                         # vitest specs, mirrors src/ layout; helpers/ hold
 scripts/smoke.mjs             # cross-runtime (Deno/Bun) smoke test against the built dist/ output
 scripts/bundle-check.mjs      # proves the browser build has no node:fs / koffi; run after `pnpm build` (pnpm bundle:check)
 scripts/hardware-smoke.mjs     # run by the CI `hardware` job against a packed, installed copy, with and without koffi
+scripts/hardware-oracle.mjs    # independent oracle: descriptor bytes -> value/missing/placeholder; used by the Windows smoke and by test/hardware-oracle.spec.ts
 ```
 
 ## Dev Commands

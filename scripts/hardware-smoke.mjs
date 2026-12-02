@@ -24,6 +24,8 @@ import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { parseArgs } from "node:util";
 
+import { expectedBootDiskClass } from "./hardware-oracle.mjs";
+
 import {
   computeFingerprint,
   detectFingerprint,
@@ -145,11 +147,11 @@ if (platform === "win32" || platform === "darwin") {
 }
 
 /**
- * Structural, non-raw facts about the boot disk, gathered by an independent
- * re-implementation of the volume and descriptor queries (plain koffi, none of
- * the SDK's code). They say *why* the SDK answered what it did: a disk that
- * reports no serial has SerialNumberOffset 0; anything else with a `missing`
- * answer would be a bug. No serial or other identifier is ever printed.
+ * Facts about the boot disk, gathered by an independent re-implementation of the
+ * volume and descriptor queries (plain koffi, none of the SDK's code): the
+ * structural, non-raw numbers that are printed, and the descriptor bytes
+ * themselves, which are only compared (against `expectedBootDiskClass`) and
+ * then zeroed. No serial or other identifier is ever printed.
  */
 function windowsDiskFacts() {
   const koffi = createRequire(import.meta.url)("koffi");
@@ -197,46 +199,24 @@ function windowsDiskFacts() {
   const query = Buffer.alloc(12);
   const descriptor = withHandle(`\\\\.\\PhysicalDrive${disk}`, (handle) => ioctl(handle, 0x2d1400, query, 4096));
   if (descriptor.error) return { stage: descriptor.error, drive, disk };
-  const d = descriptor.out;
-  const facts = {
+  const bytes = Buffer.from(descriptor.out.subarray(0, descriptor.bytes));
+  descriptor.out.fill(0);
+  const expected = expectedBootDiskClass(bytes);
+  return {
     drive,
     disk,
     extentCount: count,
-    descriptorBytes: descriptor.bytes,
-    descriptorSize: d.readUInt32LE(4),
-    serialOffset: d.readUInt32LE(24),
-    busType: d.readUInt32LE(28),
+    descriptorBytes: bytes.length,
+    descriptorSize: bytes.length >= 8 ? bytes.readUInt32LE(4) : 0,
+    serialOffset: bytes.length >= 28 ? bytes.readUInt32LE(24) : 0,
+    busType: bytes.length >= 32 ? bytes.readUInt32LE(28) : 0,
+    expectedClass: expected.class,
+    stage: expected.class === "missing" ? expected.why : "present",
+    // Compared and zeroed, never printed.
+    expected,
+    bytes,
   };
-  if (facts.serialOffset === 0) return { ...facts, stage: "serial-offset-zero" };
-  if (facts.serialOffset < 36 || facts.serialOffset >= descriptor.bytes) return { ...facts, stage: "offset-out-of-range" };
-  const end = d.indexOf(0, facts.serialOffset);
-  if (end < 0 || end >= descriptor.bytes) return { ...facts, stage: "unterminated" };
-  const serial = Buffer.from(d.subarray(facts.serialOffset, end));
-  d.fill(0);
-  return { ...facts, serialLength: serial.length, stage: "present", serial };
 }
-
-/** The six ASCII whitespace bytes, then printable ASCII only: the contract's serial normalisation. */
-function normaliseSerialBytes(bytes) {
-  let start = 0;
-  let end = bytes.length;
-  const white = (b) => b === 0x20 || (b >= 0x09 && b <= 0x0d);
-  while (start < end && white(bytes[start])) start++;
-  while (end > start && white(bytes[end - 1])) end--;
-  const trimmed = bytes.subarray(start, end);
-  if (trimmed.length === 0 || trimmed.some((b) => b < 0x20 || b > 0x7e)) return undefined;
-  return trimmed.toString("latin1");
-}
-
-/** The contract's placeholder strings (section 3.5), copied here because the smoke runs without the repo. */
-const PLACEHOLDER_STRINGS = new Set([
-  "none", "not specified", "not settable", "not applicable", "n/a", "default string",
-  "to be filled by o.e.m.", "system serial number", "chassis serial number", "base board serial number",
-  "0", "123456789", "0123456789",
-]);
-const isPlaceholder = (value) =>
-  PLACEHOLDER_STRINGS.has(value.replace(/[A-Z]/g, (c) => c.toLowerCase())) ||
-  (value.length > 0 && [...value].every((c) => c === value[0]));
 
 /** The fingerprint this serial must hash to: the same four components, through the public `computeFingerprint`. */
 const expectedBootDiskFingerprint = (value) =>
@@ -250,44 +230,31 @@ const expectedBootDiskFingerprint = (value) =>
 if (platform === "win32" && withKoffi) {
   const describeFacts = (facts) =>
     Object.entries(facts)
-      // The serial bytes are compared and zeroed, never printed.
-      .filter(([key]) => key !== "serial")
+      // The descriptor bytes and the serial derived from them are compared and zeroed, never printed.
+      .filter(([key]) => key !== "bytes" && key !== "expected")
       .map(([key, value]) => `${key}=${value}`)
       .join(" ");
   const before = windowsDiskFacts();
   process.stdout.write(`windows boot disk facts: ${describeFacts(before)}\n`);
   const disk = perSource.get("boot-disk-serial");
   const reason = disk?.ok === true ? "ok" : disk?.attempts[0]?.reason;
-  const normalised = before.serial === undefined ? undefined : normaliseSerialBytes(before.serial);
-  if (reason === "ok") {
-    check(before.stage === "present", `boot-disk-serial was read but the descriptor stage is ${before.stage}`);
-    check(normalised !== undefined, "boot-disk-serial was read but the serial in the descriptor is not usable");
-    // An SDK that failed to reject placeholders must not pass: a usable serial is never one.
+  const sdkClass = reason === "ok" ? "value" : reason;
+  check(before.expected !== undefined, `the boot disk facts could not be gathered: ${before.stage}`);
+  if (before.expected !== undefined) {
+    // The oracle derives the class from the descriptor with the contract's rules; the SDK must equal it.
     check(
-      normalised !== undefined && !isPlaceholder(normalised),
-      "boot-disk-serial was read but the descriptor's serial is on the placeholder list",
+      sdkClass === before.expected.class,
+      `boot-disk-serial answered ${sdkClass} but the descriptor (${before.stage}) calls for ${before.expected.class}`,
     );
-    // A wrong read cannot pass: the value must be the hash of the serial bytes seen independently.
-    check(
-      normalised !== undefined && disk.value === expectedBootDiskFingerprint(normalised),
-      "the SDK's boot-disk-serial fingerprint is not the hash of the serial the descriptor holds",
-    );
-  } else if (reason === "missing") {
-    // The only legitimate reason: the disk reports no serial. Any other stage would be a bug.
-    check(
-      before.stage === "serial-offset-zero",
-      `boot-disk-serial is missing but the descriptor stage is ${before.stage}, not serial-offset-zero`,
-    );
-  } else if (reason === "placeholder") {
-    check(before.stage === "present", `boot-disk-serial is a placeholder but the descriptor stage is ${before.stage}`);
-    check(
-      normalised !== undefined && isPlaceholder(normalised),
-      "boot-disk-serial is a placeholder but the descriptor's serial is not on the placeholder list",
-    );
-  } else {
-    check(false, `boot-disk-serial on win32 answered ${reason}, which no disk state explains`);
+    if (before.expected.class === "value" && disk?.ok === true) {
+      // A wrong read cannot pass: the value must be the hash of the serial bytes seen independently.
+      check(
+        disk.value === expectedBootDiskFingerprint(before.expected.serial),
+        "the SDK's boot-disk-serial fingerprint is not the hash of the serial the descriptor holds",
+      );
+    }
   }
-  before.serial?.fill(0);
+  before.bytes?.fill(0);
 
   // One VM must not flip within a process: 50 pinned reads give one answer, and the facts agree.
   const answers = new Set();
@@ -299,7 +266,7 @@ if (platform === "win32" && withKoffi) {
   const after = windowsDiskFacts();
   const printable = (facts) => describeFacts(facts);
   check(printable(before) === printable(after), "the boot disk facts changed within one process");
-  after.serial?.fill(0);
+  after.bytes?.fill(0);
 }
 
 if (values.example !== undefined) {
