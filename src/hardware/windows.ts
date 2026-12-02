@@ -20,6 +20,7 @@ import type { HardwareSource } from "./types.js";
 
 const ERROR_ACCESS_DENIED = 5;
 const ERROR_FILE_NOT_FOUND = 2;
+const ERROR_PATH_NOT_FOUND = 3;
 const ERROR_MORE_DATA = 234;
 const ERROR_BUFFER_OVERFLOW = 111;
 const ERROR_SUCCESS = 0;
@@ -77,8 +78,13 @@ const INITIAL_DESCRIPTOR_BYTES = 1024;
 const MAX_DESCRIPTOR_BYTES = 64 * 1024;
 
 const AF_UNSPEC = 0;
-/** GAA_FLAG_SKIP_UNICAST | SKIP_ANYCAST | SKIP_MULTICAST | SKIP_DNS_SERVER. */
-const GAA_SKIP_ADDRESS_LISTS = 0x1 | 0x2 | 0x4 | 0x8;
+/**
+ * GAA_FLAG_SKIP_ANYCAST | SKIP_MULTICAST | SKIP_DNS_SERVER (0x0E). Not
+ * GAA_FLAG_SKIP_UNICAST and not GAA_FLAG_INCLUDE_ALL_INTERFACES: the contract
+ * pins the exact flag set, because the adapters returned depend on it.
+ */
+const GAA_FLAGS = 0x2 | 0x4 | 0x8;
+const MAC_BYTES = 6;
 const IF_TYPE_ETHERNET_CSMACD = 6;
 const IF_TYPE_IEEE80211 = 71;
 const MAX_ADAPTER_ADDRESS_LENGTH = 8;
@@ -177,9 +183,12 @@ function isNull(pointer: unknown): boolean {
   return pointer === null || pointer === undefined || pointer === 0 || pointer === 0n;
 }
 
-function failureFromWin32(code: number, notFoundIsMissing = false): ReadFailure {
+/** The failure mapping of the contract: not found is `missing`, refused is `permission-denied`, the rest `io-error`. */
+function failureFromWin32(code: number): ReadFailure {
   if (code === ERROR_ACCESS_DENIED) return { ok: false, reason: "permission-denied" };
-  if (notFoundIsMissing && code === ERROR_FILE_NOT_FOUND) return { ok: false, reason: "missing" };
+  if (code === ERROR_FILE_NOT_FOUND || code === ERROR_PATH_NOT_FOUND) {
+    return { ok: false, reason: "missing" };
+  }
   return { ok: false, reason: "io-error", osCode: code };
 }
 
@@ -415,8 +424,9 @@ export class WindowsReader implements SourceReader {
 
   private serialFromDescriptor(descriptor: Buffer, validBytes: number): readonly ReadOutcome[] {
     const offset = descriptor.readUInt32LE(DESCRIPTOR_SERIAL_OFFSET);
-    // 0 means the device reports no serial number.
-    if (offset === 0 || offset >= validBytes) return failure("missing");
+    // 0 means no serial; an offset inside the 36-byte header, or at or past the
+    // returned length, is not a string we can trust.
+    if (offset < DESCRIPTOR_MIN_BYTES || offset >= validBytes) return failure("missing");
     let end = offset;
     while (end < validBytes && descriptor[end] !== 0) end++;
     // A string with no terminator inside the returned bytes is not trusted.
@@ -430,7 +440,7 @@ export class WindowsReader implements SourceReader {
     let size = [0];
     // SAFETY: a null buffer with size 0 asks for the required size only.
     let status = toNumber(
-      native.GetAdaptersAddresses(AF_UNSPEC, GAA_SKIP_ADDRESS_LISTS, null, null, size),
+      native.GetAdaptersAddresses(AF_UNSPEC, GAA_FLAGS, null, null, size),
     );
     for (let attempt = 0; attempt < ADAPTER_ADDRESSES_ATTEMPTS; attempt++) {
       if (status !== ERROR_BUFFER_OVERFLOW) break;
@@ -442,7 +452,7 @@ export class WindowsReader implements SourceReader {
       const memory = this.koffi.alloc("uint8_t", required);
       size = [required];
       status = toNumber(
-        native.GetAdaptersAddresses(AF_UNSPEC, GAA_SKIP_ADDRESS_LISTS, null, memory, size),
+        native.GetAdaptersAddresses(AF_UNSPEC, GAA_FLAGS, null, memory, size),
       );
       if (status === ERROR_SUCCESS) return this.collectAdapters(native, memory);
     }
@@ -469,13 +479,12 @@ export class WindowsReader implements SourceReader {
       cursor = adapter.Next;
       const type = toNumber(adapter.IfType);
       if (type !== IF_TYPE_ETHERNET_CSMACD && type !== IF_TYPE_IEEE80211) continue;
-      const length = toNumber(adapter.PhysicalAddressLength);
-      if (!(length > 0) || length > MAX_ADAPTER_ADDRESS_LENGTH) continue;
+      // Only a six-byte address that is neither all-zero nor broadcast.
+      if (toNumber(adapter.PhysicalAddressLength) !== MAC_BYTES) continue;
       if (typeof adapter.AdapterName !== "string") continue;
-      candidates.push({
-        name: adapter.AdapterName,
-        address: Uint8Array.from(Array.from(adapter.PhysicalAddress).slice(0, length)),
-      });
+      const address = Uint8Array.from(Array.from(adapter.PhysicalAddress).slice(0, MAC_BYTES));
+      if (address.every((byte) => byte === 0x00) || address.every((byte) => byte === 0xff)) continue;
+      candidates.push({ name: adapter.AdapterName, address });
     }
     if (candidates.length === 0) return failure("missing");
     // The adapter GUID is stable across reboots; IfIndex is not.
@@ -499,7 +508,7 @@ export class WindowsReader implements SourceReader {
         opened,
       ),
     );
-    if (openStatus !== ERROR_SUCCESS) return [failureFromWin32(openStatus, true)];
+    if (openStatus !== ERROR_SUCCESS) return [failureFromWin32(openStatus)];
     const key = toNumber(opened[0]);
     try {
       const size = [0];
@@ -508,7 +517,7 @@ export class WindowsReader implements SourceReader {
       const sizeStatus = toNumber(
         native.RegQueryValueExW(key, MACHINE_GUID_VALUE, null, type, null, size),
       );
-      if (sizeStatus !== ERROR_SUCCESS) return [failureFromWin32(sizeStatus, true)];
+      if (sizeStatus !== ERROR_SUCCESS) return [failureFromWin32(sizeStatus)];
       const bytes = toNumber(size[0]);
       if (!(bytes > 0) || bytes > MAX_REGISTRY_VALUE_BYTES) return failure("missing");
       const data = Buffer.alloc(bytes);
@@ -518,7 +527,7 @@ export class WindowsReader implements SourceReader {
         const readStatus = toNumber(
           native.RegQueryValueExW(key, MACHINE_GUID_VALUE, null, type, data, dataSize),
         );
-        if (readStatus !== ERROR_SUCCESS) return [failureFromWin32(readStatus, true)];
+        if (readStatus !== ERROR_SUCCESS) return [failureFromWin32(readStatus)];
         if (toNumber(type[0]) !== REG_SZ) return failure("missing");
         const written = Math.max(0, Math.min(toNumber(dataSize[0]), bytes));
         // REG_SZ is UTF-16LE and normally includes its NUL terminator.

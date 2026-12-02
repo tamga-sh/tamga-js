@@ -44,6 +44,9 @@ export function detectWithReader(
   order: readonly HardwareSource[],
   reader: SourceReader,
 ): HardwareFingerprint {
+  // Nothing to try (no hardware source on this platform): an empty attempts
+  // list that carries `not-on-this-platform` itself.
+  if (order.length === 0) throw new NoUsableSourceError([], reader.unavailableHint);
   const attempts: SourceAttempt[] = [];
   for (const source of order) {
     const result = finalizeSource(source, reader.read(source));

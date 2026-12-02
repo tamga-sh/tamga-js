@@ -12,6 +12,8 @@ import type { HardwareSource } from "./types.js";
  * without a hint that would suggest installing something could help.
  */
 export class UnavailableReader implements SourceReader {
+  readonly unavailableHint: string;
+
   constructor(
     readonly platform: ReaderPlatform,
     private readonly outcome: {
@@ -19,7 +21,9 @@ export class UnavailableReader implements SourceReader {
       readonly osCode?: string;
       readonly hint: string;
     },
-  ) {}
+  ) {
+    this.unavailableHint = outcome.hint;
+  }
 
   read(source: HardwareSource): readonly ReadOutcome[] {
     if (!platformSupports(this.platform, source)) return failure("not-on-this-platform");

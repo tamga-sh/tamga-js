@@ -20,6 +20,7 @@ interface NodeFs {
   readFileSync(path: string, encoding: "utf8"): string;
   readdirSync(path: string): string[];
   realpathSync(path: string): string;
+  readlinkSync(path: string): string;
   existsSync(path: string): boolean;
 }
 
@@ -50,6 +51,7 @@ function linuxFs(fs: NodeFs): LinuxFs {
     readText: (path) => fs.readFileSync(path, "utf8"),
     list: (path) => fs.readdirSync(path),
     realpath: (path) => fs.realpathSync(path),
+    readlink: (path) => fs.readlinkSync(path),
     exists: (path) => fs.existsSync(path),
   };
 }

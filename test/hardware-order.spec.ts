@@ -21,7 +21,7 @@ describe("default order", () => {
     expect(resolveOrder("linux", { allowOsInstallIds: true })).not.toContain("smbios-serial");
   });
 
-  it.each(["linux", "win32", "darwin", "other"] as const)(
+  it.each(["linux", "win32", "darwin"] as const)(
     "appends os-machine-id last on %s only when opted in",
     (platform) => {
       expect(resolveOrder(platform, {})).not.toContain("os-machine-id");
@@ -30,8 +30,17 @@ describe("default order", () => {
     },
   );
 
-  it("names every non-OS source on an unsupported platform, so the failure report is informative", () => {
-    expect(resolveOrder("other", {})).toEqual(HARDWARE_SOURCES.filter((s) => s !== "os-machine-id"));
+  it("is empty on an unsupported platform, with or without the opt-in, so nothing is tried", () => {
+    expect(resolveOrder("other", {})).toEqual([]);
+    expect(resolveOrder("other", { allowOsInstallIds: true })).toEqual([]);
+  });
+
+  it("lists os-machine-id on macOS when opted in, where it is then reported as not on this platform", () => {
+    expect(resolveOrder("darwin", { allowOsInstallIds: true })).toEqual([
+      "platform-uuid",
+      "smbios-serial",
+      "os-machine-id",
+    ]);
   });
 
   it("does not hand out a mutable default", () => {
@@ -47,6 +56,11 @@ describe("pinning", () => {
       "permanent-mac",
       "smbios-system-uuid",
     ]);
+  });
+
+  it("keeps a valid label that does not exist on the platform: it is tried, not refused", () => {
+    expect(resolveOrder("linux", { sources: ["platform-uuid"] })).toEqual(["platform-uuid"]);
+    expect(resolveOrder("other", { sources: ["boot-disk-serial"] })).toEqual(["boot-disk-serial"]);
   });
 
   it("allows os-machine-id once the caller opts in", () => {

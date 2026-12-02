@@ -6,7 +6,7 @@
  */
 
 import { TamgaError } from "../errors.js";
-import type { HardwareSource, SourceAttempt } from "./types.js";
+import type { HardwareSource, SourceAttempt, UnavailableReason } from "./types.js";
 
 /** The namespace (the Tamga account id) is not a lowercase, hyphenated UUID. */
 export class InvalidNamespaceError extends TamgaError {
@@ -23,12 +23,26 @@ export class InvalidNamespaceError extends TamgaError {
   }
 }
 
-/** Every source that was tried was unusable. `attempts` says why, one entry per source. */
+/**
+ * Every source that was tried was unusable. `attempts` says why, one entry per
+ * source, in the order tried.
+ *
+ * When there was nothing to try (a platform with no hardware source: browsers,
+ * Deno, Bun, unsupported operating systems) `attempts` is empty and the error
+ * carries the reason itself: {@link reason} is `"not-on-this-platform"`.
+ */
 export class NoUsableSourceError extends TamgaError {
   readonly kind = "no-usable-source" as const;
+  /** `"not-on-this-platform"` when nothing was tried, otherwise `undefined`. */
+  readonly reason: UnavailableReason | undefined;
 
-  constructor(readonly attempts: readonly SourceAttempt[]) {
-    super(describeAttempts(attempts));
+  constructor(
+    readonly attempts: readonly SourceAttempt[],
+    /** A fixed hint for the nothing-to-try case, for example that only Node.js is supported. */
+    readonly hint?: string,
+  ) {
+    super(describeAttempts(attempts, hint));
+    this.reason = attempts.length === 0 ? "not-on-this-platform" : undefined;
     this.name = "NoUsableSourceError";
   }
 
@@ -99,8 +113,10 @@ export class FingerprintUsageError extends TamgaError {
   }
 }
 
-function describeAttempts(attempts: readonly SourceAttempt[]): string {
-  if (attempts.length === 0) return "no usable hardware fingerprint source";
+function describeAttempts(attempts: readonly SourceAttempt[], hint?: string): string {
+  if (attempts.length === 0) {
+    return `no usable hardware fingerprint source (not-on-this-platform${hint !== undefined ? `: ${hint}` : ""})`;
+  }
   const parts = attempts.map((attempt) => {
     let part = `${attempt.source}: ${attempt.reason}`;
     if (attempt.osCode !== undefined) part += ` (os error ${attempt.osCode})`;

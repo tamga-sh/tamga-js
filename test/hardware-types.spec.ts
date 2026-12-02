@@ -85,8 +85,15 @@ describe("errors", () => {
     expect(error.attempts).toHaveLength(3);
   });
 
-  it("describe an empty attempt list", () => {
-    expect(new NoUsableSourceError([]).message).toBe("no usable hardware fingerprint source");
+  it("carry not-on-this-platform themselves when nothing was tried", () => {
+    const error = new NoUsableSourceError([], "Node.js only");
+    expect(error.attempts).toEqual([]);
+    expect(error.reason).toBe("not-on-this-platform");
+    expect(error.message).toBe("no usable hardware fingerprint source (not-on-this-platform: Node.js only)");
+  });
+
+  it("carry no reason of their own when sources were tried", () => {
+    expect(new NoUsableSourceError([{ source: "permanent-mac", reason: "missing" }]).reason).toBeUndefined();
   });
 
   it("carry the usage kind and subject", () => {

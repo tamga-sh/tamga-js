@@ -44,9 +44,8 @@ const DEFAULT_ORDER: Readonly<Record<ReaderPlatform, readonly HardwareSource[]>>
   linux: ["boot-disk-serial", "permanent-mac"],
   win32: ["smbios-system-uuid", "smbios-serial", "boot-disk-serial", "permanent-mac"],
   darwin: ["platform-uuid", "smbios-serial"],
-  // Nothing exists here, but a failure report that names every non-OS source
-  // is more useful than an empty one.
-  other: HARDWARE_SOURCES.filter((source) => source !== "os-machine-id"),
+  // Nothing exists here: an empty order means nothing is tried at all.
+  other: [],
 };
 
 function isHardwareSource(candidate: string): candidate is HardwareSource {
@@ -69,6 +68,8 @@ export function resolveOrder(
   const allowOs = options.allowOsInstallIds === true;
   const pinned = options.sources;
   if (pinned === undefined) {
+    // Other platforms and browsers have no hardware source and no OS-install id.
+    if (platform === "other") return [];
     return allowOs ? [...DEFAULT_ORDER[platform], "os-machine-id"] : [...DEFAULT_ORDER[platform]];
   }
   if (pinned.length === 0) throw FingerprintUsageError.noSources();

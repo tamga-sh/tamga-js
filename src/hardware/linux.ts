@@ -19,10 +19,15 @@ export interface LinuxFs {
   list(path: string): string[];
   /** Resolves symlinks. Throws on failure. */
   realpath(path: string): string;
+  /** The target of a symlink, unresolved. Throws if the path is not a symlink. */
+  readlink(path: string): string;
   exists(path: string): boolean;
 }
 
-/** The roots the reader reads under. Defaults are the real ones; tests inject a fixture tree. */
+/**
+ * The one injectable root prefix: `/sys`, `/run`, `/proc`, `/etc` and `/var`
+ * are read as `<root>/sys` and so on. `""` (or `"/"`) is the real root.
+ */
 export interface LinuxPaths {
   readonly sys: string;
   readonly proc: string;
@@ -31,16 +36,7 @@ export interface LinuxPaths {
   readonly varDir: string;
 }
 
-export const DEFAULT_LINUX_PATHS: LinuxPaths = {
-  sys: "/sys",
-  proc: "/proc",
-  run: "/run",
-  etc: "/etc",
-  varDir: "/var",
-};
-
-/** Roots that all live under one directory, which is how a materialised fixture tree is laid out. */
-export function linuxPathsUnder(root: string): LinuxPaths {
+export function linuxPathsUnder(root: string = ""): LinuxPaths {
   const base = root.replace(/\/+$/, "");
   return {
     sys: `${base}/sys`,
@@ -51,8 +47,10 @@ export function linuxPathsUnder(root: string): LinuxPaths {
   };
 }
 
-/** Depth bound for walking `slaves/` links: a real device stack is a handful deep. */
-const MAX_DEVICE_STACK_DEPTH = 16;
+export const DEFAULT_LINUX_PATHS: LinuxPaths = linuxPathsUnder("");
+
+/** More steps than this down a device chain is a loop or an absurd stack: an `io-error`. */
+const MAX_DEVICE_CHAIN_STEPS = 32;
 
 const DEVICE_NUMBER = /^\d+:\d+$/;
 
@@ -143,9 +141,11 @@ export class LinuxReader implements SourceReader {
   }
 
   /**
-   * Follows a device down to the physical disk: a partition resolves to its
-   * parent disk, and a dm or md device to the first of its `slaves/` (sorted
-   * bytewise), repeatedly.
+   * Follows a device down to the physical disk, one hop per step. A directory
+   * holding a `partition` file is a partition (continue with its parent); one
+   * holding a `dm` or `md` subdirectory is a stacked device (continue with the
+   * first of its `slaves/`, sorted bytewise); anything else is the disk.
+   * Devices are recognised by those markers, never by name.
    */
   private physicalDisk(deviceNumber: string): string | ReadFailure {
     let device: string;
@@ -154,18 +154,20 @@ export class LinuxReader implements SourceReader {
     } catch (error) {
       return reasonForFsError(error);
     }
-    for (let depth = 0; depth < MAX_DEVICE_STACK_DEPTH; depth++) {
-      if (this.fs.exists(`${device}/partition`)) device = parentOf(device);
+    for (let step = 0; step < MAX_DEVICE_CHAIN_STEPS; step++) {
+      if (this.fs.exists(`${device}/partition`)) {
+        device = parentOf(device);
+        continue;
+      }
+      if (!this.fs.exists(`${device}/dm`) && !this.fs.exists(`${device}/md`)) return device;
       let slaves: string[];
       try {
         slaves = this.fs.list(`${device}/slaves`);
       } catch (error) {
-        const failed = reasonForFsError(error);
-        // A device with no `slaves/` directory is simply a leaf.
-        return failed.reason === "missing" ? device : failed;
+        return reasonForFsError(error);
       }
       const first = [...slaves].sort(compareBytewise)[0];
-      if (first === undefined) return device;
+      if (first === undefined) return { ok: false, reason: "missing" };
       try {
         device = this.fs.realpath(`${device}/slaves/${first}`);
       } catch (error) {
@@ -201,8 +203,10 @@ export class LinuxReader implements SourceReader {
 
   /**
    * Hardware-assigned (`addr_assign_type` 0) network interfaces that sit on a
-   * device that is not USB, sorted by name. The finishing step takes the first
-   * whose address is neither all-zero nor broadcast.
+   * device that is not USB, sorted by name, each with its `address` file. An
+   * interface with no readable address is skipped. The finishing step takes
+   * the first whose address is a valid MAC that is neither all-zero nor
+   * broadcast.
    */
   private readPermanentMac(): readonly ReadOutcome[] {
     const netRoot = `${this.paths.sys}/class/net`;
@@ -217,7 +221,9 @@ export class LinuxReader implements SourceReader {
       if (name === "lo") continue;
       const dir = `${netRoot}/${name}`;
       if (!this.isPermanentHardwareInterface(dir)) continue;
-      outcomes.push(this.readFile(`${dir}/address`));
+      const address = this.readFile(`${dir}/address`);
+      // An interface whose address file does not exist is skipped, never an error.
+      if (address.ok || address.reason !== "missing") outcomes.push(address);
     }
     return outcomes.length > 0 ? outcomes : [{ ok: false, reason: "missing" }];
   }
@@ -229,12 +235,14 @@ export class LinuxReader implements SourceReader {
     } catch {
       return false;
     }
-    if (assignType !== "0" || !this.fs.exists(`${dir}/device`)) return false;
+    if (assignType !== "0") return false;
     try {
-      return baseName(this.fs.realpath(`${dir}/device/subsystem`)) !== "usb";
+      // `device` must be a symlink (virtual interfaces have none), and so must
+      // its `subsystem`, whose target must not end in `usb`.
+      this.fs.readlink(`${dir}/device`);
+      return baseName(this.fs.readlink(`${dir}/device/subsystem`)) !== "usb";
     } catch {
-      // No subsystem link: nothing says it is USB.
-      return true;
+      return false;
     }
   }
 }

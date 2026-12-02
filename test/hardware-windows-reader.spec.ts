@@ -290,6 +290,31 @@ describe("WindowsReader", () => {
       ]);
     });
 
+    it("treats a serial offset inside the descriptor header as missing", () => {
+      const state = newState();
+      const koffi = buildKoffi(state);
+      const reader = new WindowsReader({
+        ...koffi,
+        load: (path) => {
+          const lib = koffi.load(path);
+          const inner = lib.func;
+          return {
+            func: (proto) => {
+              const fn = inner(proto);
+              if (!/DeviceIoControl/.test(proto)) return fn;
+              return (...args: unknown[]) => {
+                const result = fn(...args);
+                // Rewrite the serial offset of a storage-descriptor answer to point into the header.
+                if (args[1] === 0x2d1400) (args[4] as Buffer).writeUInt32LE(30, 24);
+                return result;
+              };
+            },
+          };
+        },
+      });
+      expect(reader.read("boot-disk-serial")).toEqual([{ ok: false, reason: "missing" }]);
+    });
+
     it("does not believe an extent count larger than what the driver wrote", () => {
       const state = newState();
       const koffi = buildKoffi(state);
@@ -331,15 +356,45 @@ describe("WindowsReader", () => {
       ]);
     });
 
-    it("skips adapters with an empty or oversized physical address", () => {
+    it("keeps only six-byte physical addresses that are neither all-zero nor broadcast", () => {
       const state = newState();
       state.adapters = [
         { name: "{A}", type: 6, mac: [], length: 0 },
-        { name: "{B}", type: 6, mac: [1, 2, 3, 4, 5, 6, 7, 8], length: 9 },
-        { name: "{C}", type: 6, mac: [2, 0, 0, 0, 0, 3] },
+        { name: "{B}", type: 6, mac: [1, 2, 3, 4, 5, 6, 7, 8], length: 8 },
+        { name: "{C}", type: 6, mac: [0, 0, 0, 0, 0, 0] },
+        { name: "{D}", type: 6, mac: [255, 255, 255, 255, 255, 255] },
+        { name: "{E}", type: 6, mac: [1, 2, 3, 4, 5], length: 5 },
+        { name: "{F}", type: 6, mac: [2, 0, 0, 0, 0, 3] },
       ];
       const outcomes = new WindowsReader(buildKoffi(state)).read("permanent-mac");
-      expect(outcomes).toHaveLength(1);
+      expect(outcomes.map((o) => (o.ok && o.raw.kind === "bytes" ? Array.from(o.raw.bytes) : null))).toEqual([
+        [2, 0, 0, 0, 0, 3],
+      ]);
+    });
+
+    it("asks for adapters with flags 0x0E: it skips anycast, multicast and DNS servers, but not unicast", () => {
+      const state = newState();
+      state.adapters = [{ name: "{A}", type: 6, mac: [2, 0, 0, 0, 0, 1] }];
+      const flags: unknown[] = [];
+      const koffi = buildKoffi(state);
+      new WindowsReader({
+        ...koffi,
+        load: (path) => {
+          const lib = koffi.load(path);
+          return {
+            func: (proto) => {
+              const fn = lib.func(proto);
+              return /GetAdaptersAddresses/.test(proto)
+                ? (...args: unknown[]) => {
+                    flags.push(args[1]);
+                    return fn(...args);
+                  }
+                : fn;
+            },
+          };
+        },
+      }).read("permanent-mac");
+      expect(new Set(flags)).toEqual(new Set([0x0e]));
     });
 
     it("reports missing when no adapter qualifies", () => {
@@ -364,6 +419,14 @@ describe("WindowsReader", () => {
       state.guid = "11111111-2222-3333-4444-555555555555";
       expect(textOf(new WindowsReader(buildKoffi(state)).read("os-machine-id"))).toEqual([
         "11111111-2222-3333-4444-555555555555",
+      ]);
+    });
+
+    it("reports missing for ERROR_PATH_NOT_FOUND as well as ERROR_FILE_NOT_FOUND", () => {
+      const state = newState();
+      state.registryError = 3;
+      expect(new WindowsReader(buildKoffi(state)).read("os-machine-id")).toEqual([
+        { ok: false, reason: "missing" },
       ]);
     });
 

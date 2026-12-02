@@ -677,7 +677,8 @@ says how hard that identifier is to copy.
   hardware would put every pod on a host onto one seat, and one that reads nothing has nothing to
   read, which is why detection is never the default there.
 
-`activateMachine` takes either, and writes `metadata.fingerprint` on the machine: `{ scheme: "custom" }`
+`activateMachine` takes either, and always writes `metadata.fingerprint` on the machine (also for a
+plain string, which is a **behaviour change** of the existing call): `{ scheme: "custom" }`
 for a string, `{ scheme: "tamga-hw-v1", source, strength }` for a detected one. The server derives
 its machine columns from that and can flag a fingerprint below a policy minimum. **`metadata.fingerprint`
 is reserved**: if your own `metadata` already holds the key, `activateMachine` throws a
@@ -703,8 +704,18 @@ macOS `platform-uuid`, `smbios-serial`; Linux `boot-disk-serial`, `permanent-mac
 is appended last only with `allowOsInstallIds: true`.
 
 If every source is unusable, `detectFingerprint` throws `NoUsableSourceError`, whose `attempts` lists
-each source with one reason: `not-on-this-platform`, `permission-denied`, `missing`, `placeholder` or
-`io-error` (with the OS error code). It never falls back silently. An unprivileged process in a VMware
+each source tried, in order, with one reason: `not-on-this-platform`, `permission-denied`, `missing`,
+`placeholder` or `io-error` (with the OS error code). Where there is nothing to try at all (a browser,
+Deno, Bun, an unsupported operating system) `attempts` is empty and `error.reason` is
+`"not-on-this-platform"`. It never falls back silently.
+
+A pin is validated before anything is read: an empty list, a repeated or unknown label, or
+`os-machine-id` without `allowOsInstallIds` throws `FingerprintUsageError`. A valid label that does not
+exist on the platform (`platform-uuid` on Linux) is not an error; it is tried and reported as
+`not-on-this-platform`.
+
+On Windows, `permanent-mac` is `hardware-weak` by design: virtual Ethernet adapters (Hyper-V, VMware,
+TAP) report themselves as Ethernet and **may be selected**. An unprivileged process in a VMware
 guest whose disks carry no serial has only a MAC address, so expect `permanent-mac` (`hardware-weak`)
 or an error there; setting `disk.EnableUUID=TRUE` on the VM gives its disks serials.
 
@@ -733,6 +744,26 @@ machine. It does not weaken clone resistance, because the value is read from the
 disk image copies them. A clone would present the same fingerprint as the original and share its
 seat. They are therefore refused unless you pass `allowOsInstallIds: true`, and the result then says
 `strength: "os-install"`. Pinning `os-machine-id` without the opt-in throws.
+
+### Adopting detection on an installed base
+
+Nothing here changes a fingerprint that is already registered. The one way to break an existing
+activation is to start sending a **different value** for a machine that is already activated: the
+server then sees a new machine, takes a second seat, and `MACHINE_LIMIT_EXCEEDED` follows on a full
+license.
+
+1. **Existing installs keep their stored fingerprint.** Do not replace it with `detectFingerprint`
+   output on upgrade. Persist the fingerprint you activated with and reuse it.
+2. **Use `detectFingerprint` for new activations only.**
+3. **If you must migrate an installed base** (to close the cloning hole for machines already in the
+   field), activate the new fingerprint first and delete the old machine after it succeeds, so the
+   license never drops to zero seats. This briefly needs one free seat: raise the overage allowance or
+   release a seat beforehand.
+4. **The SDK never rewrites or silently upgrades a fingerprint, and `detectFingerprint` never reads a
+   stored one.** The fingerprint is always your explicit input.
+
+Existing machines read as having no reported strength on the server, so a policy minimum set later
+flags them and never blocks them.
 
 ### Offline caveat
 

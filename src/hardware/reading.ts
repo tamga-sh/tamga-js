@@ -57,6 +57,8 @@ export type ReaderPlatform = "linux" | "win32" | "darwin" | "other";
  */
 export interface SourceReader {
   readonly platform: ReaderPlatform;
+  /** Why nothing can be read here, shown when there is nothing to try. */
+  readonly unavailableHint?: string;
   read(source: HardwareSource): readonly ReadOutcome[];
 }
 
