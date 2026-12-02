@@ -262,6 +262,11 @@ if (platform === "win32" && withKoffi) {
   if (reason === "ok") {
     check(before.stage === "present", `boot-disk-serial was read but the descriptor stage is ${before.stage}`);
     check(normalised !== undefined, "boot-disk-serial was read but the serial in the descriptor is not usable");
+    // An SDK that failed to reject placeholders must not pass: a usable serial is never one.
+    check(
+      normalised !== undefined && !isPlaceholder(normalised),
+      "boot-disk-serial was read but the descriptor's serial is on the placeholder list",
+    );
     // A wrong read cannot pass: the value must be the hash of the serial bytes seen independently.
     check(
       normalised !== undefined && disk.value === expectedBootDiskFingerprint(normalised),

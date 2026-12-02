@@ -15,7 +15,7 @@ const PLACEHOLDER_UUIDS: ReadonlySet<string> = new Set([
 ]);
 
 /** Compared ASCII case-insensitively against the whole value, with no punctuation tolerance. */
-const PLACEHOLDER_STRINGS: ReadonlySet<string> = new Set([
+export const PLACEHOLDER_STRINGS: ReadonlySet<string> = new Set([
   "none",
   "not specified",
   "not settable",
