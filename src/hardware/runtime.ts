@@ -30,7 +30,13 @@ function nodeProcess(): NodeProcess | undefined {
   const candidate = (globalThis as { process?: NodeProcess }).process;
   if (candidate === undefined || typeof candidate.versions?.node !== "string") return undefined;
   // Bun and Deno both present a Node-shaped `process`; the feature is Node-only.
-  if (candidate.versions.bun !== undefined || "Deno" in globalThis) return undefined;
+  if (
+    candidate.versions.bun !== undefined ||
+    candidate.versions.deno !== undefined ||
+    "Deno" in globalThis
+  ) {
+    return undefined;
+  }
   return typeof candidate.getBuiltinModule === "function" ? candidate : undefined;
 }
 
@@ -60,7 +66,9 @@ function readerFor(platform: ReaderPlatform, proc: NodeProcess, koffi: () => Kof
           osCode: "koffi-load-failed",
           hint: KOFFI_LOAD_FAILED_HINT,
         })
-      : new UnavailableReader(platform, { reason: "not-on-this-platform", hint: KOFFI_INSTALL_HINT });
+      // Without koffi there is no hardware source at all: the same empty-order,
+      // empty-attempts answer as any platform with nothing to read, carrying the hint.
+      : new UnavailableReader("other", { reason: "not-on-this-platform", hint: KOFFI_INSTALL_HINT });
   }
   return new UnavailableReader("other", {
     reason: "not-on-this-platform",

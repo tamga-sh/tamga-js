@@ -31,12 +31,11 @@ export function assertNamespace(namespace: string): string {
 }
 
 /** Validates everything that does not need the machine, before anything is read. */
-function prepare(
-  accountId: string,
-  options: DetectFingerprintOptions,
-): { namespace: string; order: readonly HardwareSource[] } {
-  const namespace = assertNamespace(accountId);
-  return { namespace, order: resolveOrder(readerPlatform(), options) };
+function prepare(accountId: string, options: DetectFingerprintOptions | null): DetectFingerprintOptions {
+  const resolved = options ?? {};
+  assertNamespace(accountId);
+  resolveOrder(readerPlatform(), resolved);
+  return resolved;
 }
 
 /** The fingerprint hash for a normalised value: scheme, namespace, source label and value. */
@@ -122,10 +121,11 @@ export function detectWithReader(
  */
 export async function detectFingerprint(
   accountId: string,
-  options: DetectFingerprintOptions = {},
+  options: DetectFingerprintOptions | null = {},
 ): Promise<HardwareFingerprint> {
-  const { namespace, order } = prepare(accountId, options);
-  return detectWithReader(namespace, order, await createReader());
+  const resolved = prepare(accountId, options);
+  // The reader decides the platform: without koffi, Windows and macOS have no source at all.
+  return detectWith(await createReader(), accountId, resolved);
 }
 
 /**
@@ -134,8 +134,7 @@ export async function detectFingerprint(
  */
 export function detectFingerprintSync(
   accountId: string,
-  options: DetectFingerprintOptions = {},
+  options: DetectFingerprintOptions | null = {},
 ): HardwareFingerprint {
-  const { namespace, order } = prepare(accountId, options);
-  return detectWithReader(namespace, order, createReaderSync());
+  return detectWith(createReaderSync(), accountId, prepare(accountId, options));
 }

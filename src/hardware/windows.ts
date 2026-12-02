@@ -7,9 +7,13 @@
  * native call reports is clamped to the buffer this file allocated, and every
  * handle is closed on every path.
  *
- * UNVERIFIED until a Windows CI runner has executed it: this code was written
- * and unit-tested against a fake koffi, and could not be run on Windows during
- * development.
+ * What has actually run on Windows: the `hardware (windows-latest, ...)` CI legs
+ * call every reader here against the real OS (the unit tests use a fake koffi,
+ * which cannot show an offset is right). Not covered: 32-bit and arm64 Windows.
+ *
+ * The system drive comes from `GetSystemWindowsDirectoryW` (its first two
+ * characters), which is the same drive as `%SystemDrive%` but does not depend on
+ * the environment of the calling process.
  */
 
 import type { KoffiModule, NativeFunction } from "./koffi.js";
@@ -113,12 +117,23 @@ interface WinBindings {
 /** koffi type names are global per module instance, so bindings are built once per instance. */
 const bindingsCache = new WeakMap<KoffiModule, WinBindings>();
 
+/**
+ * The system libraries are loaded by full path, so a DLL planted earlier in the
+ * default search order (the application directory, `PATH`) is never picked up.
+ */
+function system32(dll: string): string {
+  const root = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[
+    "SystemRoot"
+  ];
+  return `${root !== undefined && /^[A-Za-z]:\\/.test(root) ? root : "C:\\Windows"}\\System32\\${dll}`;
+}
+
 function bindingsFor(koffi: KoffiModule): WinBindings {
   const cached = bindingsCache.get(koffi);
   if (cached !== undefined) return cached;
-  const kernel32 = koffi.load("kernel32.dll");
-  const iphlpapi = koffi.load("iphlpapi.dll");
-  const advapi32 = koffi.load("advapi32.dll");
+  const kernel32 = koffi.load(system32("kernel32.dll"));
+  const iphlpapi = koffi.load(system32("iphlpapi.dll"));
+  const advapi32 = koffi.load(system32("advapi32.dll"));
   const bindings: WinBindings = {
     GetSystemFirmwareTable: kernel32.func(
       "uint32 __stdcall GetSystemFirmwareTable(uint32 provider, uint32 tableId, _Out_ uint8_t *buffer, uint32 size)",
@@ -167,6 +182,14 @@ function bindingsFor(koffi: KoffiModule): WinBindings {
   };
   bindingsCache.set(koffi, bindings);
   return bindings;
+}
+
+const anchors: unknown[] = [];
+
+/** A use of `value` at the point it must stay alive until, which the engine cannot optimise away. */
+function keepAlive(value: unknown): void {
+  anchors.push(value);
+  anchors.pop();
 }
 
 function toNumber(value: unknown): number {
@@ -225,6 +248,13 @@ export class WindowsReader implements SourceReader {
     }
   }
 
+  /**
+   * `GetLastError` is only meaningful right after the failing call. koffi 3.x
+   * (checked against 3.4.0) saves the Win32 last-error value after every native
+   * call and restores it for the next one, which is why calling it here, a call
+   * later, still returns the failing call's error. Nothing in this file calls
+   * another native function between a failure and this read.
+   */
   private lastError(native: WinBindings): number {
     return toNumber(native.GetLastError());
   }
@@ -439,6 +469,16 @@ export class WindowsReader implements SourceReader {
   }
 
   private collectAdapters(native: WinBindings, memory: unknown): readonly ReadOutcome[] {
+    try {
+      return this.decodeAdapters(native, memory);
+    } finally {
+      // koffi frees `alloc`ed memory when its object is collected, and `Next` pointers
+      // are plain addresses that do not keep it alive: anchor it until the walk is over.
+      keepAlive(memory);
+    }
+  }
+
+  private decodeAdapters(native: WinBindings, memory: unknown): readonly ReadOutcome[] {
     const adapters: AdapterInfo[] = [];
     let cursor: unknown = memory;
     for (let i = 0; i < MAX_ADAPTERS && !isNull(cursor); i++) {

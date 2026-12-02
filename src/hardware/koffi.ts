@@ -62,7 +62,10 @@ function isNotInstalled(error: unknown): boolean {
   return typeof message === "string" && /['"]koffi['"]/.test(message);
 }
 
-/** Loads koffi with a dynamic `import()`, which resolves it from the application's own dependencies. */
+/**
+ * Loads koffi with a dynamic `import()`. Resolution starts at this package's own location, so a
+ * package manager that isolates dependencies (pnpm) finds it only if the application installed it.
+ */
 export async function importKoffi(
   importer: (specifier: string) => Promise<unknown> = (specifier) => import(specifier),
 ): Promise<KoffiLoad> {

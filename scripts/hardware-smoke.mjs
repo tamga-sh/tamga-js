@@ -62,7 +62,7 @@ async function outcome(run) {
     for (const attempt of error.attempts) {
       check(REASONS.has(attempt.reason), `unknown reason ${attempt.reason} for ${attempt.source}`);
     }
-    return { ok: false, attempts: error.attempts };
+    return { ok: false, attempts: error.attempts, reason: error.reason, hint: error.hint };
   }
 }
 
@@ -74,7 +74,7 @@ check(JSON.stringify(first) === JSON.stringify(sync), "sync and async detection 
 process.stdout.write(
   first.ok
     ? `default order: ${first.source} (${first.strength}) ${first.value}\n`
-    : `default order: no usable source (${first.attempts.map((a) => `${a.source}: ${a.reason}`).join(", ")})\n`,
+    : `default order: no usable source (${first.attempts.length === 0 ? `nothing tried, ${first.reason}${first.hint ? `: ${first.hint}` : ""}` : first.attempts.map((a) => `${a.source}: ${a.reason}`).join(", ")})\n`,
 );
 
 const perSource = new Map();
@@ -96,9 +96,9 @@ const platform = process.platform;
 /**
  * Sources every CI runner of that OS has been observed to read (see the logs of
  * the `hardware` job). A source that is not listed here is reported, not asserted.
- * `boot-disk-serial` on Windows is asserted only to be `ok` or `missing`: the
- * runner images differ in whether their virtual disk reports a serial, and both
- * answers prove the volume and descriptor queries ran without error.
+ * Windows `boot-disk-serial` is not in the list: whether a runner's virtual disk
+ * reports a serial differs between runners of the same image, so it is asserted
+ * against structural facts instead (see `windowsDiskFacts`).
  */
 const MUST_READ = {
   linux: ["boot-disk-serial", "permanent-mac", "os-machine-id"],
@@ -109,13 +109,6 @@ const MUST_READ = {
 if (platform === "linux" || withKoffi) {
   for (const source of MUST_READ[platform] ?? []) {
     check(perSource.get(source)?.ok === true, `${source} should be readable on ${platform}`);
-  }
-  if (platform === "win32") {
-    const disk = perSource.get("boot-disk-serial");
-    check(
-      disk?.ok === true || disk?.attempts[0]?.reason === "missing",
-      "boot-disk-serial on win32 should be ok or missing, never an error",
-    );
   }
 }
 
@@ -133,22 +126,128 @@ if (platform === "win32" || platform === "darwin") {
       "koffi was expected to be installed in the scratch project",
     );
   } else {
-    // Sources that exist on the platform are what the missing bridge hides.
-    const bridged =
-      platform === "darwin"
-        ? ["platform-uuid", "smbios-serial"]
-        : ["smbios-system-uuid", "smbios-serial", "boot-disk-serial", "permanent-mac", "os-machine-id"];
-    for (const source of bridged) {
-      const result = perSource.get(source);
-      const attempt = result?.attempts[0];
+    // Without koffi there is no hardware source at all: nothing is tried, and the
+    // error itself says not-on-this-platform and what to install.
+    check(
+      !first.ok && first.attempts.length === 0 && first.reason === "not-on-this-platform",
+      "without koffi the default detection must give an EMPTY attempts list with reason not-on-this-platform",
+    );
+    check(/npm i koffi/.test(first.hint ?? ""), 'without koffi the error must carry the "npm i koffi" hint');
+    for (const [source, result] of perSource) {
+      const attempt = result.attempts[0];
       check(
-        result?.ok === false &&
-          attempt?.reason === "not-on-this-platform" &&
-          /npm i koffi/.test(attempt.hint ?? ""),
-        `${source}: without koffi expected not-on-this-platform with an "npm i koffi" hint`,
+        result.ok === false && attempt?.reason === "not-on-this-platform" && /npm i koffi/.test(attempt.hint ?? ""),
+        `${source}: without koffi a pinned source must be not-on-this-platform with the "npm i koffi" hint`,
       );
     }
   }
+}
+
+/**
+ * Structural, non-raw facts about the boot disk, gathered by an independent
+ * re-implementation of the volume and descriptor queries (plain koffi, none of
+ * the SDK's code). They say *why* the SDK answered what it did: a disk that
+ * reports no serial has SerialNumberOffset 0; anything else with a `missing`
+ * answer would be a bug. No serial or other identifier is ever printed.
+ */
+function windowsDiskFacts() {
+  const koffi = createRequire(import.meta.url)("koffi");
+  const root = process.env.SystemRoot ?? "C:\\Windows";
+  const kernel32 = koffi.load(`${root}\\System32\\kernel32.dll`);
+  const GetSystemWindowsDirectoryW = kernel32.func(
+    "uint32 __stdcall GetSystemWindowsDirectoryW(_Out_ uint8_t *buffer, uint32 size)",
+  );
+  const CreateFileW = kernel32.func(
+    "intptr_t __stdcall CreateFileW(const char16_t *name, uint32 access, uint32 share, void *security, uint32 disposition, uint32 flags, intptr_t template)",
+  );
+  const DeviceIoControl = kernel32.func(
+    "int __stdcall DeviceIoControl(intptr_t device, uint32 code, const uint8_t *input, uint32 inputSize, _Out_ uint8_t *output, uint32 outputSize, _Out_ uint32 *returned, void *overlapped)",
+  );
+  const CloseHandle = kernel32.func("int __stdcall CloseHandle(intptr_t handle)");
+  const GetLastError = kernel32.func("uint32 __stdcall GetLastError()");
+
+  const withHandle = (path, use) => {
+    const handle = Number(CreateFileW(path, 0, 3, null, 3, 0, 0));
+    if (handle === -1) return { error: `CreateFileW(${path}) failed, error ${GetLastError()}` };
+    try {
+      return use(handle);
+    } finally {
+      CloseHandle(handle);
+    }
+  };
+  const ioctl = (handle, code, input, size) => {
+    const out = Buffer.alloc(size);
+    const returned = [0];
+    const ok = DeviceIoControl(handle, code, input, input ? input.length : 0, out, size, returned, null);
+    return ok ? { out, bytes: Number(returned[0]) } : { error: `ioctl 0x${code.toString(16)} failed, error ${GetLastError()}` };
+  };
+
+  const dirBuffer = Buffer.alloc(520);
+  const dirChars = Number(GetSystemWindowsDirectoryW(dirBuffer, 260));
+  const drive = dirBuffer.toString("utf16le", 0, dirChars * 2).slice(0, 2);
+  const extents = withHandle(`\\\\.\\${drive}`, (volume) => ioctl(volume, 0x560000, null, 8 + 24 * 64));
+  if (extents.error) return { stage: extents.error };
+  const count = extents.out.readUInt32LE(0);
+  let disk = Infinity;
+  for (let i = 0; i < count && 8 + 24 * (i + 1) <= extents.bytes; i++) {
+    disk = Math.min(disk, extents.out.readUInt32LE(8 + 24 * i));
+  }
+  if (!Number.isFinite(disk)) return { stage: "no extents", drive, extentCount: count };
+  const query = Buffer.alloc(12);
+  const descriptor = withHandle(`\\\\.\\PhysicalDrive${disk}`, (handle) => ioctl(handle, 0x2d1400, query, 4096));
+  if (descriptor.error) return { stage: descriptor.error, drive, disk };
+  const d = descriptor.out;
+  const facts = {
+    drive,
+    disk,
+    extentCount: count,
+    descriptorBytes: descriptor.bytes,
+    descriptorSize: d.readUInt32LE(4),
+    serialOffset: d.readUInt32LE(24),
+    busType: d.readUInt32LE(28),
+  };
+  if (facts.serialOffset === 0) return { ...facts, stage: "serial-offset-zero" };
+  if (facts.serialOffset < 36 || facts.serialOffset >= descriptor.bytes) return { ...facts, stage: "offset-out-of-range" };
+  const end = d.indexOf(0, facts.serialOffset);
+  if (end < 0 || end >= descriptor.bytes) return { ...facts, stage: "unterminated" };
+  const length = end - facts.serialOffset;
+  d.fill(0);
+  return { ...facts, serialLength: length, stage: "present" };
+}
+
+if (platform === "win32" && withKoffi) {
+  const describeFacts = (facts) =>
+    Object.entries(facts)
+      .map(([key, value]) => `${key}=${value}`)
+      .join(" ");
+  const before = windowsDiskFacts();
+  process.stdout.write(`windows boot disk facts: ${describeFacts(before)}\n`);
+  const disk = perSource.get("boot-disk-serial");
+  const reason = disk?.ok === true ? "ok" : disk?.attempts[0]?.reason;
+  if (reason === "ok") {
+    check(before.stage === "present", `boot-disk-serial was read but the descriptor stage is ${before.stage}`);
+    check((before.serialLength ?? 0) > 0, "boot-disk-serial was read from an empty serial string");
+  } else if (reason === "missing") {
+    // The only legitimate reason: the disk reports no serial. Any other stage would be a bug.
+    check(
+      before.stage === "serial-offset-zero",
+      `boot-disk-serial is missing but the descriptor stage is ${before.stage}, not serial-offset-zero`,
+    );
+  } else if (reason === "placeholder") {
+    check(before.stage === "present", `boot-disk-serial is a placeholder but the descriptor stage is ${before.stage}`);
+  } else {
+    check(false, `boot-disk-serial on win32 answered ${reason}, which no disk state explains`);
+  }
+
+  // One VM must not flip within a process: 50 pinned reads give one answer, and the facts agree.
+  const answers = new Set();
+  for (let i = 0; i < 50; i++) {
+    const again = await outcome(() => detectFingerprint(NAMESPACE, { sources: ["boot-disk-serial"] }));
+    answers.add(again.ok ? `ok:${again.value}` : `${again.attempts[0]?.reason}`);
+  }
+  check(answers.size === 1, `50 pinned boot-disk-serial reads gave ${answers.size} different answers: ${[...answers].map((a) => a.slice(0, 6)).join(", ")}`);
+  const after = windowsDiskFacts();
+  check(JSON.stringify(before) === JSON.stringify(after), "the boot disk facts changed within one process");
 }
 
 if (values.example !== undefined) {

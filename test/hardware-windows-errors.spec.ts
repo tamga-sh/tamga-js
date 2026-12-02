@@ -290,3 +290,22 @@ describe("registry", () => {
     expect(closed).toBe(1);
   });
 });
+
+describe("library loading", () => {
+  it("loads the system DLLs by full System32 path, never by bare name", () => {
+    const loaded: string[] = [];
+    const base = buildKoffi(newState());
+    const koffi: KoffiModule = {
+      ...base,
+      load: (path) => {
+        loaded.push(path);
+        return base.load(path);
+      },
+    };
+    read(koffi, "os-machine-id");
+    for (const dll of ["advapi32.dll", "iphlpapi.dll", "kernel32.dll"]) {
+      expect(loaded.filter((path) => /^[A-Za-z]:\\.+\\System32\\/.test(path) && path.endsWith(`\\${dll}`))).toHaveLength(1);
+    }
+    expect(loaded).toHaveLength(3);
+  });
+});

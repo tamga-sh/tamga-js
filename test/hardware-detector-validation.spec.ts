@@ -53,6 +53,23 @@ describe("namespace", () => {
   });
 });
 
+describe("options", () => {
+  it("treats null options like no options, in both variants, instead of throwing a TypeError", async () => {
+    const asyncOutcome = await detectFingerprint(UUID, null).then(
+      () => "detected",
+      (error: unknown) => error,
+    );
+    expect(asyncOutcome === "detected" || asyncOutcome instanceof NoUsableSourceError).toBe(true);
+    let syncOutcome: unknown = "detected";
+    try {
+      detectFingerprintSync(UUID, null);
+    } catch (error) {
+      syncOutcome = error;
+    }
+    expect(syncOutcome === "detected" || syncOutcome instanceof NoUsableSourceError).toBe(true);
+  });
+});
+
 describe("pin", () => {
   it.each([
     ["an empty pin", { sources: [] }, "no-sources"],

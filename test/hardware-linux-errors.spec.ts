@@ -48,6 +48,7 @@ function memoryFs(
       return target;
     },
     exists: (path) => path in files || path in (spec.dirs ?? {}),
+    isDirectory: (path) => path in (spec.dirs ?? {}),
   };
 }
 
@@ -164,11 +165,20 @@ describe("boot-disk-serial failures", () => {
 
   const stacked = (extra: Parameters<typeof memoryFs>[0]) =>
     memoryFs({
-      files: { "/proc/self/mountinfo": MOUNTINFO, "/d/dm": "", ...extra?.files },
-      dirs: { "/d/slaves": ["sda"], ...extra?.dirs },
+      files: { "/proc/self/mountinfo": MOUNTINFO, ...extra?.files },
+      dirs: { "/d/slaves": ["sda"], "/d/dm": [], ...extra?.dirs },
       real: { "/sys/dev/block/8:1": "/d", ...extra?.real },
       fail: extra?.fail ?? {},
     });
+
+  it("takes a plain file named dm or md for no marker: the markers are subdirectories", () => {
+    const fs = memoryFs({
+      files: { "/proc/self/mountinfo": MOUNTINFO, "/disk/dm": "", "/disk/md": "", "/disk/dev": "8:0\n" },
+      real: { "/sys/dev/block/8:1": "/disk" },
+    });
+    // Treated as the physical disk: its udev file is read, not a slave followed.
+    expect(new LinuxReader(fs, paths).read("boot-disk-serial")[0]).toMatchObject({ ok: false, reason: "missing", absent: true });
+  });
 
   it("reports a refused slaves directory of a stacked device", () => {
     const fs = stacked({ fail: { "/d/slaves": "EACCES" } });

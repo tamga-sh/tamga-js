@@ -26,7 +26,12 @@ export class UnavailableReader implements SourceReader {
   }
 
   read(source: HardwareSource): readonly ReadOutcome[] {
-    if (!platformSupports(this.platform, source)) return failure("not-on-this-platform");
+    if (!platformSupports(this.platform, source)) {
+      // On a platform with no hardware source at all the hint is the only help there is.
+      return this.platform === "other"
+        ? failure("not-on-this-platform", { hint: this.outcome.hint })
+        : failure("not-on-this-platform");
+    }
     return failure(this.outcome.reason, {
       hint: this.outcome.hint,
       ...(this.outcome.osCode !== undefined ? { osCode: this.outcome.osCode } : {}),

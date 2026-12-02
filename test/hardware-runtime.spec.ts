@@ -32,6 +32,21 @@ describe("the Node runtime", () => {
     expect(createReaderSync().platform).toBe("other");
   });
 
+  it("treats Bun as unsupported through process.versions.bun, and Deno through process.versions.deno", () => {
+    for (const runtime of ["bun", "deno"]) {
+      vi.stubGlobal(
+        "process",
+        new Proxy(process, {
+          get: (target, key) =>
+            key === "versions" ? { ...target.versions, [runtime]: "1.0.0" } : Reflect.get(target, key),
+        }),
+      );
+      expect(readerPlatform()).toBe("other");
+      expect(createReaderSync().unavailableHint).toMatch(/Node\.js only/);
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("is unsupported when there is no process at all, as in a browser worker", () => {
     vi.stubGlobal("process", undefined);
     expect(readerPlatform()).toBe("other");
@@ -47,7 +62,7 @@ describe("the browser runtime", () => {
     for (const reader of [await browserRuntime.createReader(), browserRuntime.createReaderSync()]) {
       expect(reader.unavailableHint).toMatch(/Node\.js only/);
       expect(reader.read("boot-disk-serial")).toEqual([
-        { ok: false, reason: "not-on-this-platform" },
+        { ok: false, reason: "not-on-this-platform", hint: reader.unavailableHint },
       ]);
     }
   });

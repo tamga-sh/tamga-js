@@ -48,6 +48,11 @@ try {
   process.stdout.write(`${fingerprint.value} ${fingerprint.source}\n`);
 } catch (error) {
   if (error instanceof NoUsableSourceError) {
+    // Nothing was tried (no hardware source here, or koffi is missing): the error carries the reason.
+    if (error.attempts.length === 0) {
+      process.stderr.write(`${error.reason}${error.hint ? `: ${error.hint}` : ""}\n`);
+      process.exit(1);
+    }
     for (const attempt of error.attempts) {
       const extra = [
         attempt.osCode !== undefined ? `os error ${attempt.osCode}` : undefined,

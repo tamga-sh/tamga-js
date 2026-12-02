@@ -23,6 +23,8 @@ export interface LinuxFs {
   /** The target of a symlink, unresolved. Throws if the path is not a symlink. */
   readlink(path: string): string;
   exists(path: string): boolean;
+  /** True only for a directory (following symlinks). */
+  isDirectory(path: string): boolean;
 }
 
 /** The slice of `node:fs` that {@link linuxFsFromNode} needs. */
@@ -32,6 +34,7 @@ export interface NodeFsLike {
   realpathSync(path: string): string;
   readlinkSync(path: string): string;
   existsSync(path: string): boolean;
+  statSync(path: string): { isDirectory(): boolean };
 }
 
 /** Adapts `node:fs` to the reader's file-system interface. */
@@ -42,6 +45,13 @@ export function linuxFsFromNode(fs: NodeFsLike): LinuxFs {
     realpath: (path) => fs.realpathSync(path),
     readlink: (path) => fs.readlinkSync(path),
     exists: (path) => fs.existsSync(path),
+    isDirectory: (path) => {
+      try {
+        return fs.statSync(path).isDirectory();
+      } catch {
+        return false;
+      }
+    },
   };
 }
 
@@ -183,7 +193,7 @@ export class LinuxReader implements SourceReader {
         device = parentOf(device);
         continue;
       }
-      if (!this.fs.exists(`${device}/dm`) && !this.fs.exists(`${device}/md`)) return device;
+      if (!this.fs.isDirectory(`${device}/dm`) && !this.fs.isDirectory(`${device}/md`)) return device;
       let slaves: string[];
       try {
         slaves = this.fs.list(`${device}/slaves`);

@@ -2,6 +2,8 @@
  * `activateMachine` and the reserved `metadata.fingerprint` key.
  */
 
+import vm from "node:vm";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TamgaClient } from "../src/client.js";
@@ -129,6 +131,30 @@ describe("the reserved metadata.fingerprint key", () => {
     expect((createdMetadata(fetchMock) as { metadata: unknown }).metadata).toEqual({
       fingerprint: { scheme: "custom" },
     });
+  });
+
+  it("accepts a plain object from another realm, which is a plain object all the same", async () => {
+    const fetchMock = happyPath();
+    const foreign = vm.runInNewContext("({ a: 1, nested: { b: 2 } })") as Record<string, unknown>;
+    expect(Object.getPrototypeOf(foreign)).not.toBe(Object.prototype);
+    await client().activateMachine("lic-1", "fp", { metadata: foreign });
+    expect((createdMetadata(fetchMock) as { metadata: unknown }).metadata).toEqual({
+      a: 1,
+      nested: { b: 2 },
+      fingerprint: { scheme: "custom" },
+    });
+  });
+
+  it.each([
+    ["an array from another realm", "[1]"],
+    ["a Map from another realm", "new Map()"],
+    ["a class instance from another realm", "new (class Foo {})()"],
+  ])("still refuses %s", async (_name, source) => {
+    const fetchMock = mockSequence();
+    await expect(
+      client().activateMachine("lic-1", "fp", { metadata: vm.runInNewContext(source) as never }),
+    ).rejects.toMatchObject({ kind: "invalid-metadata" });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("accepts an object with no prototype", async () => {

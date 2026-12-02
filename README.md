@@ -692,6 +692,9 @@ being reshaped.
 One source per fingerprint, never a hash of several, so replacing a part you do not depend on does
 not cost a seat. The first usable source in the platform's order wins.
 
+The privilege column comes from the plan's research (an Ubuntu VMware guest and a Windows and macOS
+reading of the APIs, 2026-12-02), not from a survey of your fleet: check it on the machines you ship to.
+
 | Source label | Strength | Where | Needs privileges? |
 |---|---|---|---|
 | `smbios-system-uuid` | `hardware` | Windows (default), Linux (pinned only) | Windows: no. Linux: **root** |
@@ -784,7 +787,9 @@ peer dependency** (`^3.4.0`) that ships its own prebuilt binaries, so there is n
 npm i koffi
 ```
 
-Without it those platforms report `not-on-this-platform` with the hint `npm i koffi`. Nothing here
+Without it those platforms have no hardware source at all: `detectFingerprint` throws a
+`NoUsableSourceError` with an **empty** `attempts` list, `error.reason === "not-on-this-platform"` and
+`error.hint` saying `npm i koffi` (a source you pin is still reported, with the same hint). Nothing here
 spawns a process (`wmic`, `ioreg`, `reg` and the like are never run), and nothing is cached on disk.
 
 Hardware detection is **Node.js only**. In a browser it reports `not-on-this-platform`, and the
