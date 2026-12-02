@@ -1,0 +1,49 @@
+/**
+ * The activation metadata contract.
+ *
+ * On activation the SDK writes `metadata.fingerprint`, which tells the server
+ * which scheme (and for a detected fingerprint, which source and strength) the
+ * fingerprint came from. The key is reserved: a caller who already put one
+ * there is refused instead of being overwritten or silently dropped, because
+ * either would make the server's weak-fingerprint flag describe something the
+ * caller did not say.
+ */
+
+import { FingerprintUsageError } from "./errors.js";
+import { isHardwareFingerprint } from "./types.js";
+import type { FingerprintMetadata, HardwareFingerprint } from "./types.js";
+
+/** The reserved key in `metadata`. */
+export const FINGERPRINT_METADATA_KEY = "fingerprint";
+
+/** The `scheme` written for a fingerprint the caller computed itself. */
+export const CUSTOM_FINGERPRINT_SCHEME = "custom";
+
+/** The fingerprint string to send, and the metadata to send with it. */
+export interface ResolvedFingerprint {
+  readonly value: string;
+  readonly metadata: Record<string, unknown>;
+}
+
+/**
+ * Resolves what `activateMachine` was given into the fingerprint string and the
+ * metadata to send. Returns a new metadata object; the caller's is not touched.
+ *
+ * @throws {FingerprintUsageError} when `callerMetadata` already holds the
+ *   reserved `fingerprint` key.
+ */
+export function resolveFingerprintInput(
+  input: string | HardwareFingerprint,
+  callerMetadata: Readonly<Record<string, unknown>> | undefined,
+): ResolvedFingerprint {
+  if (callerMetadata !== undefined && Object.hasOwn(callerMetadata, FINGERPRINT_METADATA_KEY)) {
+    throw FingerprintUsageError.reservedMetadataKey();
+  }
+  const own: FingerprintMetadata = isHardwareFingerprint(input)
+    ? input.metadata().fingerprint
+    : { scheme: CUSTOM_FINGERPRINT_SCHEME };
+  return {
+    value: isHardwareFingerprint(input) ? input.value : input,
+    metadata: { ...callerMetadata, [FINGERPRINT_METADATA_KEY]: own },
+  };
+}

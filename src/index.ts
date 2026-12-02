@@ -209,3 +209,24 @@ export { verifyRsaPkcs1, verifyRsaPss } from "./crypto/rsa.js";
 export { deriveHkdfKey } from "./crypto/hkdf.js";
 export { deriveLicenseFileKey } from "./crypto/hkdf.js";
 export { decryptAesGcm, encryptAesGcm } from "./crypto/aesGcm.js";
+
+export {
+  detectFingerprint,
+  detectFingerprintSync,
+  HardwareFingerprint,
+  HARDWARE_SCHEME,
+  HARDWARE_SOURCES,
+  isHardwareFingerprint,
+  InvalidNamespaceError,
+  NoUsableSourceError,
+  FingerprintUsageError,
+} from "./hardware/index.js";
+export type {
+  DetectFingerprintOptions,
+  FingerprintMetadata,
+  FingerprintUsageErrorKind,
+  HardwareSource,
+  HardwareStrength,
+  SourceAttempt,
+  UnavailableReason,
+} from "./hardware/index.js";

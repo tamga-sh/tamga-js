@@ -13,6 +13,16 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
+      "browser": {
+        "import": {
+          "types": "./dist/index.d.ts",
+          "default": "./dist/index.browser.js"
+        },
+        "require": {
+          "types": "./dist/index.d.cts",
+          "default": "./dist/index.browser.cjs"
+        }
+      },
       "import": {
         "types": "./dist/index.d.ts",
         "default": "./dist/index.js"
@@ -32,7 +42,8 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsup",
+    "build": "node scripts/clean-dist.mjs && tsup",
+    "bundle:check": "node scripts/bundle-check.mjs",
     "dev": "tsup --watch",
     "lint": "eslint src test",
     "typecheck": "tsc --noEmit",
@@ -47,12 +58,22 @@
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0"
   },
+  "peerDependencies": {
+    "koffi": "^3.4.0"
+  },
+  "peerDependenciesMeta": {
+    "koffi": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@changesets/cli": "^2.27.0",
     "@eslint/js": "^10.0.1",
     "@types/node": "^26.2.0",
     "@vitest/coverage-v8": "^4.1.12",
+    "esbuild": "0.28.2",
     "eslint": "^10.8.1",
+    "koffi": "3.4.0",
     "tsup": "^9.0.0",
     "typescript": "^5.6.0",
     "typescript-eslint": "^8.0.0",
