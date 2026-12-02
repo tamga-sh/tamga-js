@@ -71,6 +71,10 @@ jobs:
       # entry/format config would otherwise only surface at publish time.
       - run: pnpm build
 
+      # The browser build must contain neither node:fs nor koffi, and the
+      # published types must not import koffi (an optional peer dependency).
+      - run: pnpm bundle:check
+
       - uses: codecov/codecov-action@v7
         timeout-minutes: 10
         with:
@@ -130,6 +134,67 @@ jobs:
 
       - if: matrix.runtime == 'bun'
         run: bun run scripts/smoke.mjs
+
+  # Hardware fingerprint detection against the real OS, from an *installed*
+  # copy of the package (packed, then installed into a scratch project outside
+  # the workspace, with or without `koffi`), the way a consumer has it. Linux
+  # runners are unprivileged, so they exercise the non-root path. The Windows
+  # and macOS readers are only proven here: unit tests run them against a fake
+  # koffi, which cannot show the Win32 struct offsets are right.
+  hardware:
+    name: hardware (${{ matrix.os }}, koffi ${{ matrix.koffi }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        koffi: [with, without]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        timeout-minutes: 10
+        with:
+          node-version: "22.12"
+
+      # pnpm is installed directly, at the version `packageManager` names, instead of through
+      # corepack: on the Windows runner the bundled corepack (which cannot verify npm's current
+      # signing keys) shadows an updated one, so `corepack enable` cannot be made to work there.
+      - run: npm install -g "pnpm@$(node -p "require('./package.json').packageManager.split('@')[1]")"
+        timeout-minutes: 5
+
+      - run: pnpm install --frozen-lockfile
+        timeout-minutes: 10
+
+      - run: pnpm build
+
+      - name: Pack and install into a scratch project
+        run: |
+          set -euo pipefail
+          PACK_DIR="${{ runner.temp }}/hw-pack"
+          CONSUMER="${{ runner.temp }}/hw-consumer"
+          mkdir -p "$PACK_DIR" "$CONSUMER"
+          pnpm pack --pack-destination "$PACK_DIR"
+          cp "$PACK_DIR"/*.tgz "$CONSUMER/"
+          cp scripts/hardware-smoke.mjs docs/examples/fingerprint.mjs "$CONSUMER/"
+          cd "$CONSUMER"
+          npm init -y
+          # `koffi` is an optional peer dependency: npm does not install it on its own.
+          if [ "${{ matrix.koffi }}" = "with" ]; then
+            npm install ./*.tgz koffi@3.4.0
+          else
+            npm install ./*.tgz
+            test ! -e node_modules/koffi
+          fi
+
+      - name: Hardware smoke
+        working-directory: ${{ runner.temp }}/hw-consumer
+        run: node hardware-smoke.mjs --koffi ${{ matrix.koffi }} --example fingerprint.mjs
 
   # Changesets versions from .changeset/*.md files, not from Conventional
   # Commits — unlike release-please in the sibling SDKs. A PR that forgets one

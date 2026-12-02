@@ -14,7 +14,8 @@
  *
  * ## What this deliberately does NOT do
  *
- * **It reads no hardware identifiers.** What identifies a machine is a product
+ * **It reads no hardware identifiers.** (Detecting them is a separate, opt-in
+ * feature in `src/hardware/`; this function never does.) What identifies a machine is a product
  * decision, not a library's: a cloned VM template shares its identifiers, a
  * container has none, a replaced motherboard changes them, and in a browser
  * there is nothing sane to read at all. No default is right for both a desktop

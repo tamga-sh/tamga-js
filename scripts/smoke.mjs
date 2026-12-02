@@ -37,6 +37,9 @@ import {
   computeFingerprint,
   canonicalFingerprintString,
   FingerprintError,
+  NoUsableSourceError,
+  detectFingerprint,
+  detectFingerprintSync,
   MACHINE_HEARTBEAT_WINDOW_MS,
 } from "../dist/index.js";
 
@@ -297,6 +300,28 @@ try {
 }
 if (!rejected) {
   throw new Error("smoke test failed: an empty component list was not rejected");
+}
+
+// Hardware detection is Node-only: on Deno and Bun it must report that there is nothing
+// to try (an empty attempts list carrying not-on-this-platform), not crash and not read.
+// On Node this is covered by the `hardware` CI job instead.
+if (typeof Deno !== "undefined" || globalThis.process?.versions?.bun !== undefined) {
+  const namespace = "123e4567-e89b-42d3-a456-426614174000";
+  for (const run of [() => detectFingerprint(namespace), async () => detectFingerprintSync(namespace)]) {
+    let error;
+    try {
+      await run();
+    } catch (caught) {
+      error = caught;
+    }
+    if (
+      !(error instanceof NoUsableSourceError) ||
+      error.attempts.length !== 0 ||
+      error.reason !== "not-on-this-platform"
+    ) {
+      throw new Error("smoke test failed: detection on Deno/Bun must be an empty not-on-this-platform error");
+    }
+  }
 }
 
 // `dispose()` on a client with no timers must be a no-op, not a throw — a

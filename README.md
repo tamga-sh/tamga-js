@@ -607,12 +607,14 @@ const fingerprint = computeFingerprint([
 await client.activateMachine(licenseId, fingerprint);
 ```
 
-**It reads no hardware identifiers, and that is deliberate.** What identifies a
-machine is a product decision, not a library's: a cloned VM template shares its
-identifiers, a container has none, a replaced motherboard changes them, and in a
-browser there is nothing sane to read at all. No default is right for both a
-desktop application and a Kubernetes sidecar, and a wrong default here spends
-your customers' seats. You choose the components; this makes the choice stable.
+**`computeFingerprint` reads no hardware identifiers, and that is deliberate.**
+What identifies a machine is a product decision, not a library's: a cloned VM
+template shares its identifiers, a container has none, a replaced motherboard
+changes them, and in a browser there is nothing sane to read at all. No default
+is right for both a desktop application and a Kubernetes sidecar, and a wrong
+default here spends your customers' seats. You choose the components; this makes
+the choice stable. To read the hardware instead, opt in with
+[`detectFingerprint`](#machine-fingerprints).
 
 Three properties, each pinned by a pair of shared cross-SDK vectors:
 
@@ -642,6 +644,192 @@ Match on `error.kind`.
 Pick your components once and keep them stable for the life of an installation:
 changing the set changes the fingerprint, and a changed fingerprint is a new
 machine holding a new seat.
+
+## Machine fingerprints
+
+A machine's fingerprint is what a seat is counted against. There are two ways to
+get one, and they answer different questions.
+
+```ts
+import { TamgaClient } from "@tamga/sdk";
+
+const client = new TamgaClient({ accountId: "123e4567-e89b-42d3-a456-426614174000", baseUrl: "https://api.tamga.sh" });
+
+const fingerprint = await client.detectFingerprint();   // reads the hardware
+console.log(fingerprint.source, fingerprint.strength);  // e.g. "boot-disk-serial hardware"
+
+await client.activateMachine(licenseId, fingerprint);
+```
+
+`detectFingerprint` is also a function: `detectFingerprint(accountId, { sources, allowOsInstallIds })`,
+with a synchronous twin `detectFingerprintSync`. The result is a `HardwareFingerprint`: `value` is
+the 64-hex string the server stores, `source` says which identifier it came from and `strength`
+says how hard that identifier is to copy.
+
+### Hardware or custom?
+
+- **Detect** for desktop and server software that runs on one physical or virtual machine for
+  years. It reads an identifier the machine itself carries, so cloning the disk does not clone the
+  seat.
+- **Compute** (`computeFingerprint`, above) for everything that has no stable machine under it:
+  containers, Kubernetes pods, auto-scaled instances, CI runners and per-user licensing. Use a
+  deployment id, a user id or a tenant id as the component. A container that reads the host's
+  hardware would put every pod on a host onto one seat, and one that reads nothing has nothing to
+  read, which is why detection is never the default there.
+
+`activateMachine` takes either, and always writes `metadata.fingerprint` on the machine (also for a
+plain string, which is a **behaviour change** of the existing call): `{ scheme: "custom" }`
+for a string, `{ scheme: "tamga-hw-v1", source, strength }` for a detected one. The server derives
+its machine columns from that and can flag a fingerprint below a policy minimum. **`metadata.fingerprint`
+is reserved**: if your own `metadata` already holds the key, `activateMachine` throws a
+`FingerprintUsageError` (`kind: "reserved-metadata-key"`) before sending anything, instead of
+overwriting or dropping it. Every other metadata key passes through unchanged. `metadata` must be a plain object (or omitted):
+a string, number, array or `Map` throws `FingerprintUsageError` (`kind: "invalid-metadata"`) instead of
+being reshaped.
+
+### Sources
+
+One source per fingerprint, never a hash of several, so replacing a part you do not depend on does
+not cost a seat. The first usable source in the platform's order wins.
+
+The privilege column comes from the plan's research (an Ubuntu VMware guest and a Windows and macOS
+reading of the APIs, 2026-12-02), not from a survey of your fleet: check it on the machines you ship to.
+
+| Source label | Strength | Where | Needs privileges? |
+|---|---|---|---|
+| `smbios-system-uuid` | `hardware` | Windows (default), Linux (pinned only) | Windows: no. Linux: **root** |
+| `smbios-serial` | `hardware` | Windows, macOS, Linux (pinned only) | Windows, macOS: no. Linux: **root** |
+| `platform-uuid` | `hardware` | macOS | no |
+| `boot-disk-serial` | `hardware` | Linux, Windows | no |
+| `permanent-mac` | `hardware-weak` | Linux, Windows | no |
+| `os-machine-id` | `os-install` | Linux (`/etc/machine-id`), Windows (`MachineGuid`) | no |
+
+Default order: Windows `smbios-system-uuid`, `smbios-serial`, `boot-disk-serial`, `permanent-mac`;
+macOS `platform-uuid`, `smbios-serial`; Linux `boot-disk-serial`, `permanent-mac`. `os-machine-id`
+is appended last only with `allowOsInstallIds: true`.
+
+If every source is unusable, `detectFingerprint` throws `NoUsableSourceError`, whose `attempts` lists
+each source tried, in order, with one reason: `not-on-this-platform`, `permission-denied`, `missing`,
+`placeholder` or `io-error` (with the OS error code). Where there is nothing to try at all (a browser,
+Deno, Bun, an unsupported operating system) `attempts` is empty and `error.reason` is
+`"not-on-this-platform"`. It never falls back silently.
+
+A pin is validated before anything is read: an empty list, a repeated or unknown label, or
+`os-machine-id` without `allowOsInstallIds` throws `FingerprintUsageError`. A valid label that does not
+exist on the platform (`platform-uuid` on Linux) is not an error; it is tried and reported as
+`not-on-this-platform`.
+
+On Windows, `permanent-mac` is `hardware-weak` by design: virtual Ethernet adapters (Hyper-V, VMware,
+TAP) report themselves as Ethernet and **may be selected**. An unprivileged process in a VMware
+guest whose disks carry no serial has only a MAC address, so expect `permanent-mac` (`hardware-weak`)
+or an error there; setting `disk.EnableUUID=TRUE` on the VM gives its disks serials.
+
+### Linux services running as root
+
+The SMBIOS UUID is readable only by root, and a default that depended on privilege would give a root
+run and a user run different fingerprints. So Linux never uses it unless you ask:
+
+```ts
+const fingerprint = await detectFingerprint(accountId, { sources: ["smbios-system-uuid"] });
+```
+
+Beware that a container running as root reads its **host's** SMBIOS UUID.
+
+### Pin the source you activated with
+
+1. On first activation, store `fingerprint.source` in your application's config.
+2. From then on, detect with `{ sources: [savedSource] }`.
+
+That stops a later source switch (a disk that gains a serial, say) from silently becoming a new
+machine. It does not weaken clone resistance, because the value is read from the hardware every time.
+
+### OS-install ids are refused by default
+
+`/etc/machine-id` and `MachineGuid` are written when the operating system is installed, and a plain
+disk image copies them. A clone would present the same fingerprint as the original and share its
+seat. They are therefore refused unless you pass `allowOsInstallIds: true`, and the result then says
+`strength: "os-install"`. Pinning `os-machine-id` without the opt-in throws.
+
+### Adopting detection on an installed base
+
+Nothing here changes a fingerprint that is already registered. The one way to break an existing
+activation is to start sending a **different value** for a machine that is already activated: the
+server then sees a new machine, takes a second seat, and `MACHINE_LIMIT_EXCEEDED` follows on a full
+license.
+
+1. **Existing installs keep their stored fingerprint.** Do not replace it with `detectFingerprint`
+   output on upgrade. Persist the fingerprint you activated with and reuse it.
+2. **Use `detectFingerprint` for new activations only.**
+3. **If you must migrate an installed base** (to close the cloning hole for machines already in the
+   field), activate the new fingerprint first and delete the old machine after it succeeds, so the
+   license never drops to zero seats. This briefly needs one free seat: raise the overage allowance or
+   release a seat beforehand.
+4. **The SDK never rewrites or silently upgrades a fingerprint, and `detectFingerprint` never reads a
+   stored one.** The fingerprint is always your explicit input.
+
+Existing machines read as having no reported strength on the server, so a policy minimum set later
+flags them and never blocks them.
+
+### Offline caveat
+
+A cached `.mach` file lets a cloned machine keep running offline until the file's `exp`, and the
+server never learns of it. Give cached machine files a bounded `ttl` (7 to 30 days is typical) when you
+check them out. This protects against casual imaging and cloning and against integration mistakes; a
+patched binary can send any string, and only a non-exportable, attestable key (TPM or Secure Enclave)
+closes that.
+
+### Windows and macOS need `koffi`
+
+Linux needs nothing. Windows and macOS read the OS through [`koffi`](https://koffi.dev), an **optional
+peer dependency** (`^3.4.0`) that ships its own prebuilt binaries, so there is no native build step:
+
+```bash
+npm i koffi
+```
+
+Without it those platforms have no hardware source at all: `detectFingerprint` throws a
+`NoUsableSourceError` with an **empty** `attempts` list, `error.reason === "not-on-this-platform"` and
+`error.hint` saying `npm i koffi` (a source you pin is still reported, with the same hint). Nothing here
+spawns a process (`wmic`, `ioreg`, `reg` and the like are never run), and nothing is cached on disk.
+
+Hardware detection is **Node.js only**. In a browser it reports `not-on-this-platform`, and the
+browser build of this package (the `browser` condition of its `exports`) contains neither `node:fs`
+nor `koffi`. Deno and Bun are not supported by this feature in this release.
+
+### It reads synchronously
+
+Detection reads a handful of small files, or makes a few OS calls, and takes a few milliseconds. The
+file reads are synchronous even in the `async` variant (which is `async` only in how `koffi` is
+loaded), so in a latency-sensitive service run it once at startup, or in a worker thread, and keep
+the result.
+
+### Privacy
+
+Only a namespaced SHA-256 leaves the machine. The identifiers themselves (serials, UUIDs, MAC
+addresses) never leave the detecting function: they are not logged, not put in an error message, a `cause` chain or
+`toString()`, and not written to disk. Byte buffers that held them are zeroed once used; JavaScript
+strings are immutable and cannot be wiped, so a text value (and the hash input built from it) stays in
+memory until the garbage collector reclaims it. That narrows the exposure, it does not remove it. The hash covers the scheme, **your account UUID**, the source
+label and the value, so one machine has the same fingerprint across all of one vendor's products and a
+different one for every other vendor. The account id must be the account's UUID in lowercase hyphenated
+form; a slug is refused with `InvalidNamespaceError`, because one application using the slug and
+another the UUID would split one machine into two seats. If your client was configured with a slug,
+pass the UUID: `client.detectFingerprint({ accountId })`.
+
+### What the tests prove, and their limits
+
+The shared cross-SDK vectors prove the parsers and the Linux reader byte for byte. The Windows and macOS
+readers are proven by the `hardware` CI job, which runs them against the real OS from a packed install,
+with and without `koffi`. On Windows the job also re-implements the boot-disk queries independently and
+requires the SDK's answer to agree with them: an `ok` fingerprint must be the hash of the serial the
+descriptor holds, a `placeholder` must be on the placeholder list, and `missing` must mean the disk
+reports no serial (`SerialNumberOffset` 0). What that cannot show: an implementation that wrongly
+answered `missing` on a host whose disk really reports no serial would look correct on that host, and a
+runner that answers differently from another runner of the same image shows only in the logged,
+non-raw facts, which are printed for exactly that reason.
+
+A runnable example that prints `<fingerprint> <source>` is in
+[`docs/examples/fingerprint.mjs`](./docs/examples/fingerprint.mjs).
 
 ## Security notes
 

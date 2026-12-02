@@ -63,6 +63,9 @@ import type { LicenseFileResource } from "./checkout/licenseFile.js";
 import { checkTtl, type MachineFileResource } from "./checkout/machineFile.js";
 import type { SigningKey } from "./models/signingKey.js";
 import { SigningKeySet } from "./checkout/keySet.js";
+import { detectFingerprint } from "./hardware/detector.js";
+import { resolveFingerprintInput } from "./hardware/metadata.js";
+import type { DetectFingerprintOptions, HardwareFingerprint } from "./hardware/types.js";
 
 /** Configuration accepted by {@link TamgaClient}. */
 export interface TamgaClientConfig {
@@ -1169,6 +1172,17 @@ export class TamgaClient {
    * Every other create-time failure — `LICENSE_NOT_ALLOWED`, a network error —
    * is thrown, unchanged.
    *
+   * ## The fingerprint and `metadata.fingerprint`
+   *
+   * `fingerprint` is either a string (a fingerprint the caller chose, for
+   * example from `computeFingerprint`) or the result of
+   * {@link TamgaClient.detectFingerprint}. Either way the SDK writes
+   * `metadata.fingerprint` on the machine: `{ scheme: "custom" }` for a string,
+   * `{ scheme: "tamga-hw-v1", source, strength }` for a detected one. The key is
+   * reserved, and a caller whose own `opts.metadata` already holds it is refused
+   * with a {@link import("./hardware/errors.js").FingerprintUsageError} before
+   * any request is made. Every other metadata key passes through unchanged.
+   *
    * ## Re-activating an already-activated fingerprint
    *
    * `FINGERPRINT_TAKEN` is the exception, and only when `reuseExistingMachine`
@@ -1213,12 +1227,19 @@ export class TamgaClient {
    */
   async activateMachine(
     licenseId: string,
-    fingerprint: string,
-    opts: CreateMachineOptions = {},
+    fingerprintInput: string | HardwareFingerprint,
+    callerOpts: CreateMachineOptions = {},
     scopeOrOptions?: LicenseScope | ActivateMachineOptions,
     autoDeleteOnOverage = false,
     reuseExistingMachine = false,
   ): Promise<ValidationResult> {
+    // Resolved before anything is sent: a caller who already used the reserved
+    // `metadata.fingerprint` key is refused, not overwritten.
+    const { value: fingerprint, metadata } = resolveFingerprintInput(
+      fingerprintInput,
+      callerOpts.metadata,
+    );
+    const opts: CreateMachineOptions = { ...callerOpts, metadata };
     // The 4th argument is either the legacy positional `scope` or an options
     // object. A `LicenseScope` never has any of these three keys.
     const isOptions =
@@ -1308,6 +1329,32 @@ export class TamgaClient {
     }
 
     return machine !== undefined ? { ...result, machine } : result;
+  }
+
+  /**
+   * Detects this machine's hardware fingerprint, namespaced by the client's
+   * `accountId`.
+   *
+   * ```ts
+   * const fingerprint = await client.detectFingerprint();
+   * await client.activateMachine(licenseId, fingerprint);
+   * ```
+   *
+   * The account id must be the account's UUID in lowercase hyphenated form. If
+   * the client was configured with a slug, pass the UUID as
+   * `options.accountId`: a slug is refused, because one application using the
+   * slug and another the UUID would split one machine into two seats.
+   *
+   * @throws {InvalidNamespaceError} when the account id is not that UUID.
+   * @throws {NoUsableSourceError} when no source produced a value.
+   * @see {@link detectFingerprint} for the sources, pinning and the opt-in for
+   *   OS-install ids.
+   */
+  detectFingerprint(
+    options: DetectFingerprintOptions & { accountId?: string } = {},
+  ): Promise<HardwareFingerprint> {
+    const { accountId, ...detection } = options;
+    return detectFingerprint(accountId ?? this.config.accountId, detection);
   }
 
   /**
