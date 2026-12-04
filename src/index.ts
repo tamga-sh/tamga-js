@@ -62,8 +62,10 @@ export type {
   Process,
   ProcessAttributes,
   HeartbeatStatus,
+  FingerprintStrength,
 } from "./models/machine.js";
 export {
+  fingerprintStrengthOf,
   toPidString,
   heartbeatWindowMsFromMachine,
   MACHINE_HEARTBEAT_WINDOW_MS,

@@ -87,12 +87,94 @@ export interface MachineAttributes {
   next_heartbeat_at: string | null;
   /** Timestamp of the last machine-file checkout. */
   last_check_out_at: string | null;
+  /**
+   * How the fingerprint was derived: `"tamga-hw-v1"` for a hardware
+   * fingerprint from `detectFingerprint`, `"custom"` for one the vendor chose,
+   * `null` when the activation reported nothing. A self-description the client
+   * made, not something the server verified.
+   *
+   * Optional only because a server older than tamga-api 0.5.2, and a `.mach`
+   * file issued before it, omit it: read an absent value as `null`.
+   */
+  fingerprint_scheme?: string | null;
+  /**
+   * Which hardware source produced the fingerprint (`"boot-disk-serial"`,
+   * `"smbios-system-uuid"`, `"permanent-mac"`, ...), when the scheme is
+   * `tamga-hw-v1` and the label is one the server knows; `null` otherwise.
+   * Compare with the `source` of a `HardwareFingerprint`.
+   *
+   * Optional for the same reason as {@link fingerprint_scheme}: read an absent
+   * value as `null`.
+   */
+  fingerprint_source?: string | null;
+  /**
+   * How far the fingerprint can be trusted to identify the hardware, as the
+   * **server** rates it. The server derives it from {@link fingerprint_source}
+   * and never from what the client claims, so a patched client cannot talk its
+   * way up. This is not the lower-case `strength` this SDK writes into
+   * `metadata.fingerprint` (`HardwareFingerprint.strength`): that is a claim,
+   * this is the rating.
+   *
+   * Absent from a response of a server that predates it, and from a `.mach`
+   * file issued before it; {@link fingerprintStrengthOf} reads that as
+   * `"UNREPORTED"`.
+   */
+  fingerprint_strength?: FingerprintStrength;
+  /**
+   * `true` when {@link fingerprint_strength} ranks below the machine's policy's
+   * `fingerprint_min_strength` *as it is now*, so editing the policy re-flags
+   * machines created under the old minimum. Always `false` when the policy sets
+   * none. A flag only: the server never refuses an activation over it. Absent
+   * from an older server's response; read an absent value as `false`.
+   */
+  fingerprint_below_minimum?: boolean;
   /** Arbitrary caller-set metadata. */
   metadata: Record<string, unknown>;
   /** Creation timestamp. */
   created: string;
   /** Last-updated timestamp. */
   updated: string;
+}
+
+/**
+ * How far a machine's fingerprint can be trusted to identify the hardware, as
+ * the **server** rates it (`fingerprint_strength` on a machine,
+ * `fingerprint_min_strength` on a policy, `filter[fingerprint_strength]` on the
+ * machine list).
+ *
+ * - `"HARDWARE"`: read from firmware or the boot disk (`smbios-system-uuid`,
+ *   `smbios-serial`, `platform-uuid`, `boot-disk-serial`).
+ * - `"HARDWARE_WEAK"`: real hardware, but easy to change (`permanent-mac`).
+ * - `"OS_INSTALL"`: an id the operating system generated at install time
+ *   (`os-machine-id`); it survives neither a reinstall nor a cloned disk.
+ * - `"CUSTOM"`: a fingerprint the vendor chose; the server can say nothing
+ *   about it.
+ * - `"UNREPORTED"`: the activation reported no provenance, or the machine
+ *   predates it.
+ *
+ * The trailing `(string & {})` keeps a level a newer server adds as the string
+ * it is, instead of failing the machine or policy it arrives on, while the
+ * known literals still autocomplete. There is deliberately no ordering here:
+ * whether a machine is below its policy's minimum is the server's verdict,
+ * {@link MachineAttributes.fingerprint_below_minimum}, and a client-side
+ * re-derivation would have to guess where an unknown level ranks.
+ */
+export type FingerprintStrength =
+  | "HARDWARE"
+  | "HARDWARE_WEAK"
+  | "OS_INSTALL"
+  | "CUSTOM"
+  | "UNREPORTED"
+  | (string & {});
+
+/**
+ * The server's rating of a machine's fingerprint, with the absent case filled
+ * in: a response from a server that predates the attribute, and a `.mach` file
+ * issued before it, read as `"UNREPORTED"`. An unrecognised level is returned
+ * unchanged.
+ */
+export function fingerprintStrengthOf(attributes: MachineAttributes): FingerprintStrength {
+  return attributes.fingerprint_strength ?? "UNREPORTED";
 }
 
 /**

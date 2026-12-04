@@ -11,6 +11,7 @@
  */
 
 import { MACHINE_HEARTBEAT_WINDOW_MS } from "./machine.js";
+import type { FingerprintStrength } from "./machine.js";
 
 /**
  * Signing scheme used for license/machine checkout files (and, always,
@@ -358,6 +359,19 @@ export interface PolicyAttributes {
   max_processes: number | null;
   /** Associated-user limit, if set. */
   max_users: number | null;
+  /**
+   * The weakest machine fingerprint this policy's vendor wants to see, or
+   * `null` (the default) for no minimum. The server stores only `"HARDWARE"`,
+   * `"HARDWARE_WEAK"` or `"OS_INSTALL"` here; a minimum of `"CUSTOM"` or
+   * `"UNREPORTED"` would flag nothing.
+   *
+   * **Warn-only.** A machine below it is still activated and still validates;
+   * it is flagged by {@link import("./machine.js").MachineAttributes.fingerprint_below_minimum}
+   * and by a `machine.fingerprint.weak` webhook raised at activation. Optional
+   * only because a server older than tamga-api 0.5.2 omits it: read an absent
+   * value as `null`.
+   */
+  fingerprint_min_strength?: FingerprintStrength | null;
   /** Arbitrary caller-set metadata. */
   metadata: Record<string, unknown>;
   /** Creation timestamp. */
