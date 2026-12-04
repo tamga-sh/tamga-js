@@ -12,7 +12,7 @@ import {
 
 /**
  * Every attribute the server's own policy serializer emits, in its declaration
- * order (`tamga-api/src/features/policies/serializer.rs:22-52`). Transcribed
+ * order (`tamga-api/src/features/policies/serializer.rs`, `PolicyAttributes`). Transcribed
  * from the serializer, not from this SDK's interface — the serializer is the
  * only thing that decides what a policy read carries.
  *
@@ -54,6 +54,7 @@ const SERIALIZED_POLICY_ATTRIBUTES = [
   "max_cores",
   "max_processes",
   "max_users",
+  "fingerprint_min_strength",
   "metadata",
   "created",
   "updated",
@@ -212,6 +213,7 @@ describe("Policy", () => {
       max_cores: null,
       max_processes: null,
       max_users: null,
+      fingerprint_min_strength: null,
       metadata: {},
       created: "2026-01-01T00:00:00Z",
       updated: "2026-01-01T00:00:00Z",

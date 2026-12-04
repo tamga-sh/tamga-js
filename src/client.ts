@@ -46,7 +46,7 @@ import { protectedCopy, protectSecrets, REDACTED } from "./internal/redact.js";
 import type { License, LicenseScope } from "./models/license.js";
 import type { Entitlement } from "./models/license.js";
 import type { LicenseValidationResult, ValidationCode, ValidationResult } from "./models/validation.js";
-import type { Machine, Component, Process } from "./models/machine.js";
+import type { Machine, Component, Process, FingerprintStrength } from "./models/machine.js";
 import {
   MACHINE_HEARTBEAT_INTERVAL_DIVISOR,
   MACHINE_HEARTBEAT_WINDOW_MS,
@@ -245,6 +245,15 @@ export interface ListMachinesOptions {
    * {@link TamgaClient.findMachineByFingerprint} does.
    */
   search?: string;
+  /**
+   * `filter[fingerprint_strength]` — keep only machines whose fingerprint the
+   * server rates as one of these. Sent as one comma-separated value; an empty
+   * array sends nothing. To find the weak ones, ask for `"HARDWARE_WEAK"`,
+   * `"OS_INSTALL"`, `"CUSTOM"` and `"UNREPORTED"` rather than reading
+   * `fingerprint_below_minimum` off every page: that flag follows each
+   * machine's policy, this filter does not.
+   */
+  fingerprintStrength?: FingerprintStrength[];
   /** Sort column. Defaults to `"created_at"`. */
   sort?: MachineSortField;
   /** Sort direction. Defaults to `"desc"`. */
@@ -1509,6 +1518,7 @@ export class TamgaClient {
           "filter[group]": csvFilter(opts.groupId),
           "filter[platform]": csvFilter(opts.platform),
           "filter[q]": opts.search,
+          "filter[fingerprint_strength]": csvFilter(opts.fingerprintStrength),
           sort: opts.sort,
           order: opts.order,
         },

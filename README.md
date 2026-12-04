@@ -770,6 +770,40 @@ license.
 Existing machines read as having no reported strength on the server, so a policy minimum set later
 flags them and never blocks them.
 
+### Reading how the server rated a fingerprint
+
+The server records the descriptor above on the machine and rates it **itself**, from the source
+label alone, so a patched client cannot talk its way up. Read it back:
+
+```ts
+import { TamgaClient, fingerprintStrengthOf } from "@tamga/sdk";
+
+const machine = await client.getMachine(machineId);
+const a = machine.attributes;
+// "tamga-hw-v1" / "custom" / null, then the source label, then the server's rating.
+console.log(a.fingerprint_scheme ?? null, a.fingerprint_source ?? null, fingerprintStrengthOf(a));
+if (a.fingerprint_below_minimum) {
+  // The policy asked for a stronger fingerprint than this machine has. Warn-only:
+  // the machine is still activated and validates.
+}
+
+// The weak machines of one license, whatever their policy says.
+const weak = await client.listMachines({
+  licenseId,
+  fingerprintStrength: ["HARDWARE_WEAK", "OS_INSTALL", "CUSTOM", "UNREPORTED"],
+});
+```
+
+`FingerprintStrength` is `"HARDWARE"`, `"HARDWARE_WEAK"`, `"OS_INSTALL"`, `"CUSTOM"` or `"UNREPORTED"`,
+plus any string a newer server adds, so such a level never makes a machine unreadable. It is the
+server's rating, not the lower-case `strength` that `detectFingerprint` returns and that this SDK
+sends as a claim. A policy's weakest accepted level is `fingerprint_min_strength` (`null` or absent =
+no minimum). A list of strengths goes out as one comma-separated `filter[fingerprint_strength]`; an
+empty list sends nothing. Machines created before the server tracked this, every response from an
+older server, and a `.mach` file issued before it carry none of these attributes:
+`fingerprintStrengthOf` reads that as `"UNREPORTED"`, and the other three as `null`/`false`. A signed
+`.mach` file carries the same four attributes when the server that issued it knew them.
+
 ### Offline caveat
 
 A cached `.mach` file lets a cloned machine keep running offline until the file's `exp`, and the
