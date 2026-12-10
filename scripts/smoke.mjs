@@ -9,13 +9,15 @@
  *
  * 1. The built ESM entrypoint loads and `TamgaClient`'s constructor
  *    validation runs.
- * 2. Offline machine-file verification actually works on each runtime,
- *    against the server-produced certificates in
- *    `test/fixtures/machine-file-v2/`. That path reaches WebCrypto
- *    (AES-GCM, RSA import/verify), `@noble/curves` (Ed25519, P-256) and
- *    the filesystem, which is exactly where the four runtimes diverge —
- *    and the RSA fixtures are the largest files in the set, so a runtime
- *    that reads them short fails here rather than in production.
+ * 2. Offline ML-DSA-87 verification works on each runtime, against the API's
+ *    conformance vectors in `test/fixtures/ml-dsa/`: the signing-key id, a
+ *    licence file, a machine file, an offline proof and a signed validation
+ *    response, each under its own FIPS 204 context, plus the wrong-context
+ *    vectors that must fail. On Deno and Bun that path runs the
+ *    `@noble/post-quantum` fallback (neither runtime's `node:crypto` imports an
+ *    ML-DSA key); on Node it runs `node:crypto`. It also reaches `@noble/hashes`
+ *    (SHA-384/512), WebCrypto (AES-GCM for the encrypted licence file) and the
+ *    filesystem, which is exactly where the four runtimes diverge.
  * 3. `computeFingerprint` agrees with the shared cross-SDK vectors on each
  *    runtime. It is pure JavaScript over `TextEncoder` and `@noble/hashes`,
  *    which is precisely the kind of code that looks runtime-independent and
@@ -32,8 +34,11 @@ import {
   effectiveHeartbeatWindowMs,
   heartbeatWindowMsFromMachine,
   signingKeyId,
+  verifyAndDecryptLicenseFile,
+  verifyLicenseFileWithKeySet,
   verifyMachineFileWithClaims,
   verifyMachineFileWithKeySet,
+  verifyOfflineProofV3,
   computeFingerprint,
   canonicalFingerprintString,
   FingerprintError,
@@ -41,6 +46,8 @@ import {
   detectFingerprint,
   detectFingerprintSync,
   MACHINE_HEARTBEAT_WINDOW_MS,
+  ML_DSA_87_SPKI_LENGTH,
+  mlDsa87Implementation,
 } from "../dist/index.js";
 
 const client = new TamgaClient({
@@ -63,9 +70,20 @@ try {
   }
 }
 
-// ── Offline machine-file verification, on real server-produced fixtures ──────
+// ── Offline ML-DSA-87 verification, on the API's conformance vectors ────────
 
-const FIXTURE_DIR = new URL("../test/fixtures/machine-file-v2/", import.meta.url);
+const VECTOR_DIR = new URL("../test/fixtures/ml-dsa/", import.meta.url);
+const vectors = JSON.parse(readFileSync(new URL("ml_dsa_vectors.json", VECTOR_DIR), "utf8"));
+const proofVectors = JSON.parse(readFileSync(new URL("offline-proof-v3.json", VECTOR_DIR), "utf8"));
+const responseVectors = JSON.parse(readFileSync(new URL("response-signature.json", VECTOR_DIR), "utf8"));
+
+const isNode = typeof Deno === "undefined" && globalThis.process?.versions?.bun === undefined;
+const expectedImplementation = isNode ? "native" : "noble";
+if (mlDsa87Implementation() !== expectedImplementation) {
+  throw new Error(
+    `smoke test failed: ML-DSA-87 runs on ${mlDsa87Implementation()}, expected ${expectedImplementation} on this runtime`,
+  );
+}
 
 /** `atob` rather than `Buffer`: a global on all four target runtimes. */
 function decodeBase64(b64) {
@@ -75,152 +93,189 @@ function decodeBase64(b64) {
   return bytes;
 }
 
-const SCHEME_BY_MANIFEST_NAME = {
-  Ed25519Sign: "ED25519_SIGN",
-  EcdsaP256Sign: "ECDSA_P256_SIGN",
-  Rsa2048Pkcs1Sign: "RSA_2048_PKCS1_SIGN",
-  Rsa2048Pkcs1PssSign: "RSA_2048_PKCS1_PSS_SIGN",
-};
+const publicKey = decodeBase64(vectors.key.public_key_spki_b64);
+const otherPublicKey = decodeBase64(vectors.other_public_key_spki_b64);
+if (publicKey.length !== ML_DSA_87_SPKI_LENGTH) {
+  throw new Error(`smoke test failed: the vector key is ${publicKey.length} bytes, expected ${ML_DSA_87_SPKI_LENGTH}`);
+}
 
-const manifest = JSON.parse(readFileSync(new URL("manifest.json", FIXTURE_DIR), "utf8"));
-const fixtureNames = Object.keys(manifest);
-if (fixtureNames.length < 12) {
-  throw new Error(
-    `smoke test failed: expected at least 12 machine-file fixtures, read ${fixtureNames.length}`,
+// The kid rule: first 8 bytes of SHA-384 over the SPKI DER.
+if (signingKeyId(vectors.key.public_key_spki_b64) !== vectors.key.kid) {
+  throw new Error("smoke test failed: signingKeyId disagrees with the vector kid");
+}
+
+const NOW = 1_764_460_800 + 3_600;
+const LICENCE_ID = "01936f3e-0000-7000-8000-00000000b001";
+
+const MACHINE_ID = "01936f3e-0000-7000-8000-00000000e001";
+const FINGERPRINT = vectors.machine_file.payload_json.match(/"fingerprint":"([0-9a-f]+)"/)[1];
+
+async function expectFailure(label, kind, reason, run) {
+  try {
+    await run();
+  } catch (err) {
+    if (err?.kind === kind && (reason === undefined || err?.reason === reason)) return;
+    throw new Error(`smoke test failed: ${label} failed with ${err?.kind}/${err?.reason}, expected ${kind}/${reason}`);
+  }
+  throw new Error(`smoke test failed: ${label} verified when it must not`);
+}
+const expectSignatureFailure = (label, run) => expectFailure(label, "crypto", "signature", run);
+
+const licenceKey = vectors.licence_file.encrypted.license_key;
+const machinePem = vectors.machine_file.certificate;
+const keySet = SigningKeySet.fromPublicKeys([vectors.other_public_key_spki_b64, vectors.key.public_key_spki_b64]);
+if (keySet.size !== 2 || !keySet.has(vectors.key.kid)) {
+  throw new Error("smoke test failed: the key set did not index the vector key under its kid");
+}
+
+for (const [label, pem, key] of [
+  ["plain licence file", vectors.licence_file.plain.certificate, undefined],
+  ["encrypted licence file", vectors.licence_file.encrypted.certificate, licenceKey],
+]) {
+  const license = await verifyAndDecryptLicenseFile(pem, publicKey, key, NOW);
+  if (license.id !== LICENCE_ID) {
+    throw new Error(`smoke test failed: the ${label} verified but named licence ${license.id}`);
+  }
+  const viaKeySet = await verifyLicenseFileWithKeySet(pem, keySet, key, NOW);
+  if (viaKeySet.license.id !== LICENCE_ID) {
+    throw new Error(`smoke test failed: the ${label} did not verify through a key set`);
+  }
+}
+// The machine-file vector carries the full resource, so it verifies end to end:
+// signature, signed ids, the caller's fingerprint and the signed expiry.
+const verifiedMachine = await verifyMachineFileWithClaims(
+  machinePem,
+  publicKey,
+  { licenseKey: "unused", fingerprint: FINGERPRINT },
+  NOW,
+  { expectedLicenseId: LICENCE_ID, requireExpiry: true },
+);
+if (verifiedMachine.machine.id !== MACHINE_ID || verifiedMachine.claims.kid !== vectors.key.kid) {
+  throw new Error("smoke test failed: the machine-file vector verified but named another machine or key");
+}
+const machineViaKeySet = await verifyMachineFileWithKeySet(machinePem, keySet, undefined, NOW);
+if (machineViaKeySet.machine.id !== MACHINE_ID) {
+  throw new Error("smoke test failed: the machine-file vector did not verify through a key set");
+}
+await expectFailure("machine file on another machine", "fingerprint-mismatch", undefined, () =>
+  verifyMachineFileWithClaims(machinePem, publicKey, { licenseKey: "unused", fingerprint: "another-machine" }, NOW),
+);
+await expectSignatureFailure("machine file under the wrong key", () =>
+  verifyMachineFileWithClaims(machinePem, otherPublicKey, undefined, NOW),
+);
+
+// Every format is signed under its own FIPS 204 context: a genuine signature
+// under another format's context (or none) must not verify.
+const wrong = vectors.wrong_context;
+await expectSignatureFailure("machine file signed as a licence file", () =>
+  verifyMachineFileWithClaims(wrong.machine_file_signed_as_licence_file, publicKey, undefined, NOW),
+);
+await expectSignatureFailure("machine file signed with an empty context", () =>
+  verifyMachineFileWithClaims(wrong.machine_file_signed_with_empty_context, publicKey, undefined, NOW),
+);
+await expectSignatureFailure("licence file signed as a machine file", () =>
+  verifyAndDecryptLicenseFile(wrong.licence_file_signed_as_machine_file, publicKey, undefined, NOW),
+);
+// The caller's expected kind picks the context: a genuine file of the other
+// kind is refused on its label.
+await expectFailure("a machine file given to the licence-file verifier", "malformed-pem", undefined, () =>
+  verifyAndDecryptLicenseFile(machinePem, publicKey, undefined, NOW),
+);
+await expectFailure("a licence file given to the machine-file verifier", "malformed-pem", undefined, () =>
+  verifyMachineFileWithClaims(vectors.licence_file.plain.certificate, publicKey, undefined, NOW),
+);
+
+// A key set that predates a rotation is a signature failure naming the set's
+// kids; the unverified file is never opened to say more.
+const staleSet = SigningKeySet.fromPublicKeys([vectors.other_public_key_spki_b64]);
+try {
+  await verifyMachineFileWithKeySet(
+    machinePem,
+    staleSet,
+    undefined,
+    NOW,
   );
+  throw new Error("smoke test failed: a stale key set verified the vector machine file");
+} catch (err) {
+  if (err?.kind !== "crypto" || err.reason !== "signature" || !err.message.includes(staleSet.keyIds[0])) throw err;
 }
 
-for (const name of fixtureNames) {
-  const entry = manifest[name];
-  const pem = readFileSync(new URL(entry.file, FIXTURE_DIR), "utf8");
-  if (!pem.trimEnd().endsWith("-----END MACHINE FILE-----")) {
-    throw new Error(`smoke test failed: ${entry.file} was read short or truncated`);
-  }
-
-  const scheme = SCHEME_BY_MANIFEST_NAME[entry.scheme];
-  if (scheme === undefined) {
-    throw new Error(`smoke test failed: unknown manifest scheme ${entry.scheme}`);
-  }
-  const publicKey = decodeBase64(entry.public_key_b64);
-  const keyMaterial =
-    entry.license_key === null
-      ? undefined
-      : { licenseKey: entry.license_key, fingerprint: entry.fingerprint };
-
-  // Evaluated at the file's own issue time (`iat` = 2026-12-01T00:00:00Z) —
-  // never the wall clock, since `exp` is `iat ± 3600`.
-  const ISSUED_AT = 1_796_083_200;
-  let expired = false;
-  let verified;
+// The offline proof: the valid vector verifies; a tampered one and the
+// wrong-context ones do not.
+const proofKeySet = SigningKeySet.fromPublicKeys([vectors.key.public_key_spki_b64]);
+const validProof = proofVectors.cases.find((c) => c.name === "valid");
+if (validProof === undefined) {
+  throw new Error("smoke test failed: no valid offline-proof vector found");
+}
+const proofExpectations = {
+  accountId: proofVectors.expected.account_id,
+  machineId: proofVectors.expected.machine_id,
+  fingerprint: proofVectors.expected.fingerprint,
+  licenseId: proofVectors.expected.license_id,
+  productId: proofVectors.expected.product_id,
+  dataset: proofVectors.expected.dataset,
+  maxAge: 86_400,
+  now: NOW,
+};
+const verifiedProof = verifyOfflineProofV3(validProof.proof, proofKeySet, proofExpectations);
+if (verifiedProof.payload.kid !== vectors.key.kid) {
+  throw new Error("smoke test failed: the vector offline proof verified but named another key");
+}
+const [, proofPayloadSegment, proofSignatureSegment] = validProof.proof.split(".");
+const flipped = proofSignatureSegment.slice(0, -2) + (proofSignatureSegment.endsWith("AA") ? "BB" : "AA");
+const badProofs = [`v3.${proofPayloadSegment}.${flipped}`, ...Object.values(wrong.offline_proofs)];
+for (const proof of badProofs) {
+  let code;
   try {
-    verified = await verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial, ISSUED_AT);
+    verifyOfflineProofV3(proof, proofKeySet, { ...proofExpectations, maxAge: "unlimited" });
   } catch (err) {
-    // An expired fixture still hands its verified contents to the caller.
-    if (err?.kind !== "expired") throw err;
-    expired = true;
-    verified = err.result;
+    code = err?.code;
   }
-  if (expired !== entry.expired) {
-    throw new Error(
-      `smoke test failed: ${name} expiry verdict was ${expired}, manifest says ${entry.expired}`,
-    );
-  }
-  const attributes = verified?.machine?.attributes;
-  if (
-    verified?.claims?.kid !== entry.kid ||
-    verified.machine.id !== entry.machine_id ||
-    attributes?.fingerprint !== entry.fingerprint ||
-    attributes?.license_id !== entry.license_id ||
-    attributes?.policy_id !== entry.policy_id
-  ) {
-    throw new Error(`smoke test failed: ${name} did not yield the machine the manifest records`);
-  }
-
-  // A corrupted public key must still fail as a signature failure.
-  const wrongKey = publicKey.slice();
-  wrongKey[wrongKey.length - 1] ^= 0xff;
-  try {
-    await verifyMachineFileWithClaims(pem, scheme, wrongKey, keyMaterial, ISSUED_AT);
-    throw new Error(`smoke test failed: ${name} verified against a corrupted public key`);
-  } catch (err) {
-    if (err?.kind !== "crypto" || err?.reason !== "signature") throw err;
+  if (code !== "SIGNATURE_INVALID") {
+    throw new Error(`smoke test failed: a bad offline proof was answered with ${code}, expected SIGNATURE_INVALID`);
   }
 }
 
-// ── Signing-key rotation, on real server-produced fixtures ──────────────────
-//
-// The `kid` rule checked against the server's own certificates on every
-// runtime: hashing the manifest's base64 public-key STRING must reproduce the
-// kid the server stamped into the signed payload. This is the one assertion
-// that catches a runtime whose SHA-256 or text encoding differs, and it is
-// checked against values this SDK did not produce.
-
-// The server stamps the kid of the account's Ed25519 key into every file, so
-// it is the hash of the signing key only for the Ed25519 fixtures.
-for (const name of fixtureNames) {
-  const entry = manifest[name];
-  if (entry.scheme !== "Ed25519Sign") continue;
-  const computed = signingKeyId(entry.public_key_b64);
-  if (computed !== entry.kid) {
-    throw new Error(
-      `smoke test failed: ${name} computed kid ${computed}, server stamped ${entry.kid}`,
-    );
+// A signed validation response, through the client with a stubbed fetch: the
+// envelope verifies and the decoded inner body comes back; the same reply
+// signed under the offline-proof context is refused.
+async function validateWith(testCase) {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(testCase.response.envelope, { status: testCase.response.status });
+  try {
+    const nonce = /nonce="([^"]+)"/.exec(testCase.request.headers["Tamga-Accept-Signature"])[1];
+    const signedClient = new TamgaClient({
+      accountId: "01936f3e-0000-7000-8000-00000000a001",
+      baseUrl: "https://api.tamga.sh",
+      responseSigning: {
+        keySet: SigningKeySet.fromPublicKeys([responseVectors.public_key_b64]),
+        require: true,
+        generateNonce: () => nonce,
+      },
+    });
+    const body = JSON.parse(testCase.request.body);
+    return await signedClient.validateByKey(body.key, { scope: body.scope });
+  } finally {
+    globalThis.fetch = realFetch;
   }
 }
-
-// A rotation, end to end, against a server-minted Ed25519 file: the key set
-// holds a newer key first and the file's own (older) key second, and the file
-// must still verify — selecting by kid rather than by position or by trying
-// each in turn.
-const ED25519_FIXTURES = fixtureNames.filter((name) => manifest[name].scheme === "Ed25519Sign");
-if (ED25519_FIXTURES.length === 0) {
-  throw new Error("smoke test failed: no Ed25519 machine-file fixture to verify through a key set");
+const signedValid = responseVectors.cases.find((c) => c.name === "valid_validate_key_with_body");
+const signedResult = await validateWith(signedValid);
+if (signedResult.meta.valid !== true || signedResult.license?.id !== LICENCE_ID) {
+  throw new Error("smoke test failed: the signed validation vector did not return its verified body");
 }
-
-// 32 zero bytes — a well-formed Ed25519 key encoding standing in for the
-// account's post-rotation key. It signs nothing here.
-const ROTATED_IN_KEY_B64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-
-for (const name of ED25519_FIXTURES) {
-  const entry = manifest[name];
-  const pem = readFileSync(new URL(entry.file, FIXTURE_DIR), "utf8");
-  const keyMaterial =
-    entry.license_key === null
-      ? undefined
-      : { licenseKey: entry.license_key, fingerprint: entry.fingerprint };
-
-  const keySet = SigningKeySet.fromPublicKeys([ROTATED_IN_KEY_B64, entry.public_key_b64]);
-  if (keySet.size !== 2 || !keySet.has(entry.kid)) {
-    throw new Error(`smoke test failed: key set did not index ${name} under ${entry.kid}`);
-  }
-
-  let verified;
+for (const testCase of [
+  ...vectors.wrong_context.validation_responses,
+  responseVectors.cases.find((c) => c.name === "tampered_body_valid_flipped"),
+]) {
+  let code;
   try {
-    verified = await verifyMachineFileWithKeySet(pem, keySet, keyMaterial, 1_796_083_200);
+    await validateWith(testCase);
   } catch (err) {
-    // An expired fixture still hands its verified contents to the caller.
-    if (err?.kind !== "expired" || !entry.expired) throw err;
-    verified = err.result;
+    code = err?.code;
   }
-  if (verified?.claims?.kid !== entry.kid || verified.machine.attributes.license_id !== entry.license_id) {
-    throw new Error(
-      `smoke test failed: ${name} verified through a key set but reported kid ${verified?.claims?.kid}`,
-    );
-  }
-
-  // ...and a set that predates the rotation must fail distinguishably rather
-  // than reporting the file as forged.
-  const staleSet = SigningKeySet.fromPublicKeys([ROTATED_IN_KEY_B64]);
-  let staleKind;
-  try {
-    await verifyMachineFileWithKeySet(pem, staleSet, keyMaterial, 0);
-  } catch (err) {
-    staleKind = err?.kind;
-  }
-  if (staleKind !== "unknown-key-id") {
-    throw new Error(
-      `smoke test failed: a stale key set reported "${staleKind}", expected "unknown-key-id"`,
-    );
+  if (code !== "RESPONSE_SIGNATURE_INVALID") {
+    throw new Error(`smoke test failed: response vector ${testCase.name} was answered with ${code}`);
   }
 }
 
@@ -331,5 +386,5 @@ client.dispose();
 // Not linted by `pnpm lint` (scoped to src/test — see eslint.config.js);
 // console output is fine here, this is a script, not library code.
 console.log(
-  `smoke: dist/index.js loaded, TamgaClient constructed, constructor validation ran, heartbeat-window helpers resolved, ${fixtureNames.length} server-produced machine files verified, their kids recomputed, ${ED25519_FIXTURES.length} verified through a rotated signing-key set, and ${fingerprintVectors.vectors.length} fingerprint vectors matched OK`,
+  `smoke: dist/index.js loaded, TamgaClient constructed, constructor validation ran, heartbeat-window helpers resolved, ML-DSA-87 (${mlDsa87Implementation()}) licence-file, machine-file, key-set, offline-proof, signed-response and wrong-context vectors checked, and ${fingerprintVectors.vectors.length} fingerprint vectors matched OK`,
 );

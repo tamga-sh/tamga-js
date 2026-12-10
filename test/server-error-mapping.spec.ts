@@ -16,7 +16,7 @@ import {
   SigningKeyMissingError,
   apiErrorFromResponseBody,
 } from "../src/errors.js";
-import { verifyResponseSignature } from "../src/internal/responseSignature.js";
+import { fixedKey } from "./helpers/mlDsa.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -78,7 +78,7 @@ describe("error mapping keys on the code, never on the HTTP status", () => {
 });
 
 describe("SIGNING_KEY_MISSING", () => {
-  const keySet = SigningKeySet.fromPublicKeys(["ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ="]);
+  const keySet = SigningKeySet.fromPublicKeys([fixedKey("server-error-mapping").spkiBase64]);
 
   it.each([false, true])(
     "surfaces as a typed error from a signed validate call, with require=%s, never as a downgrade",
@@ -101,74 +101,21 @@ describe("SIGNING_KEY_MISSING", () => {
   });
 });
 
-describe("no content-coding: the digest is over the bytes on the wire", () => {
+describe("content-coding: the signature travels inside the body", () => {
   const VECTORS = JSON.parse(
-    readFileSync(new URL("./fixtures/security-hardening/response-signature.json", import.meta.url), "utf8"),
-  ) as {
-    public_key_b64: string;
-    cases: Array<{
-      request: { method: string; path: string; body: string | null; headers: Record<string, string> };
-      response: { status: number; body: string; headers: Record<string, string> };
-    }>;
-  };
+    readFileSync(new URL("./fixtures/ml-dsa/response-signature.json", import.meta.url), "utf8"),
+  ) as { public_key_b64: string; cases: Array<{ response: { body: string } }> };
   const valid = VECTORS.cases[0] as (typeof VECTORS.cases)[number];
-  const nonce = (/nonce="([^"]+)"/.exec(valid.request.headers["Tamga-Accept-Signature"] as string) as RegExpExecArray)[1] as string;
   const keySet = SigningKeySet.fromPublicKeys([VECTORS.public_key_b64]);
 
-  it("asks for an identity-coded reply on every signed request", async () => {
+  it.each([
+    ["a signed request", { responseSigning: { keySet } }],
+    ["an unsigned request", {}],
+  ] as const)("leaves Accept-Encoding to the runtime on %s (fetch decodes before the envelope is read)", async (_label, options) => {
     const fetchMock = vi.fn().mockImplementation(async () => new Response(valid.response.body, { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
-    await client({ responseSigning: { keySet } }).validateByKey("K");
-    const [, init] = fetchMock.mock.calls[0] as [URL, RequestInit];
-    expect(new Headers(init.headers).get("Accept-Encoding")).toBe("identity");
-  });
-
-  it("does not touch Accept-Encoding on a request that asks for no signature", async () => {
-    const fetchMock = vi.fn().mockImplementation(async () => new Response(valid.response.body, { status: 200 }));
-    vi.stubGlobal("fetch", fetchMock);
-    await client().validateByKey("K");
+    await client(options).validateByKey("K");
     const [, init] = fetchMock.mock.calls[0] as [URL, RequestInit];
     expect(new Headers(init.headers).has("Accept-Encoding")).toBe(false);
-  });
-
-  it.each(["gzip", "br", "deflate", "zstd"])(
-    "refuses a signed reply that is %s-coded: its wire bytes are not the bytes that were hashed",
-    (coding) => {
-      const headers = new Headers(valid.response.headers);
-      headers.set("Content-Encoding", coding);
-      expect(() =>
-        verifyResponseSignature(
-          {
-            status: 200,
-            headers,
-            bytes: new TextEncoder().encode(valid.response.body),
-            method: "POST",
-            pathname: valid.request.path,
-            nonce,
-            requestBody: new TextEncoder().encode(valid.request.body as string),
-          },
-          { keySet },
-        ),
-      ).toThrow(/content-coded/);
-    },
-  );
-
-  it("accepts an explicit identity coding", () => {
-    const headers = new Headers(valid.response.headers);
-    headers.set("Content-Encoding", "identity");
-    expect(
-      verifyResponseSignature(
-        {
-          status: 200,
-          headers,
-          bytes: new TextEncoder().encode(valid.response.body),
-          method: "POST",
-          pathname: valid.request.path,
-          nonce,
-          requestBody: new TextEncoder().encode(valid.request.body as string),
-        },
-        { keySet },
-      ),
-    ).toBe(true);
   });
 });

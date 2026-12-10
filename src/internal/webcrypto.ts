@@ -1,6 +1,6 @@
 /**
  * Cross-runtime WebCrypto accessor. Not part of the public API — an
- * internal helper shared by `src/crypto/aesGcm.ts` and `src/crypto/rsa.ts`.
+ * internal helper shared by `src/crypto/aesGcm.ts`.
  *
  * `globalThis.crypto` (the Web Crypto API exposed as a global, not via
  * `require("crypto")`/`import "node:crypto"`) is universal across Deno,

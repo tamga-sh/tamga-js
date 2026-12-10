@@ -39,8 +39,8 @@ jobs:
         timeout-minutes: 10
         with:
           # npm Trusted Publishing (OIDC) requires npm CLI >=11.5.1, which
-          # needs Node >=22.14.0 — Node 20's bundled npm is too old.
-          node-version: "22"
+          # needs Node >=22.14.0; 24 is also this package's own floor.
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
 
       - run: corepack enable

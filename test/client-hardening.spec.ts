@@ -291,20 +291,13 @@ describe("B5.5: checkout defaults and the new server codes", () => {
   });
 });
 
-describe("A6: generateOfflineProof returns proof_v2", () => {
+describe("generateOfflineProof returns the v3 proof", () => {
   const machine = { id: "m-1", type: "machines", attributes: {} };
 
-  it("returns proofV2 next to the legacy proof", async () => {
-    mockJsonApiResponse(machine, { meta: { proof: "v1x0.abc", proof_v2: "v2.a.b" } });
-    await expect(client().generateOfflineProof("m-1", { nonce: "n" })).resolves.toMatchObject({
-      proof: "v1x0.abc",
-      proofV2: "v2.a.b",
-    });
-  });
-
-  it("returns proofV2 null from a server that predates it", async () => {
-    mockJsonApiResponse(machine, { meta: { proof: "v1x0.abc" } });
-    const result = await client().generateOfflineProof("m-1");
-    expect(result.proofV2).toBeNull();
+  it("returns meta.proof and no second proof", async () => {
+    mockJsonApiResponse(machine, { meta: { proof: "v3.a.b" } });
+    const result = await client().generateOfflineProof("m-1", { nonce: "n" });
+    expect(result).toMatchObject({ proof: "v3.a.b" });
+    expect(result).not.toHaveProperty("proofV2");
   });
 });

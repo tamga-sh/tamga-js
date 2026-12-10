@@ -1,107 +1,40 @@
 /**
- * Machine offline proof (air-gapped verification).
+ * Machine offline proof (air-gapped verification), format `v3`.
  *
- * Ground-truthed against `tamga-rust`'s `src/proof.rs` (the reference
- * implementation for this SDK family) and the Tamga API protocol
- * specification §7.
+ * Ground-truthed against the Tamga API protocol specification §7.
  *
  * `POST /machines/{id}/actions/generate-offline-proof`, body
- * `{ "meta": { "dataset": {...} } }` (`dataset` defaults to `{}`). Always
- * signs with **RSA-2048 PKCS#1 v1.5 / SHA-256**, regardless of the
- * license's `scheme` — this module does NOT dispatch by scheme, unlike
- * `src/checkout/machineFile.ts`. Response: `meta.proof = "v1x0.<base64
- * signature>"`.
+ * `{ "meta": { "dataset": {...} } }` (`dataset` defaults to `{}`). The response
+ * carries `meta.proof`:
  *
- * ⚠️ Byte-exact serialization gotcha: the signature covers
- * `{"account":{"id":...},"machine":{"id":...,"fingerprint":...},"dataset":<dataset>}`,
- * but the actual wire bytes are alphabetically sorted at every nesting
- * level (`account`, `dataset`, `machine` — NOT the literal source order),
- * because the server serializes via Rust's `serde_json::json!` macro
- * without the `preserve_order` feature enabled. See
- * `src/internal/canonicalJson.ts`'s module doc comment for the full
- * explanation and ground-truth citation. `buildProofPayloadJson` below
- * builds the payload through that canonical serializer specifically so it
- * self-normalizes to the server's actual byte order regardless of the
- * object-literal order written here — do not "simplify" this to a plain
- * `JSON.stringify` call, and do not manually hardcode a field order.
+ * ```text
+ * "v3." + b64url_nopad(payload_json) + "." + b64url_nopad(4627-byte ML-DSA-87 signature)
+ * ```
+ *
+ * The signature is ML-DSA-87 (pure, FIPS 204 context string
+ * `tamga/offline-proof/v3`) over the **ASCII bytes of the middle segment** (the
+ * base64url text, not the decoded JSON), so the verifier checks it before
+ * decoding or parsing anything. The key is the account's ML-DSA-87 key set, the
+ * same one licence files use; the context string is what keeps a licence-file
+ * or machine-file signature from passing as a proof.
+ *
+ * The earlier `v1x0.` (RSA) and `v2.` (Ed25519) proofs no longer exist and are
+ * refused here as an unrecognised prefix.
  */
 
 import { ProofError } from "./errors.js";
-import { findVerifyingKey, type SigningKeySet } from "./checkout/keySet.js";
-import { verifyRsaPkcs1 } from "./crypto/rsa.js";
+import { assertFiniteNumber } from "./checkout/claims.js";
+import { findVerifyingKey, noVerifyingKeyMessage, type SigningKeySet } from "./checkout/keySet.js";
 import { base64Decode } from "./internal/base64.js";
 import { canonicalJsonStringify } from "./internal/canonicalJson.js";
+import { ML_DSA_87_SIGNATURE_LENGTH, SIGNING_CONTEXTS } from "./crypto/mlDsa.js";
 
-const PROOF_PREFIX = "v1x0.";
+/** The prefix of a proof. */
+export const PROOF_V3_PREFIX = "v3.";
 
-/** Builds the byte-exact JSON payload the server signs — see the module doc comment. */
-function buildProofPayloadJson(
-  accountId: string,
-  machineId: string,
-  fingerprint: string,
-  dataset: Record<string, unknown>,
-): string {
-  return canonicalJsonStringify({
-    account: { id: accountId },
-    machine: { id: machineId, fingerprint },
-    dataset,
-  });
-}
-
-/** Splits the `v1x0.` version prefix from the base64 signature. */
-export function parseProofToken(proof: string): { version: string; signature: Uint8Array } {
-  if (!proof.startsWith(PROOF_PREFIX)) {
-    throw ProofError.malformedProof();
-  }
-  const sigB64 = proof.slice(PROOF_PREFIX.length);
-  let signature: Uint8Array;
-  try {
-    signature = base64Decode(sigB64);
-  } catch {
-    throw ProofError.invalidBase64();
-  }
-  return { version: PROOF_PREFIX.slice(0, -1), signature };
-}
-
-/**
- * Verifies a `"v1x0.<base64 signature>"` offline proof (from
- * `TamgaClient.generateOfflineProof`'s returned `proof` string) against the
- * exact `(accountId, machineId, fingerprint, dataset)` tuple it should have
- * been generated for. Always RSA-2048 PKCS#1 v1.5 / SHA-256, regardless of
- * the license's own `scheme`.
- *
- * Works fully offline once `rsaPublicKey` is embedded in the calling
- * application. That is the account's RSA public key in DER, in either
- * encoding `src/crypto/rsa.ts` accepts: the PKCS#1 `RSAPublicKey` blob the
- * API actually publishes, or SubjectPublicKeyInfo. Returns `true`/`false` rather than
- * throwing on a verification failure — a malformed proof string (bad
- * prefix/base64) still throws {@link ProofError}, since that's a caller
- * usage error distinct from "the signature didn't verify."
- *
- * @deprecated The `v1x0` proof binds nothing but account, machine, fingerprint
- * and dataset: no issue time, no license, no product, no suspension state. A
- * proof captured once verifies forever, and it verifies for any license on
- * that machine. Use {@link verifyOfflineProofV2}.
- */
-export async function verifyOfflineProof(
-  proofToken: string,
-  accountId: string,
-  machineId: string,
-  fingerprint: string,
-  dataset: Record<string, unknown>,
-  rsaPublicKey: Uint8Array,
-): Promise<boolean> {
-  const { signature } = parseProofToken(proofToken);
-  const payloadJson = buildProofPayloadJson(accountId, machineId, fingerprint, dataset);
-  return verifyRsaPkcs1(new TextEncoder().encode(payloadJson), signature, rsaPublicKey);
-}
-
-/** The prefix of a v2 proof. */
-export const PROOF_V2_PREFIX = "v2.";
-
-/** The signed payload of a v2 proof. */
-export interface ProofV2Payload {
-  v: 2;
+/** The signed payload of a v3 proof. */
+export interface ProofV3Payload {
+  v: 3;
   iat: number;
   kid: string;
   account: { id: string };
@@ -117,15 +50,16 @@ export interface ProofV2Payload {
   dataset: Record<string, unknown>;
 }
 
-/** What the verifier expects a v2 proof to say. */
-export interface OfflineProofV2Expectations {
+/** What the verifier expects a v3 proof to say. */
+export interface OfflineProofV3Expectations {
   accountId: string;
   machineId: string;
   fingerprint: string;
   /**
    * How old a proof may be, in seconds, or `"unlimited"`. Required on purpose:
    * with no limit a proof captured once is valid forever, so the choice has to
-   * be written down.
+   * be written down. A number must be finite (`RangeError` otherwise); use
+   * `"unlimited"`, not `Infinity`.
    */
   maxAge: number | "unlimited";
   /** The license the proof must be about. */
@@ -139,18 +73,18 @@ export interface OfflineProofV2Expectations {
    * unreplayable.
    */
   dataset?: Record<string, unknown>;
-  /** The trusted clock in Unix **seconds**. Defaults to the system clock. */
+  /** The trusted clock in Unix **seconds**, finite. Defaults to the system clock. */
   now?: number;
 }
 
-/** The result of a successful {@link verifyOfflineProofV2}. */
-export interface VerifiedProofV2 {
-  payload: ProofV2Payload;
+/** The result of a successful {@link verifyOfflineProofV3}. */
+export interface VerifiedProofV3 {
+  payload: ProofV3Payload;
   /** The signed payload text, exactly as signed. */
   raw: string;
 }
 
-const PROOF_V2_CLOCK_TOLERANCE_SECONDS = 60;
+const PROOF_CLOCK_TOLERANCE_SECONDS = 60;
 
 const B64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
 
@@ -168,11 +102,11 @@ function decodeBase64Url(segment: string): Uint8Array {
 }
 
 /**
- * Verifies an offline proof v2 (`"v2.<payload>.<signature>"`) fully offline.
+ * Verifies an offline proof v3 (`"v3.<payload>.<signature>"`) fully offline.
  *
  * Steps, in order: format; signature over the ASCII bytes of the payload
  * segment with a key from `keySet` (**before** anything is decoded); decode and
- * parse; `v == 2`; account, machine and fingerprint equal the expectations;
+ * parse; `v == 3`; account, machine and fingerprint equal the expectations;
  * license and product when given; a suspended license; `iat` more than 60 s in
  * the future; `iat` older than `maxAge`; the dataset when given.
  *
@@ -181,24 +115,32 @@ function decodeBase64Url(segment: string): Uint8Array {
  * {@link import("./client.js").TamgaClient.getSigningKeySet}.
  *
  * @throws {ProofError} with `kind` / `code` naming the failed check.
+ * @throws {RangeError} when `now` or a numeric `maxAge` is not a finite number
+ *   (`NaN` or `Infinity` would switch the age check off).
  */
-export function verifyOfflineProofV2(
+export function verifyOfflineProofV3(
   proof: string,
   keySet: SigningKeySet,
-  expected: OfflineProofV2Expectations,
-): VerifiedProofV2 {
-  if (!proof.startsWith(PROOF_V2_PREFIX)) {
-    throw ProofError.malformedProofV2("missing v2. prefix");
+  expected: OfflineProofV3Expectations,
+): VerifiedProofV3 {
+  if (expected.now !== undefined) assertFiniteNumber(expected.now, "now");
+  if (expected.maxAge !== "unlimited") assertFiniteNumber(expected.maxAge, "maxAge");
+  if (!proof.startsWith(PROOF_V3_PREFIX)) {
+    throw ProofError.malformedProof("missing v3. prefix");
   }
-  const segments = proof.slice(PROOF_V2_PREFIX.length).split(".");
+  const segments = proof.slice(PROOF_V3_PREFIX.length).split(".");
   if (segments.length !== 2 || segments[0] === "" || segments[1] === "") {
-    throw ProofError.malformedProofV2("expected v2.<payload>.<signature>");
+    throw ProofError.malformedProof("expected v3.<payload>.<signature>");
   }
   const [payloadSegment, signatureSegment] = segments as [string, string];
 
   const signature = decodeBase64Url(signatureSegment);
-  if (findVerifyingKey(keySet, new TextEncoder().encode(payloadSegment), signature) === undefined) {
-    throw ProofError.signatureInvalid();
+  if (signature.length !== ML_DSA_87_SIGNATURE_LENGTH) {
+    throw ProofError.malformedProof(`the signature must be exactly ${ML_DSA_87_SIGNATURE_LENGTH} bytes`);
+  }
+  const signedBytes = new TextEncoder().encode(payloadSegment);
+  if (findVerifyingKey(keySet, signedBytes, signature, SIGNING_CONTEXTS.offlineProof) === undefined) {
+    throw ProofError.signatureInvalid(noVerifyingKeyMessage(keySet));
   }
 
   const raw = new TextDecoder().decode(decodeBase64Url(payloadSegment));
@@ -208,7 +150,7 @@ export function verifyOfflineProofV2(
   } catch {
     throw ProofError.invalidPayload("not valid JSON");
   }
-  const payload = readProofV2Payload(parsed);
+  const payload = readProofPayload(parsed);
 
   if (payload.account.id !== expected.accountId) {
     throw ProofError.mismatch("account");
@@ -230,7 +172,7 @@ export function verifyOfflineProofV2(
   }
 
   const now = expected.now ?? Math.floor(Date.now() / 1000);
-  if (payload.iat > now + PROOF_V2_CLOCK_TOLERANCE_SECONDS) {
+  if (payload.iat > now + PROOF_CLOCK_TOLERANCE_SECONDS) {
     throw ProofError.notYetValid(payload.iat);
   }
   if (expected.maxAge !== "unlimited" && now - payload.iat > expected.maxAge) {
@@ -258,9 +200,9 @@ function stringField(source: Record<string, unknown>, field: string): string {
 }
 
 /** Shapes a decoded proof payload, rejecting anything the verifier would have to guess at. */
-function readProofV2Payload(parsed: unknown): ProofV2Payload {
+function readProofPayload(parsed: unknown): ProofV3Payload {
   if (!isObject(parsed)) throw ProofError.invalidPayload("not an object");
-  if (parsed.v !== 2) throw ProofError.invalidPayload("unsupported proof version");
+  if (parsed.v !== 3) throw ProofError.invalidPayload("unsupported proof version");
   const { iat, account, license, machine, dataset } = parsed;
   if (typeof iat !== "number" || !Number.isFinite(iat)) {
     throw ProofError.invalidPayload("'iat' is not a number");
@@ -276,7 +218,7 @@ function readProofV2Payload(parsed: unknown): ProofV2Payload {
     throw ProofError.invalidPayload("'license.expiry' is not a string or null");
   }
   return {
-    v: 2,
+    v: 3,
     iat,
     kid: stringField(parsed, "kid"),
     account: { id: stringField(account, "id") },

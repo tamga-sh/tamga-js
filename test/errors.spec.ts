@@ -70,12 +70,12 @@ describe("parseApiErrors", () => {
           status: 422,
           code: "SIGNING_KEY_MISSING",
           title: "Unprocessable Entity",
-          detail: "the account has no Ed25519 signing key",
+          detail: "the account has no ML-DSA-87 signing key",
         },
       ],
     });
     expect(errors).toEqual([
-      { status: 422, code: "SIGNING_KEY_MISSING", detail: "the account has no Ed25519 signing key" },
+      { status: 422, code: "SIGNING_KEY_MISSING", detail: "the account has no ML-DSA-87 signing key" },
     ]);
   });
 

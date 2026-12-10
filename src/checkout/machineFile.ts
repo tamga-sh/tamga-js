@@ -1,30 +1,18 @@
 /**
  * `MACHINE FILE` offline machine file parse/verify/decrypt pipeline.
  *
- * Ground-truthed against `tamga-rust`'s `src/checkout/machine_file.rs` (the
- * reference implementation for this SDK family) and the Tamga API protocol
- * specification §6.
+ * Ground-truthed against the Tamga API protocol specification §6.
  *
  * Same inner `{enc, sig, alg}` JSON structure as license files, but wrapped
  * in `-----BEGIN MACHINE FILE-----`/`-----END MACHINE FILE-----` markers,
  * with these machine-specific differences from `licenseFile.ts`:
  *
- * - Signing scheme is taken from the **license's** `scheme` field, NOT
- *   hardcoded Ed25519. The verify dispatcher branches by `LicenseScheme`.
- * - ⚠️ `RSA_2048_JWT_RS256` is explicitly rejected server-side for machine
- *   files (`422 SCHEME_NOT_SUPPORTED`). The dispatcher throws a clear
- *   "unsupported scheme" error for it — up front, before any parsing —
- *   never falling through to another verify function, which would silently
- *   mis-verify.
- * - Algorithm selection is driven by the caller-supplied `scheme`
- *   parameter, never by parsing the file's self-declared `alg` string: both
- *   `RSA_2048_PKCS1_SIGN` and `RSA_2048_JWT_RS256` map to the same
- *   `"rsa-sha256"` `alg` suffix server-side, so a self-declared string can't
- *   disambiguate those two schemes — trusting untrusted input to select a
- *   crypto primitive is an algorithm-confusion risk regardless of that
- *   collision. The file's declared suffix is still cross-checked against
- *   what `scheme` implies, so a file/scheme mismatch fails clearly instead
- *   of attempting a verification that can't succeed.
+ * - There is one signing algorithm — ML-DSA-87 with the account's key — and
+ *   no per-licence `scheme` to choose between. Machine and licence files are
+ *   signed with the same key and carry the same `kid`, but under different
+ *   FIPS 204 context strings: a machine file verifies only with
+ *   `tamga/machine-file/v1`, so it cannot pass as a licence file (or the
+ *   reverse) even over identical bytes.
  * - Encryption key (when encrypted) is HKDF-SHA256 (`src/crypto/hkdf.ts`), as
  *   it is for license files — but with different parameters, and the two must
  *   not be conflated. A machine file binds `salt =
@@ -36,28 +24,15 @@
  * - `ttl` is validated server-side (`>0`, `<=31536000` / 365 days) — see
  *   {@link checkTtl} for the client-side pre-check mirroring that range.
  *
- * ## `alg` is three segments, and the last one is mandatory
+ * ## `alg` is exactly one of two strings
  *
- * `machine_file_alg_str` builds `"{encoding}+{signing suffix}+v2"`:
- *
- * | segment | values |
- * | --- | --- |
- * | encoding | `base64` · `aes-256-gcm` |
- * | signing suffix | `ed25519` · `ecdsa-p256` · `rsa-sha256` · `rsa-pss-sha256` |
- *
- * So a default plain file is `base64+ed25519+v2` and an encrypted one is
- * `aes-256-gcm+ed25519+v2`. Both the encoding prefix and two of the signing
- * suffixes contain hyphens, so the segments are cut at the **first** and
- * **last** `+`, never at a fixed index and never by comparing the whole
- * remainder after one split.
- *
- * A file whose `alg` lacks `+v2` is **rejected**, with no fallback. A v1 file
- * carried no `meta.exp` inside the signed payload and derived its AES key by
- * zero-padding the license key instead of through HKDF; accepting one
- * reinstates both weaknesses. The check is exact, not a substring test —
- * `base64+ed25519+v3` and `base64+ed25519+v2junk` are refused too. Note `alg`
- * is not covered by the signature, so this gate has to hold on its own rather
- * than riding on signature validity.
+ * `base64+ml-dsa-87` (plain) or `aes-256-gcm+ml-dsa-87` (encrypted). The
+ * comparison is exact and there is no fallback: a file whose `alg` names an
+ * older algorithm (`ed25519`, `rsa-*`, `ecdsa-*`, or a `+v2` suffix) was issued
+ * by an older server and is refused, never verified under a code path that
+ * pins ML-DSA-87. `alg` is not covered by the
+ * signature, so this gate has to hold on its own rather than riding on
+ * signature validity.
  *
  * ## An encrypted `enc` is two base64 strings, not one
  *
@@ -94,9 +69,7 @@
  */
 
 import { CheckoutError } from "../errors.js";
-import { verifyEd25519 } from "../crypto/ed25519.js";
-import { verifyRsaPkcs1, verifyRsaPss } from "../crypto/rsa.js";
-import { verifyEcdsaP256 } from "../crypto/ecdsa.js";
+import { SIGNING_CONTEXTS, verifyMlDsa87 } from "../crypto/mlDsa.js";
 import { deriveHkdfKey, MACHINE_FILE_KEY_SALT } from "../crypto/hkdf.js";
 import { decryptAesGcm } from "../crypto/aesGcm.js";
 import { base64Decode } from "../internal/base64.js";
@@ -110,28 +83,20 @@ import {
 } from "./claims.js";
 
 export type { MachineVerifyOptions } from "./claims.js";
-import { findVerifyingKey, labelKeySetFailure, probeKeyIdClaim, type SigningKeySet } from "./keySet.js";
-import type { LicenseFileClaims } from "./licenseFile.js";
+import { findVerifyingKey, noVerifyingKeyMessage, requireKeyIdClaim, type SigningKeySet } from "./keySet.js";
+import { ALG_ENCRYPTED, ALG_PLAIN, type LicenseFileClaims } from "./licenseFile.js";
 import type { Machine } from "../models/machine.js";
-import type { LicenseScheme } from "../models/policy.js";
 
 const PEM_HEADER = "-----BEGIN MACHINE FILE-----";
 const PEM_FOOTER = "-----END MACHINE FILE-----";
 const NONCE_LENGTH = 12;
 const TAG_LENGTH = 16;
 
-/**
- * The mandatory trailing segment of a machine file's `alg`. Its absence marks
- * a v1 file, which is refused — see the module doc comment.
- */
-const FORMAT_VERSION_MARKER = "v2";
-
 /** Separator between an encrypted `enc`'s two independently-base64'd halves. */
 const ENC_PART_SEPARATOR = ".";
 
-/** The two encoding prefixes `machine_file_alg_str` can emit. */
-const ENCODING_PREFIX_PLAIN = "base64";
-const ENCODING_PREFIX_ENCRYPTED = "aes-256-gcm";
+/** Whether a machine file's payload is AES-256-GCM sealed or plain base64. */
+type MachineFileEncoding = "plain" | "encrypted";
 
 /** Maximum `ttl` seconds the server accepts (365 days) — see {@link checkTtl}. */
 export const MAX_TTL_SECS = 365 * 24 * 3600;
@@ -169,12 +134,9 @@ export interface MachineFile {
   /** The PEM-wrapped `.mach` certificate string — pass to {@link verifyAndDecryptMachineFile}. */
   certificate: string;
   /**
-   * `"{base64|aes-256-gcm}+{ed25519|rsa-sha256|rsa-pss-sha256|ecdsa-p256}+v2"`.
+   * `"base64+ml-dsa-87"` or `"aes-256-gcm+ml-dsa-87"`.
    *
-   * Same string the certificate carries in its own `alg` field — the server
-   * formats both from `machine_file_alg_str`, after a period when the two were
-   * built independently and the certificate advertised `v1` while the response
-   * beside it advertised `v2`.
+   * The same string the certificate carries in its own `alg` field.
    */
   algorithm: string;
   /** Always `[]` — same caveat as license files. */
@@ -188,63 +150,13 @@ export interface MachineFile {
 }
 
 /**
- * Maps a {@link LicenseScheme} to its `alg` suffix, per the Tamga API's
- * `scheme_to_alg_suffix`. Note both `RSA_2048_PKCS1_SIGN` and
- * `RSA_2048_JWT_RS256` map to the same `"rsa-sha256"` suffix server-side —
- * exactly why {@link verifyAndDecryptMachineFile} always dispatches on the
- * caller-supplied `scheme`, never on this string alone.
+ * The `alg` gate: exactly two strings are legal, and anything else — including
+ * every pre-0.6.0 `alg` — is refused before a key or signature is touched.
  */
-function schemeAlgSuffix(scheme: LicenseScheme): string {
-  switch (scheme) {
-    case "ED25519_SIGN":
-      return "ed25519";
-    case "RSA_2048_PKCS1_SIGN":
-    case "RSA_2048_JWT_RS256":
-      return "rsa-sha256";
-    case "RSA_2048_PKCS1_PSS_SIGN":
-      return "rsa-pss-sha256";
-    case "ECDSA_P256_SIGN":
-      return "ecdsa-p256";
-  }
-}
-
-/** The encoding half of a machine file's `alg`, once validated. */
-type MachineFileEncoding = typeof ENCODING_PREFIX_PLAIN | typeof ENCODING_PREFIX_ENCRYPTED;
-
-/**
- * Splits `alg` into its encoding prefix and signing suffix, enforcing the
- * mandatory `+v2` marker.
- *
- * Cut at the **first** and **last** `+`: `aes-256-gcm` and `rsa-pss-sha256`
- * both contain hyphens but neither contains a `+`, so the outer two separators
- * are unambiguous while a fixed index or a single `split_once` is not. The
- * middle segment is the signing suffix; it is returned for the caller to
- * cross-check against the scheme it was given, never to select a primitive.
- *
- * The version marker is compared for equality, not containment: a substring
- * test would also accept `base64+ed25519+v3` and `base64+ed25519+v2junk`.
- */
-function parseMachineFileAlg(alg: string): { encoding: MachineFileEncoding; suffix: string } {
-  const firstPlus = alg.indexOf("+");
-  const lastPlus = alg.lastIndexOf("+");
-  // Fewer than three segments — a v1 `"{encoding}+{suffix}"` string, or junk.
-  if (firstPlus < 0 || lastPlus === firstPlus) {
-    throw CheckoutError.unsupportedAlgorithm(alg);
-  }
-  if (alg.slice(lastPlus + 1) !== FORMAT_VERSION_MARKER) {
-    throw CheckoutError.unsupportedAlgorithm(alg);
-  }
-
-  const encoding = alg.slice(0, firstPlus);
-  if (encoding !== ENCODING_PREFIX_PLAIN && encoding !== ENCODING_PREFIX_ENCRYPTED) {
-    throw CheckoutError.unsupportedAlgorithm(alg);
-  }
-
-  const suffix = alg.slice(firstPlus + 1, lastPlus);
-  if (suffix.length === 0) {
-    throw CheckoutError.unsupportedAlgorithm(alg);
-  }
-  return { encoding, suffix };
+function parseMachineFileAlg(alg: string): MachineFileEncoding {
+  if (alg === ALG_PLAIN) return "plain";
+  if (alg === ALG_ENCRYPTED) return "encrypted";
+  throw CheckoutError.unsupportedAlgorithm(alg);
 }
 
 /**
@@ -328,21 +240,11 @@ export function parseMachineFile(pem: string): ParsedMachineFile {
  * milliseconds, which no other response in this SDK reports truthfully. See
  * {@link import("../models/machine.js").MachineAttributes.next_heartbeat_at}.
  *
- * `scheme` **must** come from the license's own `scheme` field (via
- * whatever license resource governs this machine) — never from parsing the
- * file's `alg` string, which cannot safely disambiguate `RSA_2048_PKCS1_SIGN`
- * from `RSA_2048_JWT_RS256`. If the license has no `scheme` set, pass
- * `"ED25519_SIGN"` — the server's own default when generating a machine
- * file for an unset scheme.
- *
- * `publicKey` is the account's public key for `scheme`: 32 raw bytes for
- * Ed25519, a 65-byte uncompressed P-256 point for ECDSA, or — for either RSA
- * variant — the RSA public key in DER, in **either** the PKCS#1
- * `RSAPublicKey` encoding the server publishes or SPKI. See
- * `src/crypto/rsa.ts`.
+ * `publicKey` is the account's ML-DSA-87 public key as SubjectPublicKeyInfo
+ * DER — the 2614 bytes of the base64 `mlDsa87PublicKey` the API publishes.
  *
  * `licenseKey`/`fingerprint` are required only for an encrypted
- * (`aes-256-gcm+...`) file — both are needed to re-derive the HKDF key
+ * (`aes-256-gcm+ml-dsa-87`) file — both are needed to re-derive the HKDF key
  * (see `src/crypto/hkdf.ts`). Decrypting a machine file requires BOTH the
  * license key and the target machine's fingerprint — unlike license-file
  * decryption, which needs only the license key.
@@ -357,14 +259,12 @@ export function parseMachineFile(pem: string): ParsedMachineFile {
  */
 export async function verifyAndDecryptMachineFile(
   pem: string,
-  scheme: LicenseScheme,
   publicKey: Uint8Array,
   keyMaterial?: MachineKeyMaterial,
   now?: number,
   options: MachineVerifyOptions = {},
 ): Promise<Machine> {
-  return (await verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial, now, options))
-    .machine;
+  return (await verifyMachineFileWithClaims(pem, publicKey, keyMaterial, now, options)).machine;
 }
 
 /**
@@ -413,28 +313,15 @@ export interface VerifiedMachineFile {
  */
 export async function verifyMachineFileWithClaims(
   pem: string,
-  scheme: LicenseScheme,
   publicKey: Uint8Array,
   keyMaterial?: MachineKeyMaterial,
   now?: number,
   options: MachineVerifyOptions = {},
 ): Promise<VerifiedMachineFile> {
-  // ⚠️ Reject up front — before any parsing — rather than let a JWT-scheme
-  // signature attempt fail confusingly downstream.
-  if (scheme === "RSA_2048_JWT_RS256") {
-    throw CheckoutError.schemeNotSupported();
-  }
-
   const cert = parseMachineFile(pem);
 
-  // Throws for a missing/incorrect `+v2` marker or an unknown encoding prefix.
-  const { encoding, suffix } = parseMachineFileAlg(cert.alg);
-  const expectedSuffix = schemeAlgSuffix(scheme);
-  if (suffix !== expectedSuffix) {
-    throw CheckoutError.unsupportedAlgorithm(
-      `file declares alg suffix "${suffix}", expected "${expectedSuffix}" for the supplied scheme`,
-    );
-  }
+  // Throws for any `alg` but the two ML-DSA-87 strings.
+  const encoding = parseMachineFileAlg(cert.alg);
 
   // ⚠️ Same gotcha as license files: signature covers `enc`'s ASCII/UTF-8
   // STRING bytes, never its decoded bytes. This runs before `enc` is split or
@@ -447,8 +334,7 @@ export async function verifyMachineFileWithClaims(
   }
   const encStringBytes = new TextEncoder().encode(cert.enc);
 
-  const verified = await verifySignatureForScheme(scheme, encStringBytes, sigBytes, publicKey);
-  if (!verified) {
+  if (!verifyMlDsa87(encStringBytes, sigBytes, publicKey, SIGNING_CONTEXTS.machineFile)) {
     throw CheckoutError.cryptoFailure("signature verification failed", "signature");
   }
 
@@ -462,36 +348,18 @@ function assertEncryptionRequirement(
   encoding: MachineFileEncoding,
   options: MachineVerifyOptions,
 ): void {
-  if (options.requireEncrypted === true && encoding === ENCODING_PREFIX_PLAIN) {
+  if (options.requireEncrypted === true && encoding === "plain") {
     throw CheckoutError.encryptionRequired();
   }
 }
 
 /**
- * As {@link verifyMachineFileWithClaims}, selecting the public key by the
- * file's own `kid` claim from a set of keys the caller already trusts.
- *
- * Same rotation defect and the same two distinct outcomes as
- * {@link import("./licenseFile.js").verifyLicenseFileWithKeySet}: no held key
- * verifies and the `kid` is unknown → {@link import("../errors.js").SigningKeyError}
- * (a stale key set); no held key verifies and the `kid` is held →
- * {@link import("../errors.js").CheckoutError} `"crypto"`/`reason: "signature"`
- * (a forgery).
- *
- * ⚠️ **Ed25519-signed machine files only, and that is a server-side limit
- * rather than a shortcut here.** There is no `scheme` parameter because a key
- * set cannot serve the other three schemes: the only keys the account publishes
- * are Ed25519 — rotation mints Ed25519 keys and writes a literal `"ed25519"`,
- * and the account's RSA and ECDSA signing keys are neither published nor
- * rotated at all. A {@link import("./keySet.js").SigningKeySet} accordingly
- * holds 32-byte Ed25519 keys and nothing else, so there is no key in it that
- * could verify an RSA or ECDSA signature whatever its `kid` names.
- *
- * A file whose `alg` names any other signing suffix is refused as a
- * `CheckoutError` of kind `"unsupported-algorithm"` — fail-closed, and refused
- * on the `alg` gate before a key is ever selected. Verify those with
- * {@link verifyAndDecryptMachineFile} and the license's own `scheme`, and
- * accept that a rotation is not a distinguishable outcome for them.
+ * As {@link verifyMachineFileWithClaims}, against every key in a set the
+ * caller already trusts — see
+ * {@link import("./licenseFile.js").verifyLicenseFileWithKeySet}. When no key
+ * verifies, the file is refused with {@link import("../errors.js").CheckoutError}
+ * `"crypto"`/`reason: "signature"` listing the set's kids; the unverified
+ * payload is never opened.
  *
  * `keyMaterial` is required only for an encrypted file, and `meta.exp` is
  * enforced, both exactly as in {@link verifyMachineFileWithClaims}. Every held
@@ -508,18 +376,8 @@ export async function verifyMachineFileWithKeySet(
 ): Promise<VerifiedMachineFile> {
   const cert = parseMachineFile(pem);
 
-  // Throws for a missing/incorrect `+v2` marker or an unknown encoding prefix.
-  const { encoding, suffix } = parseMachineFileAlg(cert.alg);
-
-  // Not a cross-check against a caller-supplied scheme, as in
-  // `verifyMachineFileWithClaims`, but a hard restriction: the key set holds
-  // Ed25519 keys, and nothing else can be tried against the signature.
-  const expectedSuffix = schemeAlgSuffix("ED25519_SIGN");
-  if (suffix !== expectedSuffix) {
-    throw CheckoutError.unsupportedAlgorithm(
-      `file declares alg suffix "${suffix}"; a signing key set can only verify "${expectedSuffix}" machine files`,
-    );
-  }
+  // Throws for any `alg` but the two ML-DSA-87 strings.
+  const encoding = parseMachineFileAlg(cert.alg);
 
   let sigBytes: Uint8Array;
   try {
@@ -531,16 +389,13 @@ export async function verifyMachineFileWithKeySet(
   // ⚠️ Every held key against `enc`'s STRING bytes, before either half of
   // the payload is decoded — the same order as `verifyMachineFileWithClaims`.
   const encStringBytes = new TextEncoder().encode(cert.enc);
-  if (findVerifyingKey(keySet, encStringBytes, sigBytes) === undefined) {
-    // No held key signed this: opened only so the `kid` can label it.
-    throw await labelKeySetFailure(keySet, () =>
-      decodeMachineFilePlaintext(cert, encoding, keyMaterial),
-    );
+  if (findVerifyingKey(keySet, encStringBytes, sigBytes, SIGNING_CONTEXTS.machineFile) === undefined) {
+    throw CheckoutError.cryptoFailure(noVerifyingKeyMessage(keySet), "signature");
   }
 
   assertEncryptionRequirement(encoding, options);
   const plaintext = await decodeMachineFilePlaintext(cert, encoding, keyMaterial);
-  probeKeyIdClaim(plaintext);
+  requireKeyIdClaim(plaintext);
   return finishMachineFile(plaintext, keyMaterial, now, options);
 }
 
@@ -558,7 +413,7 @@ async function decodeMachineFilePlaintext(
   encoding: MachineFileEncoding,
   keyMaterial: MachineKeyMaterial | undefined,
 ): Promise<Uint8Array> {
-  if (encoding === ENCODING_PREFIX_PLAIN) {
+  if (encoding === "plain") {
     try {
       return base64Decode(cert.enc);
     } catch {
@@ -633,33 +488,4 @@ function finishMachineFile(
   }
   checkPolicy(policyId, options.expectedPolicyIds);
   return result;
-}
-
-/**
- * Dispatches signature verification to the crypto primitive matching
- * `scheme`. `RSA_2048_JWT_RS256` is provably unreachable here given the
- * early-return guard in {@link verifyAndDecryptMachineFile}, but is handled
- * with a typed error rather than an assertion — a future refactor that
- * moves or removes that guard must still fail safe on attacker-controlled
- * input, not silently fall through to a different verify function.
- */
-async function verifySignatureForScheme(
-  scheme: LicenseScheme,
-  message: Uint8Array,
-  signature: Uint8Array,
-  publicKey: Uint8Array,
-): Promise<boolean> {
-  switch (scheme) {
-    case "ED25519_SIGN":
-      if (publicKey.length !== 32) throw CheckoutError.cryptoFailure("invalid public key");
-      return verifyEd25519(message, signature, publicKey);
-    case "RSA_2048_PKCS1_SIGN":
-      return verifyRsaPkcs1(message, signature, publicKey);
-    case "RSA_2048_PKCS1_PSS_SIGN":
-      return verifyRsaPss(message, signature, publicKey);
-    case "ECDSA_P256_SIGN":
-      return verifyEcdsaP256(message, signature, publicKey);
-    case "RSA_2048_JWT_RS256":
-      throw CheckoutError.schemeNotSupported();
-  }
 }

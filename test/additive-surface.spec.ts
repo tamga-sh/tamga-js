@@ -24,7 +24,6 @@ import { verifyAndDecryptMachineFile, verifyMachineFileWithClaims } from "../src
 import type { VerifiedMachineFile } from "../src/checkout/machineFile.js";
 import type { License } from "../src/models/license.js";
 import type { Machine } from "../src/models/machine.js";
-import type { LicenseScheme } from "../src/models/policy.js";
 import type { RequestOptions } from "../src/transport.js";
 import { canonicalFingerprintString, computeFingerprint } from "../src/fingerprint.js";
 import {
@@ -34,7 +33,7 @@ import {
   SigningKeyError,
   TamgaError,
 } from "../src/errors.js";
-import { verifyOfflineProof } from "../src/proof.js";
+import { verifyOfflineProofV3 } from "../src/proof.js";
 
 /** `activateMachine` exactly as it was declared before this change. */
 type PreviousActivateMachine = (
@@ -133,29 +132,30 @@ describe("the changed declarations remain backward compatible", () => {
  */
 type PreviousVerifyAndDecryptLicenseFile = (
   pem: string,
-  ed25519PublicKey: Uint8Array,
+  publicKey: Uint8Array,
   licenseKey?: string,
   now?: number,
 ) => Promise<License>;
 
 type PreviousVerifyLicenseFileWithClaims = (
   pem: string,
-  ed25519PublicKey: Uint8Array,
+  publicKey: Uint8Array,
   licenseKey?: string,
   now?: number,
 ) => Promise<VerifiedLicenseFile>;
 
-type PreviousVerifyAndDecryptMachineFile = (
+// The machine-file entry points lost their `scheme` parameter when the one
+// remaining scheme made it meaningless (ML-DSA-87 migration); their current shape
+// is what is declared here.
+type CurrentVerifyAndDecryptMachineFile = (
   pem: string,
-  scheme: LicenseScheme,
   publicKey: Uint8Array,
   keyMaterial?: { licenseKey: string; fingerprint: string },
   now?: number,
 ) => Promise<Machine>;
 
-type PreviousVerifyMachineFileWithClaims = (
+type CurrentVerifyMachineFileWithClaims = (
   pem: string,
-  scheme: LicenseScheme,
   publicKey: Uint8Array,
   keyMaterial?: { licenseKey: string; fingerprint: string },
   now?: number,
@@ -165,8 +165,8 @@ describe("the offline verification surface only grew", () => {
   it("every single-key entry point still satisfies its previous signature", () => {
     const a: PreviousVerifyAndDecryptLicenseFile = verifyAndDecryptLicenseFile;
     const b: PreviousVerifyLicenseFileWithClaims = verifyLicenseFileWithClaims;
-    const c: PreviousVerifyAndDecryptMachineFile = verifyAndDecryptMachineFile;
-    const d: PreviousVerifyMachineFileWithClaims = verifyMachineFileWithClaims;
+    const c: CurrentVerifyAndDecryptMachineFile = verifyAndDecryptMachineFile;
+    const d: CurrentVerifyMachineFileWithClaims = verifyMachineFileWithClaims;
 
     for (const fn of [a, b, c, d]) expect(typeof fn).toBe("function");
   });
@@ -248,7 +248,6 @@ describe("the fingerprint surface only grew", () => {
         case "unsupported-algorithm":
         case "license-key-missing":
         case "fingerprint-missing":
-        case "scheme-not-supported":
         case "ttl-out-of-range":
         case "expired":
         case "crypto":
@@ -279,6 +278,6 @@ describe("the fingerprint surface only grew", () => {
     expect(typeof computeFingerprint).toBe("function");
     expect(typeof canonicalFingerprintString).toBe("function");
     // ...and the offline primitives a caller already had are untouched.
-    expect(typeof verifyOfflineProof).toBe("function");
+    expect(typeof verifyOfflineProofV3).toBe("function");
   });
 });

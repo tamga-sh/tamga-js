@@ -345,11 +345,8 @@ function buildHeaders(
   if (config.otp !== undefined) headers.set("Tamga-OTP", config.otp);
   if (contentType !== undefined) headers.set("Content-Type", contentType);
   if (nonce !== undefined) {
+    // The signature travels inside the body, so transport compression is fine.
     headers.set("Tamga-Accept-Signature", acceptSignatureHeader(nonce));
-    // The digest is over the exact bytes the server sent, so ask for no
-    // content-coding. (A browser ignores this forbidden header; a coded reply is
-    // then refused by the verifier.)
-    headers.set("Accept-Encoding", "identity");
   }
   return headers;
 }
@@ -491,21 +488,17 @@ async function doFetch(
   init: RequestInit,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxRetries = DEFAULT_MAX_RETRIES,
-): Promise<{ response: Response; text: string; bytes: Uint8Array }> {
+): Promise<{ response: Response; text: string }> {
   const retryable = isRetryable(init.method ?? "GET", url.pathname);
 
   for (let attempt = 0; ; attempt++) {
     let response: Response;
     let text: string;
-    let bytes: Uint8Array;
     const deadline = startDeadline(timeoutMs);
     try {
       response = await fetch(url, deadline.signal ? { ...init, signal: deadline.signal } : init);
       // Still inside the deadline: `fetch` above resolved on headers alone.
-      // Bytes first: a content digest is over the raw body, and decoding to a
-      // string and re-encoding is not an identity for invalid UTF-8.
-      bytes = new Uint8Array(await response.arrayBuffer());
-      text = new TextDecoder().decode(bytes);
+      text = new TextDecoder().decode(new Uint8Array(await response.arrayBuffer()));
     } catch (error) {
       throw new TamgaNetworkError(
         deadline.expired
@@ -518,7 +511,7 @@ async function doFetch(
     }
 
     if (response.status !== 429 || !retryable || attempt >= maxRetries) {
-      return { response, text, bytes };
+      return { response, text };
     }
 
     const delay = retryDelayMs(attempt, parseRetryAfter(response));
@@ -678,9 +671,11 @@ async function responseNonce(
 }
 
 /**
- * Verifies a successful response's signature when this call asked for one.
- * Error responses are not signed and are never verified: they throw as API
- * errors, which cannot carry a forged "valid" verdict.
+ * Verifies a successful response's signature when this call asked for one and
+ * returns the body text to decode: the signed envelope's inner body once it has
+ * verified, otherwise the body as received. Error responses are not signed and
+ * are never verified: they throw as API errors, which cannot carry a forged
+ * "valid" verdict.
  */
 function verifySignedResponse(
   config: TransportConfig,
@@ -688,15 +683,14 @@ function verifySignedResponse(
   url: URL,
   nonce: string | undefined,
   response: Response,
-  bytes: Uint8Array,
+  text: string,
   requestBody: string | undefined,
-): void {
-  if (nonce === undefined || config.responseSigning === undefined || !response.ok) return;
-  verifyResponseSignature(
+): string {
+  if (nonce === undefined || config.responseSigning === undefined || !response.ok) return text;
+  const inner = verifyResponseSignature(
     {
       status: response.status,
-      headers: response.headers,
-      bytes,
+      text,
       method: opts.method,
       pathname: url.pathname,
       nonce,
@@ -704,6 +698,7 @@ function verifySignedResponse(
     },
     config.responseSigning,
   );
+  return inner ?? text;
 }
 
 /**
@@ -748,10 +743,10 @@ export async function sendJsonApiWithMeta<T, M>(
   // Serialised once: these exact bytes are hashed for the signature check and
   // sent. Nothing here compresses or re-encodes them afterwards.
   const init = buildInit(opts.method, headers, opts.body);
-  const { response, text, bytes } = await doFetch(url, init, config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const { response, text } = await doFetch(url, init, config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const responseInfo = extractResponseInfo(response.headers);
-  verifySignedResponse(config, opts, url, nonce, response, bytes, init.body as string | undefined);
-  const body = parseJsonText(text);
+  const verified = verifySignedResponse(config, opts, url, nonce, response, text, init.body as string | undefined);
+  const body = parseJsonText(verified);
   if (!response.ok) {
     throw apiErrorFromResponseBody(response.status, body);
   }
@@ -822,14 +817,14 @@ export async function sendFlat<T>(
   const url = buildUrl(config, opts.path, opts.query);
   const nonce = await responseNonce(config, opts);
   const headers = buildHeaders(config, undefined, nonce);
-  const { response, text, bytes } = await doFetch(
+  const { response, text } = await doFetch(
     url,
     { method: opts.method, headers },
     config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
   );
   const responseInfo = extractResponseInfo(response.headers);
-  verifySignedResponse(config, opts, url, nonce, response, bytes, undefined);
-  const body = parseJsonText(text);
+  const verified = verifySignedResponse(config, opts, url, nonce, response, text, undefined);
+  const body = parseJsonText(verified);
   if (!response.ok) {
     throw apiErrorFromResponseBody(response.status, body);
   }

@@ -8,13 +8,13 @@
  *   3. A product-pinned client.
  *   4. responseSigning with require: true.
  *   5. Entitlement gating only through the signed `entitlements` list.
- *   6. Offline proofs v2 with a verifier nonce in `dataset` and a maxAge.
+ *   6. Offline proofs (v3) with a verifier nonce in `dataset` and a maxAge.
  */
 import {
   SigningKeySet,
   TamgaClient,
   verifyLicenseAndMachine,
-  verifyOfflineProofV2,
+  verifyOfflineProofV3,
 } from "@tamga/sdk";
 
 // 1. Keys compiled into this build: the current one first, retired ones after.
@@ -22,7 +22,7 @@ import {
 //    rotation procedure. Never merge keys fetched from `GET /signing-keys`
 //    into this set — that endpoint is for vendor backends.
 const KEY_SET = SigningKeySet.fromPublicKeys([
-  process.env.TAMGA_PUBLIC_KEY ?? "<current ed25519 public key, standard base64>",
+  process.env.TAMGA_PUBLIC_KEY ?? "<current ML-DSA-87 public key, base64 SPKI>",
 ]);
 
 const PRODUCT_ID = process.env.TAMGA_PRODUCT_ID ?? "your-product-id";
@@ -73,9 +73,9 @@ await verifyLicenseAndMachine(licPem, machPem, licenseKey, fingerprint, KEY_SET,
 // 6. A proof minted by your backend over a dataset that carries a fresh
 //    verifier nonce, checked with a maxAge.
 declare const machineId: string;
-declare const proofV2: string;
+declare const offlineProof: string;
 declare const nonce: string; // the one you sent the backend, then forgot
-const proof = verifyOfflineProofV2(proofV2, KEY_SET, {
+const proof = verifyOfflineProofV3(offlineProof, KEY_SET, {
   accountId: process.env.TAMGA_ACCOUNT_ID ?? "your-account-id",
   machineId,
   fingerprint,

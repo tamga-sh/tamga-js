@@ -14,22 +14,16 @@ import { MACHINE_HEARTBEAT_WINDOW_MS } from "./machine.js";
 import type { FingerprintStrength } from "./machine.js";
 
 /**
- * Signing scheme used for license/machine checkout files (and, always,
- * regardless of this value, machine offline proofs — see `src/proof.ts`).
+ * The one signing scheme the server accepts: ML-DSA-87 (FIPS 204), for
+ * licence files, machine files, offline proofs and signed responses alike.
  *
- * The wire field (`license.scheme`/`policy.scheme`) is `string | null` —
- * `null`/`""` means "legacy plain/unsigned key" and has no corresponding
- * literal here. When generating a **machine** file, the server defaults an
- * unset scheme to `"ED25519_SIGN"` — callers of
- * `verifyAndDecryptMachineFile` whose license has no `scheme` set must pass
- * `"ED25519_SIGN"` to match, not skip verification.
+ * The wire field (`license.scheme`/`policy.scheme`) is `string | null`. `null`
+ * means `ML_DSA_87_SIGN`, and the server answers `422 SCHEME_NOT_SUPPORTED`
+ * for any other value, so a policy read never needs to branch on it. The field
+ * itself stays an open string on purpose: reading a policy or licence that
+ * still carries a retired scheme name from an older server must not fail.
  */
-export type LicenseScheme =
-  | "ED25519_SIGN"
-  | "RSA_2048_PKCS1_SIGN"
-  | "RSA_2048_PKCS1_PSS_SIGN"
-  | "ECDSA_P256_SIGN"
-  | "RSA_2048_JWT_RS256";
+export type LicenseScheme = "ML_DSA_87_SIGN";
 
 /**
  * Overage handling for machine/core/memory/disk/process limits — how far
@@ -269,7 +263,7 @@ export interface PolicyAttributes {
   strict: boolean;
   /** Floating license flag (server-side semantics not yet SDK-relevant). */
   floating: boolean;
-  /** Signing scheme — see {@link LicenseScheme}. `null`/absent means legacy plain/unsigned key. */
+  /** Signing scheme — see {@link LicenseScheme}. `null` means `ML_DSA_87_SIGN`. */
   scheme: string | null;
   /** Whether checkout files are encrypted by default under this policy. */
   encrypted: boolean;

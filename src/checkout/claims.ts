@@ -55,7 +55,8 @@ export interface LicenseVerifyOptions {
    * The trusted clock, in Unix **seconds**. Defaults to the system clock,
    * which a user with the file also controls: pass a monotonic or
    * server-anchored time where you have one. The positional `now` argument of
-   * the verify functions is equivalent and is overridden by this.
+   * the verify functions is equivalent and is overridden by this. A value that
+   * is not a finite number (`NaN`, `±Infinity`) throws `RangeError`.
    */
   now?: number;
 }
@@ -74,9 +75,24 @@ export interface MachineVerifyOptions {
   now?: number;
 }
 
-/** The effective clock reading, in Unix seconds. */
+/**
+ * The effective clock reading, in Unix seconds.
+ *
+ * A supplied `now` that is not a finite number throws `RangeError`: `NaN`
+ * makes every `<`/`>` comparison false and `-Infinity` makes every file look
+ * fresh, so either would switch the expiry checks off without a word.
+ */
 export function referenceTime(now: number | undefined): number {
-  return now ?? Math.floor(Date.now() / 1000);
+  if (now === undefined) return Math.floor(Date.now() / 1000);
+  assertFiniteNumber(now, "now");
+  return now;
+}
+
+/** Throws `RangeError` unless `value` is a finite number. A caller's bug, not a verdict on the file. */
+export function assertFiniteNumber(value: unknown, name: string): asserts value is number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new RangeError(`${name} must be a finite number of seconds, got ${String(value)}`);
+  }
 }
 
 /**
@@ -173,7 +189,7 @@ export function parseSignedPayload(
   const meta = (payload as { meta?: unknown }).meta;
   if (typeof meta !== "object" || meta === null || Array.isArray(meta)) {
     throw CheckoutError.invalidJson(
-      "payload is missing the signed 'meta' claims (this looks like a pre-v2 file)",
+      "payload is missing the signed 'meta' claims (this looks like a file from an older format)",
     );
   }
   const data = (payload as { data: unknown }).data;

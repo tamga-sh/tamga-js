@@ -185,13 +185,8 @@ export type {
 export { verifyLicenseAndMachine } from "./checkout/pair.js";
 export type { VerifiedLicenseAndMachine } from "./checkout/pair.js";
 export type { LicenseVerifyOptions, MachineVerifyOptions } from "./checkout/claims.js";
-export {
-  parseProofToken,
-  verifyOfflineProof,
-  verifyOfflineProofV2,
-  PROOF_V2_PREFIX,
-} from "./proof.js";
-export type { OfflineProofV2Expectations, VerifiedProofV2, ProofV2Payload } from "./proof.js";
+export { verifyOfflineProofV3, PROOF_V3_PREFIX } from "./proof.js";
+export type { OfflineProofV3Expectations, VerifiedProofV3, ProofV3Payload } from "./proof.js";
 
 export {
   computeFingerprint,
@@ -204,10 +199,16 @@ export { SigningKeySet, isWellFormedKeyId } from "./checkout/keySet.js";
 export type { SigningKeyIdMismatch } from "./checkout/keySet.js";
 export type { SigningKey, SigningKeyAttributes } from "./models/signingKey.js";
 
-export { verifyEd25519 } from "./crypto/ed25519.js";
-export { signingKeyId, UNBACKFILLED_ACCOUNT_KEY_ID, SIGNING_KEY_ID_LENGTH } from "./crypto/keyId.js";
-export { verifyEcdsaP256 } from "./crypto/ecdsa.js";
-export { verifyRsaPkcs1, verifyRsaPss } from "./crypto/rsa.js";
+export { signingKeyId, SIGNING_KEY_ID_LENGTH } from "./crypto/keyId.js";
+export {
+  verifyMlDsa87,
+  isMlDsa87Spki,
+  mlDsa87Implementation,
+  SIGNING_CONTEXTS,
+  ML_DSA_87_SIGNATURE_LENGTH,
+  ML_DSA_87_SPKI_LENGTH,
+} from "./crypto/mlDsa.js";
+export type { SigningContext } from "./crypto/mlDsa.js";
 export { deriveHkdfKey } from "./crypto/hkdf.js";
 export { deriveLicenseFileKey } from "./crypto/hkdf.js";
 export { decryptAesGcm, encryptAesGcm } from "./crypto/aesGcm.js";

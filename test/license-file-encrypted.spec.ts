@@ -1,15 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { ed25519 } from "@noble/curves/ed25519.js";
 import { verifyAndDecryptLicenseFile } from "../src/checkout/licenseFile.js";
 import { deriveLicenseFileKey } from "../src/crypto/hkdf.js";
 import { CheckoutError } from "../src/errors.js";
-import { buildLicensePem, representativeLicensePayloadJson } from "./helpers/checkoutFixtures.js";
+import { buildLicensePem, representativeLicensePayloadJson,
+  newSigningKey,
+} from "./helpers/checkoutFixtures.js";
 
 const LICENSE_KEY = "lic-abc123";
 
-describe("verifyAndDecryptLicenseFile — encrypted (aes-256-gcm+ed25519)", () => {
+describe("verifyAndDecryptLicenseFile — encrypted (aes-256-gcm+ml-dsa-87)", () => {
   it("round-trips against a known-good encrypted fixture", async () => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const encKey = deriveLicenseFileKey(LICENSE_KEY);
     const pem = await buildLicensePem(representativeLicensePayloadJson(), secretKey, encKey);
     const license = await verifyAndDecryptLicenseFile(pem, publicKey, LICENSE_KEY);
@@ -17,7 +18,7 @@ describe("verifyAndDecryptLicenseFile — encrypted (aes-256-gcm+ed25519)", () =
   });
 
   it("throws licenseKeyMissing when no license key is supplied", async () => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const encKey = deriveLicenseFileKey(LICENSE_KEY);
     const pem = await buildLicensePem(representativeLicensePayloadJson(), secretKey, encKey);
     await expect(verifyAndDecryptLicenseFile(pem, publicKey)).rejects.toMatchObject({
@@ -26,7 +27,7 @@ describe("verifyAndDecryptLicenseFile — encrypted (aes-256-gcm+ed25519)", () =
   });
 
   it("fails AEAD decryption for a tampered ciphertext even though the signature still verifies", async () => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const encKey = deriveLicenseFileKey(LICENSE_KEY);
     let pem = await buildLicensePem(representativeLicensePayloadJson(), secretKey, encKey);
     // Corrupt a character deep in the base64 body so the encoded `enc`
@@ -45,7 +46,7 @@ describe("verifyAndDecryptLicenseFile — encrypted (aes-256-gcm+ed25519)", () =
   });
 
   it("fails decryption with the wrong license key (wrong derived key)", async () => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const encKey = deriveLicenseFileKey(LICENSE_KEY);
     const pem = await buildLicensePem(representativeLicensePayloadJson(), secretKey, encKey);
     await expect(verifyAndDecryptLicenseFile(pem, publicKey, "wrong-key")).rejects.toThrow(

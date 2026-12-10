@@ -5,7 +5,6 @@
  * and "unsupported-algorithm" through the key-set path — one file, two
  * diagnoses.
  */
-import { ed25519 } from "@noble/curves/ed25519.js";
 import { describe, expect, it } from "vitest";
 
 import { SigningKeySet } from "../src/checkout/keySet.js";
@@ -15,7 +14,9 @@ import {
 } from "../src/checkout/licenseFile.js";
 import { CheckoutError } from "../src/errors.js";
 import { base64Decode, base64Encode } from "../src/internal/base64.js";
-import { buildLicensePem, representativeLicensePayloadJson } from "./helpers/checkoutFixtures.js";
+import { buildLicensePem, representativeLicensePayloadJson,
+  newSigningKey,
+} from "./helpers/checkoutFixtures.js";
 
 const ISSUED_AT = 1767225600;
 
@@ -42,9 +43,9 @@ async function expectUnsupportedAlgorithm(run: () => Promise<unknown>): Promise<
 }
 
 describe("the license-file alg gate runs before the signature", () => {
-  it("refuses a v1 file with the same error whichever key it is presented with", async () => {
-    const signer = ed25519.keygen();
-    const other = ed25519.keygen();
+  it("refuses a file from the earlier Ed25519 format with the same error whichever key it is presented with", async () => {
+    const signer = newSigningKey();
+    const other = newSigningKey();
     const v1 = rewriteLicenseAlg(
       await buildLicensePem(representativeLicensePayloadJson(), signer.secretKey),
       "base64+ed25519",

@@ -3,7 +3,6 @@
  * and the raw payload, and each verify option passes and fails as specified.
  */
 
-import { ed25519 } from "@noble/curves/ed25519.js";
 import { describe, expect, it } from "vitest";
 
 import { verifyAndDecryptLicenseFile, verifyLicenseFileWithClaims, verifyLicenseFileWithKeySet } from "../src/checkout/licenseFile.js";
@@ -19,6 +18,7 @@ import {
   licensePayloadJsonWithAttributes,
   payloadJsonWithMeta,
   representativeLicensePayloadJson,
+  newSigningKey,
 } from "./helpers/checkoutFixtures.js";
 
 const IAT = 1_767_225_600;
@@ -26,7 +26,7 @@ const NOW = IAT + 3600;
 const KEY = "lic-abc123";
 
 async function pemFor(payloadJson: string, encrypted = false) {
-  const { secretKey, publicKey } = ed25519.keygen();
+  const { secretKey, publicKey } = newSigningKey();
   const pem = await buildLicensePem(
     payloadJson,
     secretKey,
@@ -130,7 +130,7 @@ describe("B3: requireEncrypted / requireExpiry", () => {
 
   it("checks the encryption requirement after the signature, so a forged file is still a forgery", async () => {
     const { pem } = await pemFor(representativeLicensePayloadJson());
-    const other = ed25519.keygen().publicKey;
+    const other = newSigningKey().publicKey;
     const error = await rejection(
       verifyAndDecryptLicenseFile(pem, other, KEY, NOW, { requireEncrypted: true }),
     );
@@ -324,7 +324,7 @@ describe("always-on checks", () => {
 
 describe("the same options through a key set", () => {
   it("applies them on verifyLicenseFileWithKeySet", async () => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const pem = await buildLicensePem(representativeLicensePayloadJson(), secretKey);
     const keySet = SigningKeySet.fromPublicKeys([base64Encode(publicKey)]);
 

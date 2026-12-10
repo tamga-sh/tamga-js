@@ -35,9 +35,6 @@ export interface VerifiedLicenseAndMachine {
  * Use an **embedded** key set (`SigningKeySet.fromPublicKeys` with keys
  * compiled into your build), never one fetched at runtime — see
  * {@link import("../client.js").TamgaClient.getSigningKeySet}.
- *
- * Only Ed25519-signed machine files are supported (the only keys a key set
- * holds); verify other schemes with `verifyMachineFileWithClaims`.
  */
 export async function verifyLicenseAndMachine(
   licPem: string,

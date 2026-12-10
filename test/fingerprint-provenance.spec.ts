@@ -168,8 +168,8 @@ describe("listMachines fingerprintStrength filter", () => {
 describe("signed .mach files and the provenance attributes", () => {
   // Built with this repo's own helpers; never added to the server-fixture directory.
   async function verified(payload: string): Promise<Machine> {
-    const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", payload);
-    return (await verifyMachineFileWithClaims(pem, "ED25519_SIGN", publicKey, undefined, NOW)).machine;
+    const { pem, publicKey } = await buildMachinePem(payload);
+    return (await verifyMachineFileWithClaims(pem, publicKey, undefined, NOW)).machine;
   }
 
   it("carries the provenance the server signed into the file", async () => {

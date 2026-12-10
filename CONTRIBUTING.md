@@ -9,7 +9,7 @@ corepack enable   # once per machine, if pnpm isn't shimmed yet
 pnpm install
 ```
 
-Node.js ≥22.12 is required (see `.nvmrc` / `engines.node` in `package.json`).
+Node.js ≥24.8 is required (see `.nvmrc` / `engines.node` in `package.json`): it is the first release whose `crypto.verify` takes the FIPS 204 `context` that every Tamga ML-DSA-87 signature uses.
 
 ## Commands
 
@@ -23,7 +23,7 @@ pnpm test:coverage    # vitest run --coverage (80% gate — CI enforces the same
 pnpm changeset        # record a changeset for your change (see below)
 ```
 
-Run a single test file: `pnpm vitest run test/machine-file-ed25519.spec.ts`.
+Run a single test file: `pnpm vitest run test/ml-dsa-vectors.spec.ts`.
 
 ## Ground truth
 

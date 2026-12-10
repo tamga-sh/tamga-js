@@ -296,8 +296,9 @@ export class LicenseKeyMissingError extends TamgaApiErrorException {
 }
 
 /**
- * `422 SCHEME_NOT_SUPPORTED` — the server rejected a machine checkout
- * because the license's scheme is `RSA_2048_JWT_RS256`.
+ * `422 SCHEME_NOT_SUPPORTED` — the policy or license names a signing scheme
+ * other than `ML_DSA_87_SIGN` (a scheme of `null` means `ML_DSA_87_SIGN`).
+ * Every other scheme was removed in API 0.6.0.
  */
 export class SchemeNotSupportedError extends TamgaApiErrorException {
   static readonly CODE = "SCHEME_NOT_SUPPORTED";
@@ -479,7 +480,7 @@ export class LicenseNotAllowedError extends TamgaApiErrorException {
 }
 
 /**
- * `422 SIGNING_KEY_MISSING` — the account has no Ed25519 signing key, so the
+ * `422 SIGNING_KEY_MISSING` — the account has no ML-DSA-87 signing key, so the
  * server cannot sign what was asked of it. Reachable from `checkOutLicense`,
  * `checkOutMachine` and `generateOfflineProof` (it was a `500` before the API
  * patch), and from the three validation calls when a response signature was
@@ -649,8 +650,7 @@ export type CheckoutErrorKind =
   | "unsupported-algorithm"
   | "license-key-missing"
   | "fingerprint-missing"
-  | "scheme-not-supported"
-  | "ttl-out-of-range"
+    | "ttl-out-of-range"
   | "expired"
   | "crypto"
   | "product-mismatch"
@@ -735,8 +735,8 @@ export class CheckoutError extends TamgaError {
      *   file** this is still a sound guarantee: it can only mean the wrong
      *   license key (or the wrong fingerprint) — not tampering. For a
      *   **license file** it is not: an attacker can flip a verified plain
-     *   file's `alg` from `"base64+ed25519+v2"` to
-     *   `"aes-256-gcm+ed25519+v2"` without touching `enc`, and the signature
+     *   file's `alg` from `"base64+ml-dsa-87"` to
+     *   `"aes-256-gcm+ml-dsa-87"` without touching `enc`, and the signature
      *   still verifies — `decodeLicenseFilePlaintext` then reads the
      *   authentic plaintext as `nonce‖ciphertext‖tag` and AES-GCM decryption
      *   fails, producing this same `reason: "decryption"` even with the
@@ -884,13 +884,6 @@ export class CheckoutError extends TamgaError {
     );
   }
 
-  static schemeNotSupported(): CheckoutError {
-    return new CheckoutError(
-      "scheme not supported for machine file checkout: RSA_2048_JWT_RS256",
-      "scheme-not-supported",
-    );
-  }
-
   static ttlOutOfRange(detail: string): CheckoutError {
     return new CheckoutError(`ttl out of range: ${detail}`, "ttl-out-of-range");
   }
@@ -901,92 +894,38 @@ export class CheckoutError extends TamgaError {
 }
 
 /**
- * Failures selecting a signing key by an offline file's `kid` claim, or
- * building the {@link import("./checkout/keySet.js").SigningKeySet} to select
- * from — see `src/checkout/keySet.ts`'s module doc comment.
+ * A public key handed to
+ * {@link import("./checkout/keySet.js").SigningKeySet.fromPublicKeys} is not
+ * standard base64 of a 2614-byte ML-DSA-87 SubjectPublicKeyInfo (kind
+ * `"invalid-key"`). Raised eagerly, at construction, so a typo in a key pinned
+ * in an application binary fails loudly at startup rather than refusing every
+ * genuine file at runtime, in the field.
  *
- * **Its own class on purpose, and the distinction is the whole point of
- * verifying through a key set.** A file whose `kid` names no key the caller
- * trusts has not been shown to be forged — the far likelier explanation is that
- * the account rotated its signing key after the file was issued and this key set
- * predates the rotation. Reporting that as a {@link CheckoutError} of kind
- * `"crypto"`, which is what verification against a single embedded key does,
- * sends a paying customer with an authentic file down the tampering path and
- * sends support to the wrong place. These are different incidents:
- *
- * - `"unknown-key-id"` → ship an application update carrying the new key (a
- *   vendor backend may refetch its key set) and retry. Do **not** accuse the
- *   file. An installed application never fetches keys at runtime to fix this.
- * - `"no-published-signing-key"` → the account published no Ed25519 key at all,
- *   so the server signed with the empty string. No client-side action fixes
- *   this; it is an account-configuration problem. See
- *   {@link import("./crypto/keyId.js").UNBACKFILLED_ACCOUNT_KEY_ID}. A
- *   pre-patch server stamped this on every file of an account whose key was
- *   never backfilled; the API patch creates a key with every account and
- *   repairs the public half at startup, so only files issued before it carry
- *   this `kid`.
- * - `"invalid-key"` → a key handed to
- *   {@link import("./checkout/keySet.js").SigningKeySet.fromPublicKeys} is not
- *   standard base64 of exactly 32 bytes. Raised eagerly, at construction, so a
- *   typo in a key pinned in an application binary fails loudly at startup
- *   rather than reporting every genuine file as signed by an unknown key, at
- *   runtime, in the field.
- *
- * A file whose `kid` **is** in the set and whose signature then fails still
- * raises `CheckoutError` of kind `"crypto"`, unchanged. That one is a forgery.
+ * A file or proof that no key in the set verifies is a signature failure
+ * (`CheckoutError` `"crypto"`/`"signature"`, `ProofError`
+ * `"signature-invalid"`), never this: the unverified payload is not read to
+ * tell a stale set from a forgery.
  */
 export class SigningKeyError extends TamgaError {
   constructor(
     message: string,
-    readonly kind: "unknown-key-id" | "no-published-signing-key" | "invalid-key",
-    /**
-     * The `kid` involved, when there is one — verbatim, as the file claimed it.
-     * Log it next to
-     * {@link import("./checkout/keySet.js").SigningKeySet.keyIds} to see what
-     * the set did hold.
-     */
-    readonly keyId?: string,
+    readonly kind: "invalid-key",
   ) {
     super(message);
     this.name = "SigningKeyError";
   }
 
-  /**
-   * The file names a `kid` the supplied key set does not hold — a stale key
-   * set, not a forgery.
-   */
-  static unknownKeyId(keyId: string): SigningKeyError {
-    return new SigningKeyError(
-      `no signing key for kid "${keyId}" in the supplied key set — the account may have rotated its signing key since this file was issued; an application update carrying the new public key is needed`,
-      "unknown-key-id",
-      keyId,
-    );
-  }
-
-  /**
-   * The file's `kid` is `SHA-256("")`, so whatever signed it did so on an
-   * account with no published Ed25519 public key.
-   */
-  static noPublishedSigningKey(keyId: string): SigningKeyError {
-    return new SigningKeyError(
-      `this file names kid "${keyId}", the id of an empty signing key: the issuing account has no published Ed25519 public key, so no key set can ever verify it`,
-      "no-published-signing-key",
-      keyId,
-    );
-  }
-
-  /** A caller-supplied public key is not standard base64 of exactly 32 bytes. */
+  /** A caller-supplied public key is not standard base64 of an ML-DSA-87 SubjectPublicKeyInfo. */
   static invalidKey(detail: string): SigningKeyError {
-    return new SigningKeyError(`invalid Ed25519 public key: ${detail}`, "invalid-key");
+    return new SigningKeyError(`invalid ML-DSA-87 public key: ${detail}`, "invalid-key");
   }
 }
 
 /**
- * Failures while parsing or verifying a machine offline proof — the legacy
- * `"v1x0.<base64 signature>"` string (see `src/proof.ts`) and the v2 proof
- * `"v2.<payload>.<signature>"`.
+ * Failures while parsing or verifying a machine offline proof,
+ * `"v3.<payload>.<signature>"` (see `src/proof.ts`).
  *
- * The v2 kinds carry a cross-SDK {@link ProofError.code}.
+ * Most kinds carry a cross-SDK {@link ProofError.code}.
  */
 export class ProofError extends TamgaError {
   constructor(
@@ -997,36 +936,27 @@ export class ProofError extends TamgaError {
     this.name = "ProofError";
   }
 
-  /** The cross-SDK error code, or `undefined` for the v1 kinds. */
+  /** The cross-SDK error code, or `undefined` for the kinds that have none. */
   get code(): ProofErrorCode | undefined {
     return PROOF_ERROR_CODES[this.kind];
   }
 
-  static malformedProof(): ProofError {
-    return new ProofError("malformed proof: missing v1x0. prefix", "malformed-proof");
-  }
-
   static invalidBase64(): ProofError {
-    return new ProofError("invalid base64 in proof signature", "invalid-base64");
+    return new ProofError("invalid base64 in proof", "invalid-base64");
   }
 
-  static verificationFailed(): ProofError {
-    return new ProofError("signature verification failed", "verification-failed");
+  static malformedProof(detail: string): ProofError {
+    return new ProofError(`malformed v3 proof: ${detail}`, "malformed-proof");
   }
 
-  static malformedProofV2(detail: string): ProofError {
-    return new ProofError(`malformed v2 proof: ${detail}`, "malformed-proof");
-  }
-
-  static signatureInvalid(): ProofError {
-    return new ProofError(
-      "proof signature does not verify against any key in the key set",
-      "signature-invalid",
-    );
+  static signatureInvalid(
+    detail = "signature verification failed: no key in the key set verified it",
+  ): ProofError {
+    return new ProofError(`proof ${detail}`, "signature-invalid");
   }
 
   static invalidPayload(detail: string): ProofError {
-    return new ProofError(`invalid v2 proof payload: ${detail}`, "invalid-payload");
+    return new ProofError(`invalid v3 proof payload: ${detail}`, "invalid-payload");
   }
 
   /** `PROOF_MISMATCH`: the account, machine, fingerprint or dataset is not the expected one. */
@@ -1064,7 +994,6 @@ export class ProofError extends TamgaError {
 export type ProofErrorKind =
   | "malformed-proof"
   | "invalid-base64"
-  | "verification-failed"
   | "signature-invalid"
   | "invalid-payload"
   | "proof-mismatch"
@@ -1074,7 +1003,7 @@ export type ProofErrorKind =
   | "proof-not-yet-valid"
   | "proof-too-old";
 
-/** The cross-SDK names of the v2 proof checks. */
+/** The cross-SDK names of the offline proof checks. */
 export type ProofErrorCode =
   | "SIGNATURE_INVALID"
   | "PROOF_MISMATCH"

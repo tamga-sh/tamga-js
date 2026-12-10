@@ -12,9 +12,13 @@ import { TamgaClient } from "../src/client.js";
 import { SigningKeySet } from "../src/checkout/keySet.js";
 import { ForbiddenError } from "../src/errors.js";
 import { lastCall, mockApiError, mockJsonApiResponse } from "./helpers/mockFetch.js";
+import { fixedKey, kidOfSpki } from "./helpers/mlDsa.js";
 
-const ZERO_KEY_B64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-const ZERO_KEY_KID = "51643eac9777b63a";
+const KEY = fixedKey("endpoint");
+const ZERO_KEY_B64 = KEY.spkiBase64;
+const ZERO_KEY_KID = kidOfSpki(KEY.spki);
+const NEW_KEY = fixedKey("endpoint: after rotation");
+const NEW_KEY_KID = kidOfSpki(NEW_KEY.spki);
 
 function client(): TamgaClient {
   return new TamgaClient({
@@ -29,10 +33,10 @@ function rotatedAccountKeys(): unknown[] {
   return [
     {
       type: "signing-keys",
-      id: "aaaaaaaaaaaaaaaa",
+      id: NEW_KEY_KID,
       attributes: {
-        algorithm: "ed25519",
-        publicKey: ZERO_KEY_B64,
+        algorithm: "ml_dsa_87",
+        publicKey: NEW_KEY.spkiBase64,
         status: "active",
         created: "2026-06-01T00:00:00Z",
       },
@@ -41,7 +45,7 @@ function rotatedAccountKeys(): unknown[] {
       type: "signing-keys",
       id: ZERO_KEY_KID,
       attributes: {
-        algorithm: "ed25519",
+        algorithm: "ml_dsa_87",
         publicKey: ZERO_KEY_B64,
         status: "retired",
         created: "2026-01-01T00:00:00Z",
@@ -82,7 +86,7 @@ describe("listSigningKeys", () => {
 
     const keys = await client().listSigningKeys();
 
-    expect(keys[0]?.id).toBe("aaaaaaaaaaaaaaaa");
+    expect(keys[0]?.id).toBe(NEW_KEY_KID);
     expect(keys[0]?.id).not.toMatch(/-/);
   });
 
@@ -91,7 +95,7 @@ describe("listSigningKeys", () => {
 
     const keys = await client().listSigningKeys();
 
-    expect(keys[0]?.attributes.publicKey).toBe(ZERO_KEY_B64);
+    expect(keys[0]?.attributes.publicKey).toBe(NEW_KEY.spkiBase64);
   });
 
   it("leaves retired absent on an active key rather than nulling it", async () => {
@@ -114,23 +118,35 @@ describe("listSigningKeys", () => {
 });
 
 describe("getSigningKeySet", () => {
-  it("returns a set indexed by the served ids", async () => {
+  it("returns a set indexed by the computed kids, only the active key live", async () => {
     mockJsonApiResponse(rotatedAccountKeys());
 
     const keySet = await client().getSigningKeySet();
 
     expect(keySet).toBeInstanceOf(SigningKeySet);
-    expect(keySet.size).toBe(2);
-    expect(keySet.keyIds).toEqual(["aaaaaaaaaaaaaaaa", ZERO_KEY_KID]);
+    expect(keySet.keyIds).toEqual([NEW_KEY_KID, ZERO_KEY_KID]);
+    expect(keySet.isLive(NEW_KEY_KID)).toBe(true);
+    expect(keySet.isLive(ZERO_KEY_KID)).toBe(false);
+    expect(keySet.mismatches).toEqual([]);
   });
 
-  it("flags the served id that disagrees with the key it was served with", async () => {
-    // Both rows carry the same public key, so only one of the two served ids
-    // can be the id of that key. The mismatch is reported rather than thrown.
-    mockJsonApiResponse(rotatedAccountKeys());
+  it("leaves out and flags a key served under an id that is not its kid", async () => {
+    mockJsonApiResponse([
+      {
+        type: "signing-keys",
+        id: "aaaaaaaaaaaaaaaa",
+        attributes: {
+          algorithm: "ml_dsa_87",
+          publicKey: ZERO_KEY_B64,
+          status: "active",
+          created: "2026-06-01T00:00:00Z",
+        },
+      },
+    ]);
 
     const keySet = await client().getSigningKeySet();
 
+    expect(keySet.size).toBe(0);
     expect(keySet.mismatches).toHaveLength(1);
     expect(keySet.mismatches[0]?.servedKeyId).toBe("aaaaaaaaaaaaaaaa");
     expect(keySet.mismatches[0]?.computedKeyId).toBe(ZERO_KEY_KID);

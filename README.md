@@ -19,16 +19,20 @@ Also available via `pnpm add @tamga/sdk` or `yarn add @tamga/sdk`. Published on
 the npm registry under the `@tamga` scope; the bare `tamga` name on npm belongs
 to an unrelated package.
 
-Node.js ≥22.12, Deno, Bun, and browsers are all supported from a single dual
-ESM/CJS build. CI runs lint, typecheck and tests on Node 22.12 (the floor), 24
+Node.js ≥24.8, Deno, Bun, and browsers are all supported from a single dual
+ESM/CJS build. CI runs lint, typecheck and tests on Node 24.8 (the floor), 24
 and 26, then executes the built `dist/` output on Deno and Bun in a separate job
 (`.github/workflows/ci.yml`).
 
-`@noble/curves` and `@noble/hashes` 2.x are ESM-only, so the CJS build loads them
-through `require(esm)`, which is why the floor is Node 22.12. On exactly 22.12.x
-Node prints a one-line `ExperimentalWarning` the first time a CommonJS caller
-`require`s the package; Node ≥22.13 does not. Node 20 (end of life since
-2026-04-30) and Node 18 are no longer supported.
+Every Tamga signature is ML-DSA-87 (FIPS 204) under a per-format context
+string. Node.js verifies ML-DSA since 24.6 and takes the FIPS 204 `context`
+option since **24.8**, which is why 24.8 is the floor; on Node the SDK uses
+`node:crypto` (OpenSSL 3.5). Deno, Bun and browsers have no synchronous ML-DSA
+verifier, so there the SDK verifies with
+[`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum)
+(pure TypeScript, with the same context handling); `mlDsa87Implementation()`
+tells you which one is in use. Node 22 has no ML-DSA at all and is no longer
+supported.
 
 - **Node.js / Bun** — install as above.
 - **Deno** — import via an `npm:` specifier, no install step:
@@ -242,7 +246,7 @@ embed a Bearer or Basic *account* credential in client-side code.
 >
 > - `resetHeartbeat` and `generateOfflineProof` are **role**-gated, not
 >   permission-gated, and always answer `403` for it. Proofs have to be minted
->   by a backend holding an account-level token; `verifyOfflineProof` needs no
+>   by a backend holding an account-level token; `verifyOfflineProofV3` needs no
 >   credential and is the half a client can run.
 > - An expired license whose policy uses `expiration_strategy:
 >   "REVOKE_ACCESS"` is rejected at the auth gate with `401 LICENSE_EXPIRED`,
@@ -257,14 +261,14 @@ in your application, so they work in air-gapped environments.
 | Function | Purpose |
 |---|---|
 | `verifyLicenseAndMachine(licPem, machPem, licenseKey, fingerprint, keySet, options?)` | **Recommended.** Verify a `.lic` and its `.mach` as a pair against an embedded key set |
-| `verifyAndDecryptLicenseFile(pem, ed25519PublicKey, licenseKey?, now?, options?)` | Verify, decrypt and check a `.lic` file |
-| `verifyLicenseFileWithClaims(pem, ed25519PublicKey, licenseKey?, now?, options?)` | The same, also returning the signed `iat`/`exp`/`jti`/`kid` and the `raw` payload |
-| `verifyAndDecryptMachineFile(pem, scheme, publicKey, keyMaterial?, now?, options?)` | Verify, decrypt and check a `.mach` file (multi-scheme) |
-| `verifyMachineFileWithClaims(pem, scheme, publicKey, keyMaterial?, now?, options?)` | The same, also returning the signed claims and the `raw` payload |
+| `verifyAndDecryptLicenseFile(pem, publicKey, licenseKey?, now?, options?)` | Verify, decrypt and check a `.lic` file |
+| `verifyLicenseFileWithClaims(pem, publicKey, licenseKey?, now?, options?)` | The same, also returning the signed `iat`/`exp`/`jti`/`kid` and the `raw` payload |
+| `verifyAndDecryptMachineFile(pem, publicKey, keyMaterial?, now?, options?)` | Verify, decrypt and check a `.mach` file |
+| `verifyMachineFileWithClaims(pem, publicKey, keyMaterial?, now?, options?)` | The same, also returning the signed claims and the `raw` payload |
 | `verifyLicenseFileWithKeySet(pem, keySet, licenseKey?, now?, options?)` | Verify a `.lic` file against the signing key its `kid` names — survives a key rotation |
-| `verifyMachineFileWithKeySet(pem, keySet, keyMaterial?, now?, options?)` | The same for an Ed25519-signed `.mach` file |
-| `verifyOfflineProofV2(proof, keySet, expectations)` | Verify a `"v2."` offline proof: signed, time-bound and license-bound |
-| `verifyOfflineProof(proof, accountId, machineId, fingerprint, dataset, rsaPublicKey)` | **Deprecated.** Verify a `"v1x0."` proof token — no time or license binding |
+| `verifyMachineFileWithKeySet(pem, keySet, keyMaterial?, now?, options?)` | The same for a `.mach` file |
+| `verifyOfflineProofV3(proof, keySet, expectations)` | Verify a `"v3."` offline proof: signed, time-bound and license-bound |
+| `verifyMlDsa87(message, signature, publicKeySpki, context)` | The raw primitive: pure ML-DSA-87 over a 4627-byte signature, under one of `SIGNING_CONTEXTS` |
 | `computeFingerprint(components)` | Canonicalise labelled components into a stable machine fingerprint |
 | `canonicalFingerprintString(components)` | The string `computeFingerprint` hashes — for debugging a cross-SDK disagreement |
 
@@ -273,15 +277,16 @@ import { TamgaClient, CheckoutError, verifyAndDecryptLicenseFile } from "@tamga/
 
 declare const client: TamgaClient;
 declare const licenseId: string;
-// Your account's Ed25519 public key: 32 raw bytes, embedded at build time.
+// Your account's ML-DSA-87 public key: the 2614-byte SubjectPublicKeyInfo DER
+// (what `GET /signing-keys` publishes as base64), embedded at build time.
 // Fetching it at verify time would defeat the point of offline verification.
-declare const ed25519PublicKey: Uint8Array;
+declare const publicKey: Uint8Array;
 
 // Encrypted by default under license-key auth; say so anyway.
 const pem = await client.checkOutLicense(licenseId, { encrypt: true, ttl: 24 * 3600 });
 
 try {
-  const license = await verifyAndDecryptLicenseFile(pem, ed25519PublicKey, "YOUR-LICENSE-KEY", undefined, {
+  const license = await verifyAndDecryptLicenseFile(pem, publicKey, "YOUR-LICENSE-KEY", undefined, {
     expectedProductId: "your-product-id", // one account, one key set, many products
     requireEncrypted: true,
     requireExpiry: true,
@@ -334,32 +339,48 @@ at check-out and `requireExpiry: true` here.
 Pass a trusted timestamp (`options.now` or the fourth argument, in Unix seconds)
 when you are defending against a user winding the local clock back.
 
-Machine files are multi-scheme: the signing algorithm comes from the governing
-license's own `scheme` field, which you pass in — never from the file's
-self-declared `alg` string.
+There is one signing algorithm, ML-DSA-87, so a machine file needs no scheme
+from you: its `alg` must be exactly `base64+ml-dsa-87` or
+`aes-256-gcm+ml-dsa-87`, and anything else is refused.
 
 ```ts
-import { verifyAndDecryptMachineFile, type LicenseScheme } from "@tamga/sdk";
+import { verifyAndDecryptMachineFile } from "@tamga/sdk";
 
 declare const machPem: string;
 declare const publicKey: Uint8Array;
 
-// If the license has no scheme set, the server signs with Ed25519 by default.
-const scheme: LicenseScheme = "ED25519_SIGN";
-
-const machine = await verifyAndDecryptMachineFile(machPem, scheme, publicKey, {
+const machine = await verifyAndDecryptMachineFile(machPem, publicKey, {
   licenseKey: "YOUR-LICENSE-KEY",
   fingerprint: "fp-abc123",
 }, undefined, { requireEncrypted: true });
 ```
 
-`publicKey` is your account's public key for `scheme`: 32 raw bytes for Ed25519,
-a 65-byte uncompressed P-256 point for ECDSA, or — for either RSA variant — the
-RSA public key in DER. Both DER encodings are accepted: the PKCS#1
-`RSAPublicKey` blob the API publishes, and SubjectPublicKeyInfo.
+`publicKey` is your account's ML-DSA-87 public key as SubjectPublicKeyInfo DER,
+exactly 2614 bytes (the base64 value `GET /signing-keys` publishes, decoded). A key
+of any other algorithm or shape is refused.
+
+### Signing contexts
+
+Each format is signed under its own FIPS 204 context string, so a signature
+made for one format never verifies as another:
+
+| Format | Context |
+|---|---|
+| Licence file (`-----BEGIN LICENSE FILE-----`) | `tamga/license-file/v1` |
+| Machine file (`-----BEGIN MACHINE FILE-----`) | `tamga/machine-file/v1` |
+| Offline proof (`v3.`) | `tamga/offline-proof/v3` |
+| Signed validation response (`meta.signed`) | `tamga/validation-response/v1` |
+
+The context comes from **the function you call**, never from the file: the
+licence-file verifiers use the licence-file context and the machine-file
+verifiers the machine-file one. The `BEGIN` label is outside the signed bytes,
+so it is only checked to match: a machine file handed to a licence-file
+verifier is refused as a malformed PEM, and a machine file relabelled
+`LICENSE FILE` fails its signature. The strings are exported as
+`SIGNING_CONTEXTS`.
 
 A machine file carries the same signed `meta.exp` a license file does, and it is
-enforced here too, so pass a trusted timestamp (the fifth argument, `now`)
+enforced here too, so pass a trusted timestamp (the fourth argument, `now`)
 when the local clock cannot be trusted. A plain `.mach` is **not** bound to a
 machine by encryption, so its signed `fingerprint` is compared with the one you
 pass (`FINGERPRINT_MISMATCH`) — without that a plain file copies to any number
@@ -369,28 +390,21 @@ below, which also checks that the machine file belongs to *that* license.
 ### Surviving a signing-key rotation
 
 Verifying against a single embedded key has one failure mode worth designing
-around: when the account rotates its Ed25519 signing key, every file signed
-*before* the rotation stops verifying — and it fails with exactly the error a
-forged file produces. The file is authentic and the license may well still be
-valid, so a paying customer gets locked out and the error points support at
-tampering rather than at a stale key.
+around: when the account rotates its signing key, every file signed
+*before* the rotation stops verifying. The file is authentic and the license
+may well still be valid, so a paying customer gets locked out.
 
-Both file formats have always carried a `kid` claim naming the key that signed
-them. Verify through a `SigningKeySet` and the two outcomes separate:
+Verify through a `SigningKeySet` holding the current key and every retired
+one, and files from either side of a rotation keep verifying:
 
 ```ts
-import {
-  SigningKeySet,
-  SigningKeyError,
-  CheckoutError,
-  verifyLicenseFileWithKeySet,
-} from "@tamga/sdk";
+import { SigningKeySet, CheckoutError, verifyLicenseFileWithKeySet } from "@tamga/sdk";
 
 declare const pem: string;
 
 // Every public key your account has ever signed with, standard base64 of the
-// raw 32 bytes — the newest first, the retired ones after it. Pinned in the
-// binary, so this stays fully offline.
+// 2614-byte ML-DSA-87 SubjectPublicKeyInfo — the newest first, the retired ones
+// after it. Pinned in the binary, so this stays fully offline.
 const keySet = SigningKeySet.fromPublicKeys([
   "<current key>",
   "<key retired at the last rotation>",
@@ -400,18 +414,13 @@ try {
   const { license, claims } = await verifyLicenseFileWithKeySet(pem, keySet);
   console.log(`Verified offline: ${license.id}, signed by key ${claims.kid}`);
 } catch (error) {
-  if (error instanceof SigningKeyError) {
-    // The file names a key you do not have. Almost always a key set that
-    // predates a rotation — ship an update carrying the new public key. Do
-    // NOT accuse the file, and do not fetch keys at runtime to "fix" it.
-    console.warn(`${error.message} (set holds: ${keySet.keyIds.join(", ")})`);
-  } else if (error instanceof CheckoutError && error.kind === "crypto") {
-    // The file names a key you DO have, and the signature still failed.
-    // This one is a forgery.
-    throw error;
-  } else {
-    throw error;
+  if (error instanceof CheckoutError && error.kind === "crypto" && error.reason === "signature") {
+    // No key in the set verified it. The message lists the set's kids. Either
+    // the set predates a rotation (ship an update carrying the new public key;
+    // never fetch keys at runtime to "fix" it) or the file is not genuine.
+    console.warn(error.message);
   }
+  throw error;
 }
 ```
 
@@ -431,39 +440,86 @@ Three things about this are deliberate and worth knowing before you build on it:
 - **Retired keys belong in the set.** Filtering down to the active key
   reintroduces the very problem this solves.
 - **Every held key is tried against the signature before a byte of the file is
-  decoded.** The `kid` is read afterwards, only to label a failure: not held →
-  `SigningKeyError`; held → `CheckoutError` `"crypto"` with `reason:
-  "signature"`. Once a signature has verified, `reason: "decryption"` usually
+  decoded.** When none verifies, the result is `CheckoutError` `"crypto"` with
+  `reason: "signature"` and the set's kids in the message; the unverified file
+  is never decoded, decrypted or parsed to say more, so a stale set and a
+  forgery look the same. Once a signature has verified, `reason: "decryption"` usually
   means the wrong license key — except that `alg` is **not** covered by the
   signature, so a verified license file whose `alg` was flipped from the
   plain to the encrypted variant produces the same `reason: "decryption"`
   even with the correct key. Trust `alg` only when it comes from a source you
   control, not merely because the file verified.
-- **`SigningKeyError` has a third kind, `"no-published-signing-key"`.** The
-  server signs with `ed25519_public_key.unwrap_or_default()`, so an account whose
-  key was never published signs every file with the `kid` of the empty string.
-  No client-side action fixes that one, which is why it is not reported as a
-  merely stale key set. Post-patch servers publish a key with every account and
-  repair the public half at startup, so only pre-patch files carry that `kid`.
+- **`SigningKeyError` has one kind, `"invalid-key"`**: a key you passed in is
+  not a 2614-byte ML-DSA-87 SubjectPublicKeyInfo. `fromPublicKeys` refuses it
+  rather than skipping it, because a pinned key that silently vanished would
+  refuse every genuine file in the field.
 
-`signingKeyId(publicKeyBase64)` computes the `kid` for a key you hold. ⚠️ It
-hashes the **base64 string** the server publishes, not the 32 decoded bytes —
-pass the string exactly as it appears in `attributes.publicKey`.
+`signingKeyId(publicKeyBase64)` computes the `kid` for a key you hold: the first
+8 bytes of SHA-384 over the **decoded** SPKI DER bytes, as 16 lower-case hex
+characters. ⚠️ Not over the base64 string, and not SHA-256 — those were the rules
+of an earlier key format and produce an id that matches nothing a current server emits.
+It throws `SigningKeyError` (`"invalid-key"`) for input that is not an ML-DSA-87
+SPKI.
 
-`verifyMachineFileWithKeySet` covers Ed25519-signed machine files only and
-refuses the other three schemes outright. `GET /signing-keys` publishes Ed25519
-keys and nothing else, so no set built from it could hold a key that verifies an
-RSA or ECDSA signature. Verify those with `verifyAndDecryptMachineFile` and the
-license's own `scheme`, and accept that a rotation is not a distinguishable
-outcome for them.
+`GET /signing-keys` publishes keys with `algorithm: "ml_dsa_87"` only;
+`SigningKeySet.fromResources` keeps those and ignores anything else, so a
+resource of another algorithm can never end up trusted. It indexes each key by
+the kid computed from the key itself and leaves out (and lists in
+`mismatches`) any resource whose served `id` disagrees. Every key in the set
+verifies files and offline proofs, but a signed validation response is accepted
+only from a live key (`isLive`), because responses are always signed with the
+active key: a fetched key is live only when its `status` is exactly `"active"`
+and it has no `retired` value (any other or missing status is not), and a
+pinned key is live unless you pass it as retired:
+`SigningKeySet.fromPublicKeys([current], { retired: [previous] })`.
 
-> **Compatibility warning — offline license *and machine* files must be format
-> v2.** `alg` must end in `+v2` and the signed payload must carry its `meta`
-> claims; a file issued under v1 is **rejected outright, with no fallback path**
+> **Upgrade note — `@tamga/sdk` 0.9.0: ML-DSA-87 only.** The Tamga API replaced
+> Ed25519, ECDSA and every RSA scheme with ML-DSA-87 (FIPS 204), with no
+> transition period, because every elliptic-curve and RSA signature falls to a
+> quantum computer. This SDK follows, so it needs a server that signs with
+> ML-DSA-87, and:
+>
+> - **Node.js 24.8 or later** (or Deno, Bun or a browser). Node 22 cannot verify
+>   ML-DSA-87.
+> - You must embed your account's **new ML-DSA-87 public key**. Fetch it once, in
+>   a vendor-controlled backend, from `GET /v1/accounts/{id}/signing-keys` (the
+>   `ml_dsa_87` key, base64 SPKI of 2614 bytes) and ship it in your application's
+>   key set. Ed25519, ECDSA and RSA keys are refused.
+> - Licence files, machine files, offline proofs and public keys issued under
+>   the old algorithms no longer verify, and there is no fallback: an old `alg`
+>   (`ed25519`, `rsa-*`, `ecdsa-*`, any `+v2` string), a `v2.` or `v1x0.` proof, or
+>   a key that is not ML-DSA-87 is an error, never a downgrade. Check out fresh
+>   files and request fresh proofs.
+> - Signed validation responses now travel in the body: the SDK sends
+>   `Tamga-Accept-Signature: algorithm="ml-dsa-87"; nonce="…"`, verifies the
+>   `{"meta":{"signed":{…}}}` envelope and returns the decoded inner body. There
+>   are no signature headers, and the reply may be compressed.
+> - A policy or licence `scheme` is `ML_DSA_87_SIGN` or null (null means the
+>   same). Reading a resource never throws on an unfamiliar scheme string.
+> - The `scheme` parameter of `verifyAndDecryptMachineFile` /
+>   `verifyMachineFileWithClaims` is gone, `verifyOfflineProof` (`v1x0.`) and
+>   `verifyOfflineProofV2` became `verifyOfflineProofV3`, `generateOfflineProof`
+>   no longer returns `proofV2`, and the Ed25519, ECDSA and RSA verifier exports
+>   were removed in favour of `verifyMlDsa87`.
+> - A file that no key in your `SigningKeySet` verifies is now always
+>   `CheckoutError` `"crypto"`/`reason: "signature"`, with the set's kids in the
+>   message. The SDK no longer opens an unverified file to read its `kid`, so
+>   the `SigningKeyError` kind `"unknown-key-id"` and its `keyId` property are
+>   gone: catch the signature failure instead.
+> - `SigningKeySet.fromResources` indexes by the kid computed from each key and
+>   drops a resource whose served `id` disagrees (still listed in `mismatches`).
+>   Signed validation responses accept only a live key: fetched as exactly
+>   `"active"` with no `retired` value, or pinned and not passed as `retired`.
+> - A `now` or offline-proof `maxAge` that is not a finite number throws
+>   `RangeError` instead of switching the expiry or age check off.
+
+> **Compatibility warning — only ML-DSA-87 files are accepted.** `alg` must be
+> exactly `base64+ml-dsa-87` or `aes-256-gcm+ml-dsa-87`, the signature must
+> verify under the format's own context, and the signed payload must carry its
+> `meta` claims; any older file is **rejected outright, with no fallback path**
 > (`src/checkout/licenseFile.ts::verifyLicenseFileWithClaims`,
-> `src/checkout/machineFile.ts::verifyMachineFileWithClaims`). This is a real
-> behavioural break for any caller still holding a v1-issued file: re-run
-> checkout to obtain a v2 file.
+> `src/checkout/machineFile.ts::verifyMachineFileWithClaims`). Re-run checkout
+> to obtain a current file.
 
 ## Secure integration checklist
 
@@ -492,14 +548,14 @@ version is [`docs/examples/secure-integration.ts`](./docs/examples/secure-integr
 5. **Gate entitlements only on the signed `entitlements` list** (or signed
    `metadata`) — never on `included`, which is unsigned. A file without the list
    fails closed with `ENTITLEMENTS_UNAVAILABLE`.
-6. **Use offline proofs v2** with a verifier nonce in `dataset` and a `maxAge`.
+6. **Use offline proofs (`v3.`)** with a verifier nonce in `dataset` and a `maxAge`.
 
 ```ts
 import {
   SigningKeySet,
   TamgaClient,
   verifyLicenseAndMachine,
-  verifyOfflineProofV2,
+  verifyOfflineProofV3,
 } from "@tamga/sdk";
 
 // 1. Keys compiled into this build: the current one first, retired ones after.
@@ -507,7 +563,7 @@ import {
 //    rotation procedure. Never merge keys fetched from `GET /signing-keys`
 //    into this set — that endpoint is for vendor backends.
 const KEY_SET = SigningKeySet.fromPublicKeys([
-  process.env.TAMGA_PUBLIC_KEY ?? "<current ed25519 public key, standard base64>",
+  process.env.TAMGA_PUBLIC_KEY ?? "<current ML-DSA-87 public key, base64 SPKI>",
 ]);
 
 const PRODUCT_ID = process.env.TAMGA_PRODUCT_ID ?? "your-product-id";
@@ -558,9 +614,9 @@ await verifyLicenseAndMachine(licPem, machPem, licenseKey, fingerprint, KEY_SET,
 // 6. A proof minted by your backend over a dataset that carries a fresh
 //    verifier nonce, checked with a maxAge.
 declare const machineId: string;
-declare const proofV2: string;
+declare const offlineProof: string;
 declare const nonce: string; // the one you sent the backend, then forgot
-const proof = verifyOfflineProofV2(proofV2, KEY_SET, {
+const proof = verifyOfflineProofV3(offlineProof, KEY_SET, {
   accountId: process.env.TAMGA_ACCOUNT_ID ?? "your-account-id",
   machineId,
   fingerprint,
@@ -867,9 +923,10 @@ A runnable example that prints `<fingerprint> <source>` is in
 
 ## Security notes
 
-This SDK reimplements Tamga's offline file cryptography from scratch, on audited
-primitives (`@noble/curves`, `@noble/hashes`) and native `crypto.subtle`. Every
-claim below names the code that implements it.
+This SDK reimplements Tamga's offline file cryptography from scratch, on
+`node:crypto` (ML-DSA-87 on Node), `@noble/post-quantum` (ML-DSA-87 elsewhere),
+`@noble/hashes` and native `crypto.subtle`. Every claim below names the code that
+implements it.
 
 - **License-file and machine-file AES keys are both HKDF-SHA256 (RFC 5869).**
   License files bind `salt = "tamga:license-file-key-v1"`, `ikm = <license key>`,
@@ -901,27 +958,56 @@ claim below names the code that implements it.
   forgeries and rejects some valid files
   (`src/checkout/licenseFile.ts::verifyLicenseFileWithClaims`, regression test
   `test/license-file-signing-gotcha.spec.ts`).
-- **Ed25519 verification is strict.** `zip215: false`, i.e. RFC 8032 / FIPS 186-5
-  semantics, rejecting malleable signatures and non-canonical `S`
-  (`src/crypto/ed25519.ts::verifyEd25519`).
-- **Algorithm confusion is guarded three ways.** The scheme is chosen by the
-  caller, never parsed from the file; the file's declared `alg` suffix must
-  match what that scheme implies; and `RSA_2048_JWT_RS256` is rejected up front,
-  before any parsing (`src/checkout/machineFile.ts::verifyMachineFileWithClaims`).
-  The suffix cannot stand in for the scheme even in principle — the server emits
-  the same `rsa-sha256` for `RSA_2048_PKCS1_SIGN` and `RSA_2048_JWT_RS256`.
-- **Machine-file verification is tested against certificates the server
-  produced**, not ones this SDK built: 12 fixtures in
-  `test/fixtures/machine-file-v2/`, four signing schemes by three variants,
-  driven off their manifest by `test/machine-file-server-fixtures.spec.ts` and
-  re-run against the built output on Node, Deno and Bun by `scripts/smoke.mjs`.
-  A self-generated fixture can only ever encode this SDK's belief about the wire
-  format, and when that belief was wrong it hid the defects for two years.
-- **Offline-proof payloads are canonicalised before verification**, sorted by
-  UTF-8 byte order and rebuilt on a null-prototype accumulator so a
-  `"__proto__"`-keyed dataset cannot silently drop a field from the signed bytes
-  (`src/internal/canonicalJson.ts::canonicalJsonStringify`, exercised by
-  `test/canonical-json-utf8-sort.spec.ts` and `test/proof-field-order.spec.ts`).
+- **ML-DSA-87 verification is strict.** Pure ML-DSA-87 (FIPS 204, hedged
+  signing on the server, so verify-only here). The public key must be the exact
+  2614-byte SubjectPublicKeyInfo: the 22-byte `id-ml-dsa-87` header is compared
+  whole, so another parameter set, a raw key or extra bytes are refused; the
+  signature must be exactly 4627 bytes; the message is the raw signed bytes, not
+  a digest (`src/crypto/mlDsa.ts::verifyMlDsa87`). The verifier never throws, it
+  answers `false`.
+- **Every format has its own FIPS 204 context, chosen by the caller.**
+  `tamga/license-file/v1`, `tamga/machine-file/v1`, `tamga/offline-proof/v3` and
+  `tamga/validation-response/v1` (`src/crypto/mlDsa.ts::SIGNING_CONTEXTS`). The
+  context is fed to ML-DSA as FIPS 204 encodes it — by `node:crypto`'s `context`
+  option or `@noble/post-quantum`'s — never emulated by prepending it to the
+  message, and an empty or unknown context is refused. The verifier picks the
+  context from the entry point that was called, never from the file: the PEM
+  `BEGIN` label is outside the signed bytes, so it is only required to match
+  that kind. A signature made for one format therefore never verifies as
+  another, which the `wrong_context` vectors pin.
+- **There is no algorithm negotiation.** `alg` must be exactly one of the two
+  ML-DSA-87 strings (`src/checkout/licenseFile.ts::ALG_PLAIN`/`ALG_ENCRYPTED`) and
+  is compared before any key or signature work, on every entry point; an older
+  `alg`, an unknown one, a `v2.`/`v1x0.` proof or a non-ML-DSA-87 key is an error,
+  never a fallback. Because `alg` is outside the signed bytes (the context does
+  not cover it either), the gate does not lean on signature validity.
+- **Signed validation responses are verified from the body, strictly.** The
+  `meta.signed` envelope must be exactly `{"meta":{"signed":{"body",
+  "content_digest","signature_input","signature"}}}`: an unknown, missing or
+  duplicated member, or anything beside it, is refused rather than ignored. The
+  key is the one `keyid` names, with no fallback to other held keys, and a
+  failure is an error, never the unsigned body (`src/internal/responseSignature.ts`).
+- **Verification is tested against certificates the server produced**, not ones
+  this SDK built: the conformance vectors in `test/fixtures/ml-dsa/` (generated
+  for the Tamga API with Python `cryptography`, an implementation independent of
+  both the server and this SDK; see `PROVENANCE.md`) cover the licence file
+  (plain and encrypted), the machine file, the key id, the `v3.` offline proof,
+  signed validation responses and every wrong-context case. They are driven by
+  `test/ml-dsa-vectors.spec.ts`, `test/offline-proof-v3.spec.ts` and
+  `test/response-signature.spec.ts` — through both `node:crypto` and the
+  `@noble/post-quantum` fallback — and `scripts/smoke.mjs` re-runs them against
+  the built output on Node, Deno and Bun. ML-DSA signing is randomised, so these
+  are verify-only vectors: a test never asserts that a re-generated signature
+  equals a committed one. A self-generated fixture can only ever encode this
+  SDK's belief about the wire format, and when that belief was wrong it hid the
+  defects for two years.
+- **A `v3.` proof is verified over its payload segment exactly as sent**, never
+  over a re-serialisation. The expected `dataset` is then compared with the
+  signed one through a canonical form, sorted by UTF-8 byte order and rebuilt on
+  a null-prototype accumulator so a `"__proto__"`-keyed dataset cannot silently
+  drop a field (`src/proof.ts`, `src/internal/canonicalJson.ts::canonicalJsonStringify`,
+  exercised by `test/canonical-json-utf8-sort.spec.ts` and
+  `test/offline-proof-v3.spec.ts`).
 - **HTTP 429 is retried with backoff.** `Retry-After` is parsed as delta-seconds
   and capped at 60s (`src/transport.ts::parseRetryAfter`,
   `src/transport.ts::retryDelayMs`); without it, exponential backoff with jitter
@@ -949,11 +1035,6 @@ Reporting a vulnerability: see [`SECURITY.md`](./SECURITY.md).
 
 Things this SDK deliberately does not do, or cannot do yet.
 
-- **Key rotation is not handled.** Both formats' `meta.kid` identifies the
-  signing key and is returned by `verifyLicenseFileWithClaims` /
-  `verifyMachineFileWithClaims`, but nothing here selects a key by it — you
-  still embed exactly one public key per scheme and a rotation invalidates
-  files issued under the previous one.
 - **The 429 retry budget is not configurable.** It is fixed at three attempts and
   is not plumbed through `TamgaClientConfig`.
 - **`X-RateLimit-*` response headers are unavailable** — no server handler sets
@@ -1063,8 +1144,6 @@ Things this SDK deliberately does not do, or cannot do yet.
   license with no machines reading as `INACTIVE` and keeps the
   check-in-overdue worker firing. Use `validateById` when the write matters —
   the `POST` route has no `Origin` branch.
-- **No RFC 9421 response-signature verification.** No API response is signed, so
-  there is nothing to verify.
 - **No `Tamga-Environment` request header.** No server code path reads it yet.
 - **`scope.version` and `scope.checksum` are dead.** The server answers
   `422 SCOPE_NOT_SUPPORTED` to a scope carrying either and never runs the
