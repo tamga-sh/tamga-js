@@ -34,7 +34,7 @@ import {
   verifyMlDsa87WithNoble,
   type SigningContext,
 } from "../src/crypto/mlDsa.js";
-import { CheckoutError, ProofError, SigningKeyError } from "../src/errors.js";
+import { CheckoutError, ProofError } from "../src/errors.js";
 import { base64Decode, base64Encode } from "../src/internal/base64.js";
 import { verifyOfflineProofV3 } from "../src/proof.js";
 import { b64, CONTEXT, kidOfSpki, readVectors } from "./helpers/mlDsa.js";
@@ -199,9 +199,13 @@ describe.each(licenceCases)("%s from the server", (_name, pem, licenseKey, alg) 
     expect(verified.license.id).toBe(LICENCE_ID);
   });
 
-  it("names an unknown kid when the key set lacks the signing key", async () => {
+  it("is a signature failure listing the set's kids when the set lacks the signing key", async () => {
     const keySet = SigningKeySet.fromPublicKeys([V.other_public_key_spki_b64]);
-    await expect(verifyLicenseFileWithKeySet(pem, keySet, licenseKey, NOW)).rejects.toBeInstanceOf(SigningKeyError);
+    const error = await verifyLicenseFileWithKeySet(pem, keySet, licenseKey, NOW).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(CheckoutError);
+    expect(error).toMatchObject({ kind: "crypto", reason: "signature" });
+    expect((error as CheckoutError).message).toContain(keySet.keyIds[0]);
+    expect((error as CheckoutError).message).not.toContain(V.key.kid);
   });
 
   it.each([
@@ -229,9 +233,18 @@ describe.each(licenceCases)("%s from the server", (_name, pem, licenseKey, alg) 
     });
     // `alg` is outside the signed bytes, so the signature still verifies; what
     // must not happen is a successful read under the wrong interpretation.
-    await expect(
+    const error = await failureOf(() =>
       verifyAndDecryptLicenseFile(rewritten, PUBLIC_KEY, licenseKey ?? V.licence_file.encrypted.license_key, NOW),
-    ).rejects.toBeInstanceOf(CheckoutError);
+    );
+    if (swapped === "aes-256-gcm+ml-dsa-87") {
+      // Plain bytes opened as AES-GCM: the tag cannot match.
+      expect(error.kind).toBe("crypto");
+      expect(error.reason).toBe("decryption");
+    } else {
+      // Ciphertext read as the plain JSON payload.
+      expect(error.kind).toBe("invalid-json");
+      expect(error.reason).toBeUndefined();
+    }
   });
 });
 

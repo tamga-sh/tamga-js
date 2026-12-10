@@ -108,46 +108,69 @@ describe("SigningKeySet.fromPublicKeys — the offline, keys-in-the-binary path"
 });
 
 describe("SigningKeySet.fromResources — the published-key-set path", () => {
-  it("takes the kid from the resource id, hashing nothing", () => {
-    // The server's `id` *is* the kid. It is authoritative here; the local
-    // computation only cross-checks.
-    const set = SigningKeySet.fromResources([resource("deadbeefdeadbeef")]);
+  /** A published resource for `key`, served under its own computed kid unless `id` says otherwise. */
+  function published(
+    key: { spki: Uint8Array; spkiBase64: string },
+    overrides: Partial<SigningKey["attributes"]> = {},
+    id = kidOfSpki(key.spki),
+  ): SigningKey {
+    return resource(id, { publicKey: key.spkiBase64, ...overrides });
+  }
 
-    expect(set.has("deadbeefdeadbeef")).toBe(true);
-    expect(set.has(ZERO_KEY_KID)).toBe(false);
+  const KEY_C = fixedKey("set-c");
+  const KEY_D = fixedKey("set-d");
+
+  it("indexes each key by the kid computed from its own public key", () => {
+    const set = SigningKeySet.fromResources([resource(ZERO_KEY_KID)]);
+
+    expect(set.keyIds).toEqual([ZERO_KEY_KID]);
+    expect(set.find(ZERO_KEY_KID)).toEqual(KEY_A.spki);
   });
 
   it("keeps retired keys — dropping them is the defect, not the fix", () => {
     const set = SigningKeySet.fromResources([
-      resource("1111111111111111", { status: "active" }),
-      resource("2222222222222222", { status: "retired", retired: "2026-06-01T00:00:00Z" }),
+      published(KEY_A, { status: "active" }),
+      published(KEY_B, { status: "retired", retired: "2026-06-01T00:00:00Z" }),
     ]);
 
     expect(set.size).toBe(2);
-    expect(set.has("2222222222222222")).toBe(true);
+    expect(set.has(SEQUENTIAL_KEY_KID)).toBe(true);
+  });
+
+  it("marks the keys published as retired, and only those", () => {
+    const set = SigningKeySet.fromResources([
+      published(KEY_A, { status: "active" }),
+      published(KEY_B, { status: "retired", retired: "2026-06-01T00:00:00Z" }),
+      published(KEY_C, { status: "compromised" }),
+    ]);
+
+    expect(set.isRetired(ZERO_KEY_KID)).toBe(false);
+    expect(set.isRetired(SEQUENTIAL_KEY_KID)).toBe(true);
+    expect(set.isRetired(kidOfSpki(KEY_C.spki))).toBe(false);
+    expect(set.isRetired("0000000000000000")).toBe(false);
+    expect(SigningKeySet.fromPublicKeys([ZERO_KEY_B64]).isRetired(ZERO_KEY_KID)).toBe(false);
   });
 
   it("skips one unusable row without stranding the others", () => {
-    // A future algorithm and a key that does not decode are both skipped; the
-    // ML-DSA-87 rows around them still verify their files.
+    // A future algorithm, a key that does not decode and one too short are
+    // all skipped; the ML-DSA-87 row after them still verifies its files.
     const set = SigningKeySet.fromResources([
-      resource("0000000000000000", { algorithm: "ml-dsa-44" }),
-      resource("1111111111111111", { publicKey: "!!!not base64!!!" }),
-      resource("3333333333333333", { publicKey: "QUJD" }),
-      resource("2222222222222222"),
+      published(KEY_A, { algorithm: "ml-dsa-44" }),
+      published(KEY_B, { publicKey: "!!!not base64!!!" }),
+      published(KEY_C, { publicKey: "QUJD" }),
+      published(KEY_D),
     ]);
 
-    expect(set.size).toBe(1);
-    expect(set.keyIds).toEqual(["2222222222222222"]);
+    expect(set.keyIds).toEqual([kidOfSpki(KEY_D.spki)]);
   });
 
   it("accepts an unknown status, because a key history is not re-issuable", () => {
-    const set = SigningKeySet.fromResources([resource("4444444444444444", { status: "compromised" })]);
-    expect(set.has("4444444444444444")).toBe(true);
+    const set = SigningKeySet.fromResources([published(KEY_A, { status: "compromised" })]);
+    expect(set.has(ZERO_KEY_KID)).toBe(true);
   });
 
   it("matches the algorithm case-insensitively", () => {
-    const set = SigningKeySet.fromResources([resource("5555555555555555", { algorithm: "ML_DSA_87" })]);
+    const set = SigningKeySet.fromResources([published(KEY_A, { algorithm: "ML_DSA_87" })]);
     expect(set.size).toBe(1);
   });
 
@@ -159,24 +182,32 @@ describe("SigningKeySet.fromResources — the published-key-set path", () => {
     expect(set.size).toBe(0);
   });
 
-  it("reports a served id that disagrees with the key it was served with", () => {
-    // Cross-check, not a gate: the served id still indexes the key, because it
-    // is what the server stamps into the file's claim. But a disagreement means
-    // this SDK's computation has drifted, the server changed, or the response
-    // was altered — all worth an alert.
+  it("skips a key served under an id that is not its own kid, and reports it", () => {
+    // The served id is text in a response. Trusting it would let a response
+    // file a key under another key's kid; the computed kid decides instead.
     const set = SigningKeySet.fromResources([
-      resource("ffffffffffffffff"),
-      resource(ZERO_KEY_KID),
+      published(KEY_A, {}, "ffffffffffffffff"),
+      published(KEY_B, {}, ZERO_KEY_KID),
+      published(KEY_C),
     ]);
 
-    expect(set.mismatches).toHaveLength(1);
-    expect(set.mismatches[0]).toEqual({
-      servedKeyId: "ffffffffffffffff",
-      computedKeyId: ZERO_KEY_KID,
-      publicKey: ZERO_KEY_B64,
-    });
-    // Still usable under the id it was served as.
-    expect(set.has("ffffffffffffffff")).toBe(true);
+    expect(set.keyIds).toEqual([kidOfSpki(KEY_C.spki)]);
+    expect(set.has("ffffffffffffffff")).toBe(false);
+    expect(set.has(ZERO_KEY_KID)).toBe(false);
+    expect(set.has(SEQUENTIAL_KEY_KID)).toBe(false);
+    expect(set.mismatches).toEqual([
+      { servedKeyId: "ffffffffffffffff", computedKeyId: ZERO_KEY_KID, publicKey: ZERO_KEY_B64 },
+      { servedKeyId: ZERO_KEY_KID, computedKeyId: SEQUENTIAL_KEY_KID, publicKey: SEQUENTIAL_KEY_B64 },
+    ]);
+  });
+
+  it("keeps the first of two rows with the same key", () => {
+    const set = SigningKeySet.fromResources([
+      published(KEY_A, { status: "active" }),
+      published(KEY_A, { status: "retired" }),
+    ]);
+    expect(set.keyIds).toEqual([ZERO_KEY_KID]);
+    expect(set.isRetired(ZERO_KEY_KID)).toBe(false);
   });
 
   it("reports no mismatch when the server's id agrees with the computed one", () => {

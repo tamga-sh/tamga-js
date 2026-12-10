@@ -179,6 +179,25 @@ describe("response-signature vectors (version 4)", () => {
     },
   );
 
+  it("refuses a valid vector whose key the published set marks retired", () => {
+    // A response is live and always signed with the active key. Files and
+    // proofs, which can predate a rotation, still accept the same key.
+    const valid = caseNamed("valid_validate_key_with_body");
+    const published = (status: string) =>
+      SigningKeySet.fromResources([
+        {
+          id: VECTORS.kid,
+          type: "signing-keys",
+          attributes: { algorithm: "ml_dsa_87", publicKey: VECTORS.public_key_b64, status, created: "2026-01-01T00:00:00Z" },
+        },
+      ]);
+
+    const error = failureOf(() => verifyResponseSignature(responseOf(valid), { keySet: published("retired") }));
+    expect(error.code).toBe("RESPONSE_SIGNATURE_INVALID");
+    expect(error.message).toMatch(/is retired/);
+    expect(verifyResponseSignature(responseOf(valid), { keySet: published("active") })).toBe(valid.response.body);
+  });
+
   it("rejects a valid vector when the key set holds only another key", () => {
     const other = SigningKeySet.fromPublicKeys([VECTORS.other_public_key_b64]);
     const valid = caseNamed("valid_validate_key_with_body");
@@ -229,11 +248,19 @@ describe("the envelope is parsed strictly", () => {
     expect(error.message).toMatch(/not the signed envelope/);
   });
 
-  it("refuses trailing data after the envelope when a signature is required", () => {
+  it("treats trailing data after the envelope as a body that is not JSON: missing when required, never verified", () => {
+    // `JSON.parse` over the whole text refuses the trailing token before the
+    // strict reader runs, so the body does not claim to be signed at all.
     const text = `${valid.response.envelope} {}`;
-    expect(() => verifyResponseSignature(responseOf(valid, { text }), { keySet: KEY_SET, require: true })).toThrow(
-      ResponseSignatureError,
+    const error = failureOf(() =>
+      verifyResponseSignature(responseOf(valid, { text }), { keySet: KEY_SET, require: true }),
     );
+    expect(error.code).toBe("RESPONSE_SIGNATURE_MISSING");
+    expect(verifyResponseSignature(responseOf(valid, { text }), { keySet: KEY_SET })).toBeUndefined();
+  });
+
+  it("accepts trailing JSON whitespace after the envelope", () => {
+    expect(run(`${valid.response.envelope} \t\r\n`)()).toBe(valid.response.body);
   });
 
   it.each([

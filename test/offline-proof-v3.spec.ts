@@ -110,6 +110,32 @@ describe("offline-proof-v3 vectors", () => {
 });
 
 describe("checks beyond the vectors", () => {
+  it("verifies with a key the published set marks retired", () => {
+    // Only signed validation responses skip retired keys; a proof can predate
+    // the rotation.
+    const keySet = SigningKeySet.fromResources([
+      {
+        id: VECTORS.kid,
+        type: "signing-keys",
+        attributes: {
+          algorithm: "ml_dsa_87",
+          publicKey: VECTORS.public_key_b64,
+          status: "retired",
+          created: "2026-01-01T00:00:00Z",
+        },
+      },
+    ]);
+    expect(keySet.isRetired(VECTORS.kid)).toBe(true);
+    expect(verifyOfflineProofV3(proofOf("valid"), keySet, expectations()).payload.v).toBe(3);
+  });
+
+  it("lists the set's kids when no key verifies", () => {
+    const other = SigningKeySet.fromPublicKeys([newKey().spkiBase64]);
+    const error = failure(() => verifyOfflineProofV3(proofOf("valid"), other, expectations()));
+    expect(error.kind).toBe("signature-invalid");
+    expect(error.message).toContain(other.keyIds[0]);
+  });
+
   it("refuses another account, machine or fingerprint", () => {
     const proof = proofOf("valid");
     // Account, machine, fingerprint and dataset all report PROOF_MISMATCH.

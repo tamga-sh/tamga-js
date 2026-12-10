@@ -5,6 +5,9 @@
  * native one is detected.
  */
 
+import * as nodeCrypto from "node:crypto";
+
+import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -19,7 +22,14 @@ import {
   verifyMlDsa87WithNoble,
   type SigningContext,
 } from "../src/crypto/mlDsa.js";
-import { loadNativeMlDsa87 } from "../src/crypto/mlDsaNative.js";
+import { loadNativeMlDsa87, nodeHonoursMlDsaContext } from "../src/crypto/mlDsaNative.js";
+import {
+  SELF_TEST_CONTEXT,
+  SELF_TEST_MESSAGE,
+  SELF_TEST_OTHER_CONTEXT,
+  SELF_TEST_PUBLIC_KEY,
+  SELF_TEST_SIGNATURE,
+} from "../src/crypto/mlDsaSelfTest.js";
 import { loadNativeMlDsa87 as loadBrowserNative } from "../src/crypto/mlDsaNative.browser.js";
 import * as sdk from "../src/index.js";
 import { b64, CONTEXT, fixedKey, sign, vectorKey } from "./helpers/mlDsa.js";
@@ -162,79 +172,166 @@ describe("implementation choice", () => {
   });
 
   it("the browser build has no native verifier", () => {
-    expect(loadBrowserNative(KEY.spki)).toBeUndefined();
+    expect(loadBrowserNative()).toBeUndefined();
   });
 
-  function stubProcess(process: unknown): void {
+  /** Runs `body` with `globalThis.process` replaced, restoring it afterwards. */
+  function withProcess<T>(process: unknown, body: () => T): T {
+    const real = globalThis.process;
     vi.stubGlobal("process", process);
+    try {
+      return body();
+    } finally {
+      vi.stubGlobal("process", real);
+    }
+  }
+
+  /** A Node-shaped process whose `node:crypto` is `crypto`. */
+  function nodeProcess(version: string, crypto: unknown): unknown {
+    return { versions: { node: version }, getBuiltinModule: () => crypto };
+  }
+
+  /** Node's real `createPublicKey`, with `verify` replaced. */
+  function cryptoWithVerify(verify: (...args: Parameters<typeof nodeCrypto.verify>) => boolean): unknown {
+    return { createPublicKey: nodeCrypto.createPublicKey, verify };
   }
 
   it.each([
     ["no process", undefined],
     ["a process with no Node version", { versions: {} }],
-    ["Bun", { versions: { node: "24.3.0", bun: "1.3.13" }, getBuiltinModule: () => ({}) }],
-    ["Deno", { versions: { node: "24.2.0", deno: "2.5.0" }, getBuiltinModule: () => ({}) }],
-    ["a Node without getBuiltinModule", { versions: { node: "20.0.0" } }],
-    ["a node:crypto without verify", { versions: { node: "24.8.0" }, getBuiltinModule: () => ({ createPublicKey() {} }) }],
+    ["Bun", { versions: { node: "24.3.0", bun: "1.3.13" }, getBuiltinModule: () => nodeCrypto }],
+    ["Deno", { versions: { node: "24.2.0", deno: "2.5.0" }, getBuiltinModule: () => nodeCrypto }],
+    ["a Node without getBuiltinModule", { versions: { node: "24.8.0" } }],
+    ["a node:crypto without verify", nodeProcess("24.8.0", { createPublicKey() {} })],
+    ["Node 24.7, even with a node:crypto that works", nodeProcess("24.7.0", nodeCrypto)],
+    ["Node 24.6, even with a node:crypto that works", nodeProcess("24.6.0", nodeCrypto)],
+    ["an unparseable Node version", nodeProcess("next", nodeCrypto)],
   ])("finds none with %s", (_label, process) => {
-    const real = globalThis.process;
-    stubProcess(process);
-    try {
-      expect(loadNativeMlDsa87(KEY.spki)).toBeUndefined();
-    } finally {
-      vi.stubGlobal("process", real);
-    }
+    expect(withProcess(process, () => loadNativeMlDsa87())).toBeUndefined();
+  });
+
+  it("finds one on Node 24.8 with a node:crypto that honours the context", () => {
+    const native = withProcess(nodeProcess("24.8.0", nodeCrypto), () => loadNativeMlDsa87());
+    expect(native).toBeDefined();
+    const context = new TextEncoder().encode(CONTEXT.licenseFile);
+    expect(native?.(MESSAGE, SIGNATURE, KEY.spki, context)).toBe(true);
+    expect(native?.(MESSAGE, SIGNATURE, KEY.spki, new TextEncoder().encode(CONTEXT.machineFile))).toBe(false);
+  });
+
+  it("finds none when node:crypto verifies but ignores the context (Node 24.6 and 24.7)", () => {
+    const ignoresContext = cryptoWithVerify((algorithm, data, key, signature) =>
+      nodeCrypto.verify(algorithm, data, (key as { key: nodeCrypto.KeyObject }).key, signature),
+    );
+    expect(withProcess(nodeProcess("24.8.0", ignoresContext), () => loadNativeMlDsa87())).toBeUndefined();
+  });
+
+  it("finds none when node:crypto accepts every signature", () => {
+    const process = nodeProcess("24.8.0", cryptoWithVerify(() => true));
+    expect(withProcess(process, () => loadNativeMlDsa87())).toBeUndefined();
+  });
+
+  it("finds none when node:crypto throws while verifying", () => {
+    const throws = cryptoWithVerify(() => {
+      throw new Error("unsupported");
+    });
+    expect(withProcess(nodeProcess("24.8.0", throws), () => loadNativeMlDsa87())).toBeUndefined();
   });
 
   it("finds none when node:crypto imports the key as something other than ML-DSA-87", () => {
-    const real = globalThis.process;
     const crypto = { createPublicKey: () => ({ asymmetricKeyType: undefined }), verify: () => true };
-    stubProcess({ versions: { node: "24.8.0" }, getBuiltinModule: () => crypto });
-    try {
-      expect(loadNativeMlDsa87(KEY.spki)).toBeUndefined();
-    } finally {
-      vi.stubGlobal("process", real);
-    }
+    expect(withProcess(nodeProcess("24.8.0", crypto), () => loadNativeMlDsa87())).toBeUndefined();
   });
 
   it("finds none when node:crypto cannot import the key at all (an OpenSSL before 3.5)", () => {
-    const real = globalThis.process;
     const crypto = {
       createPublicKey: () => {
         throw new Error("unsupported key type");
       },
       verify: () => true,
     };
-    stubProcess({ versions: { node: "24.8.0" }, getBuiltinModule: () => crypto });
-    try {
-      expect(loadNativeMlDsa87(KEY.spki)).toBeUndefined();
-    } finally {
-      vi.stubGlobal("process", real);
-    }
+    expect(withProcess(nodeProcess("24.8.0", crypto), () => loadNativeMlDsa87())).toBeUndefined();
+  });
+
+  it("selects noble when the native verifier ignores the context", async () => {
+    const ignoresContext = cryptoWithVerify((algorithm, data, key, signature) =>
+      nodeCrypto.verify(algorithm, data, (key as { key: nodeCrypto.KeyObject }).key, signature),
+    );
+    vi.resetModules();
+    const fresh = await import("../src/crypto/mlDsa.js");
+    const choice = withProcess(nodeProcess("24.8.0", ignoresContext), () => fresh.mlDsa87Implementation());
+    expect(choice).toBe("noble");
+    expect(fresh.verifyMlDsa87(MESSAGE, SIGNATURE, KEY.spki, SIGNING_CONTEXTS.licenseFile)).toBe(true);
+    expect(fresh.verifyMlDsa87(MESSAGE, SIGNATURE, KEY.spki, SIGNING_CONTEXTS.machineFile)).toBe(false);
+  });
+
+  it("selects noble on Node 24.7", async () => {
+    vi.resetModules();
+    const fresh = await import("../src/crypto/mlDsa.js");
+    expect(withProcess(nodeProcess("24.7.0", nodeCrypto), () => fresh.mlDsa87Implementation())).toBe("noble");
   });
 
   it("passes the context to node:crypto and checks the key type of every key it imports", () => {
-    const real = globalThis.process;
-    const seen: unknown[] = [];
-    let keyType = "ml-dsa-87";
+    const seen: string[] = [];
+    const imported: { keyType?: string } = {};
     const crypto = {
-      createPublicKey: () => ({ asymmetricKeyType: keyType }),
-      verify: (_alg: null, _data: Uint8Array, key: { context: Uint8Array }) => {
-        seen.push(new TextDecoder().decode(key.context));
-        return true;
+      createPublicKey: (input: Parameters<typeof nodeCrypto.createPublicKey>[0]) => {
+        const key = nodeCrypto.createPublicKey(input);
+        return imported.keyType === undefined ? key : { asymmetricKeyType: imported.keyType };
+      },
+      verify: (...args: Parameters<typeof nodeCrypto.verify>) => {
+        seen.push(new TextDecoder().decode((args[2] as { context: Uint8Array }).context));
+        return nodeCrypto.verify(...args);
       },
     };
-    stubProcess({ versions: { node: "24.8.0" }, getBuiltinModule: () => crypto });
-    try {
-      const native = loadNativeMlDsa87(KEY.spki);
-      expect(native).toBeDefined();
-      const context = new TextEncoder().encode(SIGNING_CONTEXTS.offlineProof);
-      expect(native?.(MESSAGE, SIGNATURE, KEY.spki, context)).toBe(true);
-      expect(seen).toEqual([SIGNING_CONTEXTS.offlineProof]);
-      keyType = "ml-dsa-65";
-      expect(native?.(MESSAGE, SIGNATURE, KEY.spki, context)).toBe(false);
-    } finally {
-      vi.stubGlobal("process", real);
-    }
+    const native = withProcess(nodeProcess("24.8.0", crypto), () => loadNativeMlDsa87());
+    expect(native).toBeDefined();
+    seen.length = 0;
+    const context = new TextEncoder().encode(CONTEXT.licenseFile);
+    expect(native?.(MESSAGE, SIGNATURE, KEY.spki, context)).toBe(true);
+    expect(seen).toEqual([CONTEXT.licenseFile]);
+    imported.keyType = "ml-dsa-65";
+    expect(native?.(MESSAGE, SIGNATURE, KEY.spki, context)).toBe(false);
+  });
+});
+
+describe("nodeHonoursMlDsaContext", () => {
+  it.each([
+    ["24.8.0", true],
+    ["24.15.0", true],
+    ["25.0.0", true],
+    ["v26.1.2", true],
+    ["24.7.9", false],
+    ["24.6.0", false],
+    ["23.99.0", false],
+    ["22.20.0", false],
+    ["24", false],
+    ["", false],
+  ])("%s → %s", (version, expected) => {
+    expect(nodeHonoursMlDsaContext(version)).toBe(expected);
+  });
+});
+
+describe("the native self-test vector", () => {
+  const key = b64(SELF_TEST_PUBLIC_KEY);
+  const signature = b64(SELF_TEST_SIGNATURE);
+  const message = new TextEncoder().encode(SELF_TEST_MESSAGE);
+  const own = new TextEncoder().encode(SELF_TEST_CONTEXT);
+  const other = new TextEncoder().encode(SELF_TEST_OTHER_CONTEXT);
+
+  it("has the ML-DSA-87 shapes", () => {
+    expect(isMlDsa87Spki(key)).toBe(true);
+    expect(signature).toHaveLength(ML_DSA_87_SIGNATURE_LENGTH);
+  });
+
+  it("verifies under its own context and not the other with OpenSSL", () => {
+    const publicKey = nodeCrypto.createPublicKey({ key: Buffer.from(key), format: "der", type: "spki" });
+    expect(nodeCrypto.verify(null, message, { key: publicKey, context: own }, signature)).toBe(true);
+    expect(nodeCrypto.verify(null, message, { key: publicKey, context: other }, signature)).toBe(false);
+  });
+
+  it("verifies under its own context and not the other with noble", () => {
+    const raw = key.subarray(ML_DSA_87_SPKI_PREFIX.length);
+    expect(ml_dsa87.verify(signature, message, raw, { context: own })).toBe(true);
+    expect(ml_dsa87.verify(signature, message, raw, { context: other })).toBe(false);
   });
 });
