@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { ed25519 } from "@noble/curves/ed25519.js";
 
 import { verifyAndDecryptLicenseFile } from "../src/checkout/licenseFile.js";
 import { verifyAndDecryptMachineFile } from "../src/checkout/machineFile.js";
@@ -8,6 +7,7 @@ import {
   buildMachinePem,
   representativeLicensePayloadJson,
   representativeMachinePayloadJson,
+  newSigningKey,
 } from "./helpers/checkoutFixtures.js";
 
 function withExp(payloadJson: string, exp: unknown): string {
@@ -27,7 +27,7 @@ const MALFORMED_EXP: ReadonlyArray<[string, unknown]> = [
 
 describe("malformed exp claim", () => {
   it.each(MALFORMED_EXP)("rejects a license file whose exp is %s", async (_label, exp) => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const pem = await buildLicensePem(withExp(representativeLicensePayloadJson(), exp), secretKey);
 
     await expect(verifyAndDecryptLicenseFile(pem, publicKey)).rejects.toMatchObject({
@@ -36,18 +36,16 @@ describe("malformed exp claim", () => {
   });
 
   it.each(MALFORMED_EXP)("rejects a machine file whose exp is %s", async (_label, exp) => {
-    const { pem, publicKey } = await buildMachinePem(
-      "ED25519_SIGN",
-      withExp(representativeMachinePayloadJson(), exp),
+    const { pem, publicKey } = await buildMachinePem(withExp(representativeMachinePayloadJson(), exp),
     );
 
     await expect(
-      verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey),
+      verifyAndDecryptMachineFile(pem, publicKey),
     ).rejects.toMatchObject({ kind: "invalid-json" });
   });
 
   it("still treats a null exp like an absent one", async () => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const pem = await buildLicensePem(withExp(representativeLicensePayloadJson(), null), secretKey);
 
     await expect(verifyAndDecryptLicenseFile(pem, publicKey)).resolves.toBeDefined();

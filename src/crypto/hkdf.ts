@@ -2,7 +2,7 @@
  * HKDF-SHA256 key derivation for both offline file formats.
  *
  * Backed by `@noble/hashes/hkdf` for cross-runtime consistency (same
- * rationale as `src/crypto/ed25519.ts`).
+ * rationale as `src/crypto/keyId.ts`).
  *
  * Machine files always used a proper KDF. License files did not: before file
  * format v2 the AES key was the license key's raw UTF-8 bytes zero-padded to

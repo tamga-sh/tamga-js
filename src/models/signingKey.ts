@@ -30,24 +30,12 @@
  * skips the field entirely rather than emitting a null, so it is declared
  * optional here.
  *
- * ## Ed25519 only, today
+ * ## ML-DSA-87 only
  *
- * Rotation mints Ed25519 keys and nothing else, so `algorithm` is `"ed25519"`
- * on every key the server currently publishes; the account's RSA and ECDSA
- * signing keys are neither published here nor rotated at all. A `.mach` file
- * signed under an RSA or ECDSA scheme therefore has **no entry here**, and no
- * key set built from this route can verify one — which is why
- * {@link import("../checkout/machineFile.js").verifyMachineFileWithKeySet}
- * refuses them outright rather than appearing to support them.
- *
- * That restriction rests only on what this route serves, and deliberately not
- * on any claim about which key a non-Ed25519 file's `kid` names. `tamga-rust`
- * states that both checkout handlers hash `account.ed25519_public_key`
- * whatever scheme signed the bytes; the 12 server-minted certificates in
- * `test/fixtures/machine-file-v2/` do not show that — they carry four distinct
- * kids, one per scheme, each the hash of that scheme's own public key. The
- * disagreement is pinned by measurement in `test/signing-key-id.spec.ts` and
- * changes nothing here either way.
+ * Every key the server publishes has `algorithm: "ml_dsa_87"`, and the one key
+ * set verifies licence files, machine files, offline proofs and signed
+ * responses alike. Keys of any other algorithm are skipped when a
+ * {@link import("../checkout/keySet.js").SigningKeySet} is built.
  *
  * `algorithm` and `status` are deliberately open strings rather than closed
  * unions: an account's key history is not re-issuable, so a future algorithm or
@@ -70,20 +58,20 @@ export interface SigningKey {
 /** Attributes of a {@link SigningKey}. */
 export interface SigningKeyAttributes {
   /**
-   * `"ed25519"` for every key the server publishes today — rotation only ever
-   * mints Ed25519 keys. An open string, not a closed union, so a future
-   * algorithm decodes rather than failing the whole key set.
+   * `"ml_dsa_87"` for every key the server publishes. An open string, not a
+   * closed union, so a future algorithm decodes rather than failing the whole
+   * key set.
    */
   algorithm: string;
   /**
-   * The public half, standard base64 of the raw 32 bytes.
+   * The public half: standard base64 of the 2614-byte ML-DSA-87
+   * SubjectPublicKeyInfo DER (`id-ml-dsa-87` prefix + 2592-byte raw key).
    *
    * ⚠️ **Wire name `publicKey`** — the one camelCase field in an otherwise
    * snake_case resource.
    *
-   * ⚠️ This string, exactly as it appears here, is what the `kid` is the hash
-   * of — not its decoded bytes. See
-   * {@link import("../crypto/keyId.js").signingKeyId}.
+   * ⚠️ The `kid` is the first 8 bytes of SHA-384 over the *decoded* SPKI
+   * bytes. See {@link import("../crypto/keyId.js").signingKeyId}.
    */
   publicKey: string;
   /**

@@ -173,7 +173,7 @@ export function parseSignedPayload(
   const meta = (payload as { meta?: unknown }).meta;
   if (typeof meta !== "object" || meta === null || Array.isArray(meta)) {
     throw CheckoutError.invalidJson(
-      "payload is missing the signed 'meta' claims (this looks like a pre-v2 file)",
+      "payload is missing the signed 'meta' claims (this looks like a file from an older format)",
     );
   }
   const data = (payload as { data: unknown }).data;

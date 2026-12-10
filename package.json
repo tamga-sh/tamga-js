@@ -5,7 +5,7 @@
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=22.12"
+    "node": ">=24.8"
   },
   "packageManager": "pnpm@10.33.2",
   "main": "./dist/index.cjs",
@@ -55,8 +55,8 @@
     "doc-versions:check": "node scripts/doc-versions.mjs --check"
   },
   "dependencies": {
-    "@noble/curves": "^2.4.0",
-    "@noble/hashes": "^2.4.0"
+    "@noble/hashes": "^2.5.0",
+    "@noble/post-quantum": "^0.8.0"
   },
   "peerDependencies": {
     "koffi": "^3.4.0"

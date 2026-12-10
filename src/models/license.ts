@@ -61,7 +61,7 @@ export interface LicenseAttributes {
   protected: boolean;
   /**
    * Signing scheme for checkout files — see {@link
-   * import("./policy.js").LicenseScheme}. `null` means a legacy plain/unsigned key.
+   * import("./policy.js").LicenseScheme}. `null` means `ML_DSA_87_SIGN`.
    */
   scheme: string | null;
   /**

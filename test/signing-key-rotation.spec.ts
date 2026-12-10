@@ -5,7 +5,7 @@
  *
  * ⚠️ These files are built by this repository (`test/helpers/checkoutFixtures.ts`)
  * and are therefore **not** evidence of interop — see that file's header and
- * `test/fixtures/machine-file-v2/PROVENANCE.md`. They are used here for the
+ * `test/fixtures/ml-dsa/PROVENANCE.md`. They are used here for the
  * negative and structural space the server will not mint on demand: a file
  * naming a key nobody holds, and a file naming a key held by someone who did
  * not sign it. The wire-format claims they rest on are pinned elsewhere, by
@@ -13,22 +13,22 @@
  * vectors in `test/signing-key-id.spec.ts`.
  */
 
-import { ed25519 } from "@noble/curves/ed25519.js";
 import { describe, expect, it } from "vitest";
 
 import { SigningKeySet } from "../src/checkout/keySet.js";
 import { verifyLicenseFileWithKeySet } from "../src/checkout/licenseFile.js";
 import { verifyMachineFileWithKeySet } from "../src/checkout/machineFile.js";
-import { signingKeyId, UNBACKFILLED_ACCOUNT_KEY_ID } from "../src/crypto/keyId.js";
+import { signingKeyId } from "../src/crypto/keyId.js";
 import { deriveLicenseFileKey, deriveHkdfKey, MACHINE_FILE_KEY_SALT } from "../src/crypto/hkdf.js";
 import { CheckoutError, SigningKeyError } from "../src/errors.js";
 import { base64Decode, base64Encode } from "../src/internal/base64.js";
 import {
   buildLicensePem,
-  buildEd25519MachinePemWithKey,
+  buildMachinePemWithKey,
   licensePayloadJsonWithKid,
   machinePayloadJsonWithKid,
   licensePayloadJsonExpiringAt,
+  newSigningKey,
 } from "./helpers/checkoutFixtures.js";
 
 const ISSUED_AT = 1767225600;
@@ -53,7 +53,7 @@ function rewriteAlg(pem: string, alg: string): string {
 
 /** A keypair plus the base64 public key and the `kid` the server would name it by. */
 function signingKeypair(): { secretKey: Uint8Array; publicKeyB64: string; kid: string } {
-  const { secretKey, publicKey } = ed25519.keygen();
+  const { secretKey, publicKey } = newSigningKey();
   const publicKeyB64 = base64Encode(publicKey);
   return { secretKey, publicKeyB64, kid: signingKeyId(publicKeyB64) };
 }
@@ -178,54 +178,22 @@ describe("an unknown kid is a different incident from a forged signature", () =>
   });
 });
 
-describe("an account that never published a signing key", () => {
-  it("is its own condition, not a generic unknown key", async () => {
-    // `check_out_license.rs` signs with `unwrap_or_default()`, so every file
-    // such an account issues names `SHA-256("")`. "Your key set is stale" and
-    // "this server published no key at all" need different support responses:
-    // the first is fixable client-side, the second is not.
+describe("an old SHA-256 kid, as a pre-0.6.0 server stamped it", () => {
+  it("is an unknown key id like any other — no special case survives", async () => {
+    // The old servers named an account with no key SHA-256("") — a 16-hex id
+    // that names nothing now. It must read as a stale or foreign key set.
     const key = signingKeypair();
-    const pem = await buildLicensePem(
-      licensePayloadJsonWithKid(UNBACKFILLED_ACCOUNT_KEY_ID),
-      key.secretKey,
-    );
+    const pem = await buildLicensePem(licensePayloadJsonWithKid("e3b0c44298fc1c14"), key.secretKey);
     const keySet = SigningKeySet.fromPublicKeys([signingKeypair().publicKeyB64]);
 
     try {
       await verifyLicenseFileWithKeySet(pem, keySet, undefined, ISSUED_AT);
-      expect.unreachable("an empty-key file must not verify");
+      expect.unreachable("an unknown kid must not verify");
     } catch (error) {
       expect(error).toBeInstanceOf(SigningKeyError);
-      expect((error as SigningKeyError).kind).toBe("no-published-signing-key");
-      expect((error as SigningKeyError).keyId).toBe(UNBACKFILLED_ACCOUNT_KEY_ID);
-      expect((error as SigningKeyError).message).toMatch(/no published Ed25519 public key/);
+      expect((error as SigningKeyError).kind).toBe("unknown-key-id");
+      expect((error as SigningKeyError).keyId).toBe("e3b0c44298fc1c14");
     }
-  });
-
-  it("yields to a set that genuinely holds that id", async () => {
-    // The set is authoritative; the special case only refines a lookup that was
-    // going to fail anyway, and never rejects a key the caller supplied.
-    const key = signingKeypair();
-    const pem = await buildLicensePem(
-      licensePayloadJsonWithKid(UNBACKFILLED_ACCOUNT_KEY_ID),
-      key.secretKey,
-    );
-    const keySet = SigningKeySet.fromResources([
-      {
-        id: UNBACKFILLED_ACCOUNT_KEY_ID,
-        type: "signing-keys",
-        attributes: {
-          algorithm: "ed25519",
-          publicKey: key.publicKeyB64,
-          status: "active",
-          created: "2026-01-01T00:00:00Z",
-        },
-      },
-    ]);
-
-    await expect(
-      verifyLicenseFileWithKeySet(pem, keySet, undefined, ISSUED_AT),
-    ).resolves.toBeDefined();
   });
 });
 
@@ -287,13 +255,13 @@ describe("a payload with no usable kid claim", () => {
     }
   });
 
-  it("rejects a pre-v2 payload with no signed meta at all", async () => {
+  it("rejects an older-format payload with no signed meta at all", async () => {
     const key = signingKeypair();
     const pem = await buildLicensePem(JSON.stringify({ data: { id: "x" } }), key.secretKey);
     const keySet = SigningKeySet.fromPublicKeys([key.publicKeyB64]);
 
     await expect(verifyLicenseFileWithKeySet(pem, keySet, undefined, ISSUED_AT)).rejects.toThrow(
-      /pre-v2 file/,
+      /older format/,
     );
   });
 
@@ -322,7 +290,7 @@ describe("machine files through a key set", () => {
   it("verifies one signed before the rotation", async () => {
     const oldKey = signingKeypair();
     const newKey = signingKeypair();
-    const pem = await buildEd25519MachinePemWithKey(
+    const pem = await buildMachinePemWithKey(
       machinePayloadJsonWithKid(oldKey.kid),
       oldKey.secretKey,
     );
@@ -344,7 +312,7 @@ describe("machine files through a key set", () => {
       MACHINE_FILE_KEY_SALT,
       new TextEncoder().encode(FINGERPRINT),
     );
-    const pem = await buildEd25519MachinePemWithKey(
+    const pem = await buildMachinePemWithKey(
       machinePayloadJsonWithKid(key.kid),
       key.secretKey,
       encryptionKey,
@@ -366,7 +334,7 @@ describe("machine files through a key set", () => {
     const attacker = signingKeypair();
     const keySet = SigningKeySet.fromPublicKeys([trusted.publicKeyB64]);
 
-    const unknown = await buildEd25519MachinePemWithKey(
+    const unknown = await buildMachinePemWithKey(
       machinePayloadJsonWithKid("0f0f0f0f0f0f0f0f"),
       signingKeypair().secretKey,
     );
@@ -374,7 +342,7 @@ describe("machine files through a key set", () => {
       SigningKeyError,
     );
 
-    const forged = await buildEd25519MachinePemWithKey(
+    const forged = await buildMachinePemWithKey(
       machinePayloadJsonWithKid(trusted.kid),
       attacker.secretKey,
     );
@@ -383,36 +351,35 @@ describe("machine files through a key set", () => {
     );
   });
 
-  it("refuses a non-Ed25519 file rather than matching a kid that cannot describe it", async () => {
-    // Both checkout handlers compute the kid from the account's *Ed25519* key
-    // whatever scheme actually signed the bytes, so on an RSA- or ECDSA-signed
-    // file the claim names a key that did not sign it. Matching on it would be
-    // worse than useless.
+  it("refuses a file in an older format rather than matching its kid", async () => {
+    // A pre-0.6.0 file names a SHA-256 kid of a key that is no longer in any
+    // set; the exact alg gate must stop it before a key is even selected.
     const { buildMachinePem } = await import("./helpers/checkoutFixtures.js");
-    const { pem } = await buildMachinePem("ECDSA_P256_SIGN", machinePayloadJsonWithKid("00"));
+    const { pem } = await buildMachinePem(machinePayloadJsonWithKid("00"));
     const keySet = SigningKeySet.fromPublicKeys([signingKeypair().publicKeyB64]);
 
-    try {
-      await verifyMachineFileWithKeySet(pem, keySet, undefined, ISSUED_AT);
-      expect.unreachable("a key set cannot verify an ECDSA machine file");
-    } catch (error) {
-      expect(error).toBeInstanceOf(CheckoutError);
-      expect((error as CheckoutError).kind).toBe("unsupported-algorithm");
-      expect((error as CheckoutError).message).toMatch(/ecdsa-p256/);
+    for (const oldAlg of ["base64+ecdsa-p256+v2", "base64+ed25519+v2", "base64+rsa-pss+v2"]) {
+      try {
+        await verifyMachineFileWithKeySet(rewriteAlg(pem, oldAlg), keySet, undefined, ISSUED_AT);
+        expect.unreachable(`alg "${oldAlg}" must be refused`);
+      } catch (error) {
+        expect(error).toBeInstanceOf(CheckoutError);
+        expect((error as CheckoutError).kind).toBe("unsupported-algorithm");
+      }
     }
   });
 
-  it("still rejects a v1 alg, before any key is selected", async () => {
+  it("still rejects an unknown alg, before any key is selected", async () => {
     // `alg` is not covered by the signature, so this gate cannot lean on
     // signature validity — and the key-set path must not become a way round it.
     const key = signingKeypair();
-    const pem = await buildEd25519MachinePemWithKey(
+    const pem = await buildMachinePemWithKey(
       machinePayloadJsonWithKid(key.kid),
       key.secretKey,
     );
     const keySet = SigningKeySet.fromPublicKeys([key.publicKeyB64]);
 
-    for (const badAlg of ["base64+ed25519", "base64+ed25519+v2junk", "base64+ed25519+v3"]) {
+    for (const badAlg of ["base64+ml-dsa-87+v2", "base64+ecdsa-p384-sha256", "base64+ed25519", "ecdsa-p384-sha384"]) {
       const downgraded = rewriteAlg(pem, badAlg);
       try {
         await verifyMachineFileWithKeySet(downgraded, keySet, undefined, ISSUED_AT);
@@ -476,7 +443,7 @@ describe("a key set verifies before it decrypts", () => {
       MACHINE_FILE_KEY_SALT,
       new TextEncoder().encode(FINGERPRINT),
     );
-    const pem = await buildEd25519MachinePemWithKey(
+    const pem = await buildMachinePemWithKey(
       machinePayloadJsonWithKid(signer.kid),
       signer.secretKey,
       encryptionKey,

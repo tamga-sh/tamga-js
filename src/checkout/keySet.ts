@@ -1,9 +1,6 @@
 /**
- * {@link SigningKeySet} — the trusted Ed25519 keys an offline file is allowed
- * to have been signed by, indexed by the `kid` its claims name.
- *
- * Ground-truthed against `tamga-rust`'s `src/checkout/key_set.rs` (the
- * reference implementation for this SDK family).
+ * {@link SigningKeySet} — the trusted ML-DSA-87 keys an offline file is
+ * allowed to have been signed by, indexed by the `kid` its claims name.
  *
  * ## The defect this closes
  *
@@ -35,30 +32,24 @@
  * source is acceptable depends on who runs the code: see the trust-anchor note
  * on {@link SigningKeySet}.
  *
- * ## Ed25519 only
+ * ## ML-DSA-87 only
  *
- * Every key the server publishes is Ed25519, and `.lic` files are
- * Ed25519-signed regardless of the license's own `scheme`. A `.mach` file
- * signed under an RSA or ECDSA scheme cannot be verified through this path at
- * all — its key is neither published on the `signing-keys` route nor rotated,
- * so no set built from that route can hold it. See `src/models/signingKey.ts`.
+ * Every key the server publishes is an ML-DSA-87 key (`algorithm:
+ * "ml_dsa_87"`, SPKI DER), and licence files, machine files, offline proofs and
+ * signed validation responses are all signed with the account's active key —
+ * there is no per-licence scheme. A key set therefore verifies every signed
+ * format this SDK reads; what keeps one format from passing as another is the
+ * FIPS 204 context string each verifier passes (`SIGNING_CONTEXTS`).
  */
 
 import { CheckoutError, SigningKeyError } from "../errors.js";
-import { verifyEd25519 } from "../crypto/ed25519.js";
-import {
-  signingKeyId,
-  SIGNING_KEY_ID_LENGTH,
-  UNBACKFILLED_ACCOUNT_KEY_ID,
-} from "../crypto/keyId.js";
+import { isMlDsa87Spki, verifyMlDsa87, type SigningContext } from "../crypto/mlDsa.js";
+import { signingKeyId, SIGNING_KEY_ID_LENGTH } from "../crypto/keyId.js";
 import { base64Decode } from "../internal/base64.js";
 import type { SigningKey } from "../models/signingKey.js";
 
 /** The algorithm string the server writes for every key it publishes. */
-const ED25519_ALGORITHM = "ed25519";
-
-/** Raw Ed25519 public key length, in bytes. */
-const ED25519_PUBLIC_KEY_LENGTH = 32;
+const ML_DSA_87_ALGORITHM = "ml_dsa_87";
 
 /**
  * A published key whose resource `id` does not equal the `kid` computed from
@@ -76,7 +67,7 @@ export interface SigningKeyIdMismatch {
 }
 
 /**
- * A set of trusted Ed25519 public keys, indexed by `kid`.
+ * A set of trusted ML-DSA-87 public keys, indexed by `kid`.
  *
  * ⚠️ **Trust anchor.** An application installed on a customer's machine or
  * site must build this with {@link SigningKeySet.fromPublicKeys} from keys
@@ -99,7 +90,7 @@ export interface SigningKeyIdMismatch {
  * a vendor backend refetches.
  */
 export class SigningKeySet {
-  /** `kid` → raw 32-byte public key, in insertion order. */
+  /** `kid` → SPKI DER public key (2614 bytes), in insertion order. */
   private readonly entries: ReadonlyMap<string, Uint8Array>;
 
   private readonly mismatchList: readonly SigningKeyIdMismatch[];
@@ -113,8 +104,9 @@ export class SigningKeySet {
   }
 
   /**
-   * Builds a key set from public keys the caller holds, each standard base64 of
-   * the raw 32 bytes — the format the server publishes and stores.
+   * Builds a key set from public keys the caller holds, each the standard
+   * base64 of an ML-DSA-87 SubjectPublicKeyInfo DER (2614 bytes) — the format
+   * the server publishes as `mlDsa87PublicKey` and `attributes.publicKey`.
    *
    * Each key's `kid` is derived with
    * {@link import("../crypto/keyId.js").signingKeyId}, so this works with no
@@ -124,7 +116,7 @@ export class SigningKeySet {
    * either side of the rotation keep verifying.
    *
    * **Strict on purpose**, unlike {@link fromResources}: a key that is not
-   * valid base64 of exactly 32 bytes throws
+   * valid base64 of an ML-DSA-87 SPKI throws
    * {@link import("../errors.js").SigningKeyError} of kind `"invalid-key"`
    * rather than being skipped. A typo in a key pinned in an application binary
    * must fail loudly at startup, not silently produce a set that reports every
@@ -136,10 +128,10 @@ export class SigningKeySet {
   static fromPublicKeys(publicKeys: Iterable<string>): SigningKeySet {
     const entries = new Map<string, Uint8Array>();
     for (const publicKey of publicKeys) {
-      const bytes = decodeEd25519PublicKey(publicKey);
+      const bytes = decodeMlDsa87PublicKey(publicKey);
       if (bytes === undefined) {
         throw SigningKeyError.invalidKey(
-          `expected standard base64 of exactly ${ED25519_PUBLIC_KEY_LENGTH} bytes`,
+          "expected standard base64 of a 2614-byte ML-DSA-87 SubjectPublicKeyInfo",
         );
       }
       const kid = signingKeyId(publicKey);
@@ -165,7 +157,7 @@ export class SigningKeySet {
    *
    * **Lenient where {@link fromPublicKeys} is strict, and for the opposite
    * reason:** this input is the server's whole key history, and one unusable
-   * row — a future non-Ed25519 algorithm, a legacy key that does not decode —
+   * row — a future non-ML-DSA-87 algorithm, a legacy key that does not decode —
    * must not strand every file the account has already signed. Such entries are
    * skipped; a file naming one surfaces as an `"unknown-key-id"`
    * {@link import("../errors.js").SigningKeyError} with the `kid` in hand.
@@ -182,9 +174,9 @@ export class SigningKeySet {
 
     for (const resource of resources) {
       const { algorithm, publicKey } = resource.attributes;
-      if (algorithm.toLowerCase() !== ED25519_ALGORITHM) continue;
+      if (algorithm.toLowerCase() !== ML_DSA_87_ALGORITHM) continue;
 
-      const bytes = decodeEd25519PublicKey(publicKey);
+      const bytes = decodeMlDsa87PublicKey(publicKey);
       if (bytes === undefined) continue;
 
       // The served id is authoritative — it is literally the value the server
@@ -201,7 +193,7 @@ export class SigningKeySet {
   }
 
   /**
-   * The raw 32-byte public key this set holds under `kid`, or `undefined`.
+   * The SPKI DER public key (2614 bytes) this set holds under `kid`, or `undefined`.
    *
    * Matching is exact and case-sensitive: the server emits lowercase hex on
    * both sides, in the resource `id` and in the file's claim alike.
@@ -255,20 +247,20 @@ export class SigningKeySet {
 }
 
 /**
- * Decodes a standard-base64 Ed25519 public key to its raw 32 bytes, or
- * `undefined` if it is not valid base64 of exactly that length.
+ * Decodes a standard-base64 ML-DSA-87 SPKI public key, or `undefined` if it is
+ * not valid base64 of exactly the 2614-byte `id-ml-dsa-87` SPKI shape.
  *
  * Returns rather than throws so the two builders can impose their own,
  * deliberately opposite, policies on a bad key.
  */
-function decodeEd25519PublicKey(publicKeyBase64: string): Uint8Array | undefined {
+function decodeMlDsa87PublicKey(publicKeyBase64: string): Uint8Array | undefined {
   let bytes: Uint8Array;
   try {
     bytes = base64Decode(publicKeyBase64);
   } catch {
     return undefined;
   }
-  return bytes.length === ED25519_PUBLIC_KEY_LENGTH ? bytes : undefined;
+  return isMlDsa87Spki(bytes) ? bytes : undefined;
 }
 
 /**
@@ -286,7 +278,7 @@ export function isWellFormedKeyId(keyId: string): boolean {
 
 /**
  * Reads **only** the `kid` claim out of payload bytes — unverified ones when
- * labelling a failure, verified ones when asserting a v2 file names its key.
+ * labelling a failure, verified ones when asserting a file names its key.
  *
  * Deliberately a minimal probe rather than a full payload parse: the one value
  * taken from unverified bytes should be the one value needed to pick a key, and
@@ -313,7 +305,7 @@ export function probeKeyIdClaim(plaintext: Uint8Array): string {
   const meta = (payload as { meta?: unknown }).meta;
   if (typeof meta !== "object" || meta === null || Array.isArray(meta)) {
     throw CheckoutError.invalidJson(
-      "payload is missing the signed 'meta' claims (this looks like a pre-v2 file)",
+      "payload is missing the signed 'meta' claims (this looks like a file from an older format)",
     );
   }
   const kid = (meta as { kid?: unknown }).kid;
@@ -326,8 +318,9 @@ export function probeKeyIdClaim(plaintext: Uint8Array): string {
 }
 
 /**
- * Tries every key the set holds against `signature` over `message`, returning
- * the first that verifies, or `undefined` when none does.
+ * Tries every key the set holds against `signature` over `message` under the
+ * FIPS 204 `context` of the format being verified, returning the first key that
+ * verifies, or `undefined` when none does.
  *
  * This runs BEFORE a single byte of `enc` is decoded, so on the success path
  * nothing attacker-chosen ever reaches a decoder, a cipher or the JSON parser.
@@ -341,10 +334,11 @@ export function findVerifyingKey(
   keySet: SigningKeySet,
   message: Uint8Array,
   signature: Uint8Array,
+  context: SigningContext,
 ): Uint8Array | undefined {
   for (const keyId of keySet.keyIds) {
     const publicKey = keySet.find(keyId);
-    if (publicKey !== undefined && verifyEd25519(message, signature, publicKey)) return publicKey;
+    if (publicKey !== undefined && verifyMlDsa87(message, signature, publicKey, context)) return publicKey;
   }
   return undefined;
 }
@@ -358,8 +352,7 @@ export function findVerifyingKey(
  *
  * - the `kid` is held → `CheckoutError` `"crypto"`/`"signature"`: the file
  *   names a key we have and that key did not sign it. A forgery.
- * - the `kid` is `SHA-256("")` → `"no-published-signing-key"`; otherwise not
- *   held → `"unknown-key-id"`: a stale set, not a forgery.
+ * - the `kid` is not held → `"unknown-key-id"`: a stale set, not a forgery.
  * - the payload cannot be decoded, decrypted or parsed, or names no usable
  *   `kid` → `"crypto"`/`"signature"`: with nothing to label it by, the
  *   signature failure stands.
@@ -397,6 +390,5 @@ export async function labelKeySetFailure(
     return signatureFailure();
   }
   if (keySet.has(keyId)) return signatureFailure();
-  if (keyId === UNBACKFILLED_ACCOUNT_KEY_ID) return SigningKeyError.noPublishedSigningKey(keyId);
   return SigningKeyError.unknownKeyId(keyId);
 }

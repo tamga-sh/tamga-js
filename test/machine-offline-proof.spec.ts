@@ -14,11 +14,11 @@ describe("TamgaClient.generateOfflineProof", () => {
   it("defaults dataset to {} when none is supplied", async () => {
     const fetchMock = mockJsonApiResponse(
       { id: "m-1", type: "machines", attributes: {} },
-      { meta: { proof: "v1x0.abc" } },
+      { meta: { proof: "v3.abc" } },
     );
 
     const { proof } = await client().generateOfflineProof("m-1");
-    expect(proof).toBe("v1x0.abc");
+    expect(proof).toBe("v3.abc");
 
     const [url, init] = lastCall(fetchMock);
     expect(url.pathname).toBe("/v1/accounts/acct_1/machines/m-1/actions/generate-offline-proof");
@@ -28,7 +28,7 @@ describe("TamgaClient.generateOfflineProof", () => {
   it("sends the caller-supplied dataset", async () => {
     const fetchMock = mockJsonApiResponse(
       { id: "m-1", type: "machines", attributes: {} },
-      { meta: { proof: "v1x0.def" } },
+      { meta: { proof: "v3.def" } },
     );
     await client().generateOfflineProof("m-1", { cores: 4 });
     const [, init] = lastCall(fetchMock);

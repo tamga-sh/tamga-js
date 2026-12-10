@@ -4,7 +4,6 @@
  * only be reached after the signature has verified.
  */
 
-import { ed25519 } from "@noble/curves/ed25519.js";
 import { describe, expect, it } from "vitest";
 
 import { verifyAndDecryptLicenseFile } from "../src/checkout/licenseFile.js";
@@ -12,8 +11,7 @@ import { SigningKeySet } from "../src/checkout/keySet.js";
 import { verifyAndDecryptMachineFile } from "../src/checkout/machineFile.js";
 import { TamgaClient } from "../src/client.js";
 import { CheckoutError, ProofError } from "../src/errors.js";
-import { base64Encode } from "../src/internal/base64.js";
-import { verifyOfflineProofV2 } from "../src/proof.js";
+import { verifyOfflineProofV3 } from "../src/proof.js";
 import {
   buildLicensePem,
   buildMachinePem,
@@ -21,12 +19,14 @@ import {
   payloadJsonWithMeta,
   representativeLicensePayloadJson,
   representativeMachinePayloadJson,
+  newSigningKey,
 } from "./helpers/checkoutFixtures.js";
+import { CONTEXT, fixedKey, sign } from "./helpers/mlDsa.js";
 
 const NOW = 1_767_225_600 + 3600;
 
 async function licenseError(payloadJson: string): Promise<CheckoutError> {
-  const { secretKey, publicKey } = ed25519.keygen();
+  const { secretKey, publicKey } = newSigningKey();
   const pem = await buildLicensePem(payloadJson, secretKey);
   const error = await verifyAndDecryptLicenseFile(pem, publicKey, undefined, NOW).then(
     () => undefined,
@@ -42,7 +42,7 @@ describe("a correctly signed .lic with an unusable payload", () => {
   it.each([
     ["is not JSON", "this is not json", /invalid JSON/],
     ["has no data member", JSON.stringify({ meta: { iat: 1 } }), /expected \{"data"/],
-    ["has no meta claims (a pre-v2 file)", withoutMeta, /pre-v2/],
+    ["has no meta claims (an older-format file)", withoutMeta, /older format/],
     ["has a data member that is not an object", JSON.stringify({ data: [1], meta: { iat: 1 } }), /not a License object/],
     ["has data without attributes", JSON.stringify({ data: { id: "x" }, meta: { iat: 1 } }), /no 'attributes'/],
   ])("%s", async (_label, payload, message) => {
@@ -65,7 +65,7 @@ describe("a correctly signed .lic with an unusable payload", () => {
   });
 
   it("ignores a null expiry (a perpetual license)", async () => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const pem = await buildLicensePem(licensePayloadJsonWithAttributes({ expiry: null }), secretKey);
     await expect(verifyAndDecryptLicenseFile(pem, publicKey, undefined, NOW)).resolves.toBeDefined();
   });
@@ -73,30 +73,30 @@ describe("a correctly signed .lic with an unusable payload", () => {
 
 describe("a correctly signed .mach with an unusable payload", () => {
   it("refuses a payload with no data member", async () => {
-    const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", JSON.stringify({ meta: { iat: 1 } }));
-    await expect(verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW)).rejects.toMatchObject({
+    const { pem, publicKey } = await buildMachinePem(JSON.stringify({ meta: { iat: 1 } }));
+    await expect(verifyAndDecryptMachineFile(pem, publicKey, undefined, NOW)).rejects.toMatchObject({
       kind: "invalid-json",
     });
   });
 
   it("verifies the representative machine payload", async () => {
-    const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", representativeMachinePayloadJson());
-    await expect(verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW)).resolves.toBeDefined();
+    const { pem, publicKey } = await buildMachinePem(representativeMachinePayloadJson());
+    await expect(verifyAndDecryptMachineFile(pem, publicKey, undefined, NOW)).resolves.toBeDefined();
   });
 });
 
-describe("a correctly signed offline proof v2 with an unusable payload", () => {
-  const seed = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
-  const keySet = SigningKeySet.fromPublicKeys([base64Encode(ed25519.getPublicKey(seed))]);
+describe("a correctly signed offline proof v3 with an unusable payload", () => {
+  const key = fixedKey("payload-guards");
+  const keySet = SigningKeySet.fromPublicKeys([key.spkiBase64]);
   const b64url = (bytes: Uint8Array) =>
     Buffer.from(bytes).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  const sign = (segment: string) => b64url(ed25519.sign(new TextEncoder().encode(segment), seed));
+  const signSegment = (segment: string) => b64url(sign(new TextEncoder().encode(segment), key.secretKey, CONTEXT.offlineProof));
   const proofOf = (payload: unknown) => {
     const segment = b64url(new TextEncoder().encode(typeof payload === "string" ? payload : JSON.stringify(payload)));
-    return `v2.${segment}.${sign(segment)}`;
+    return `v3.${segment}.${signSegment(segment)}`;
   };
   const good = {
-    v: 2,
+    v: 3,
     iat: NOW,
     kid: "k",
     account: { id: "a" },
@@ -108,7 +108,7 @@ describe("a correctly signed offline proof v2 with an unusable payload", () => {
 
   function failure(proof: string): ProofError {
     try {
-      verifyOfflineProofV2(proof, keySet, expected);
+      verifyOfflineProofV3(proof, keySet, expected);
     } catch (error) {
       expect(error).toBeInstanceOf(ProofError);
       return error as ProofError;
@@ -117,13 +117,13 @@ describe("a correctly signed offline proof v2 with an unusable payload", () => {
   }
 
   it("accepts the well-formed payload (the helper is faithful)", () => {
-    expect(verifyOfflineProofV2(proofOf(good), keySet, expected).payload.license.expiry).toBeNull();
+    expect(verifyOfflineProofV3(proofOf(good), keySet, expected).payload.license.expiry).toBeNull();
   });
 
   it.each([
     ["is not JSON", "not json", /not valid JSON/],
     ["is not an object", [1], /not an object/],
-    ["has another version", { ...good, v: 3 }, /unsupported proof version/],
+    ["has another version", { ...good, v: 2 }, /unsupported proof version/],
     ["has a non-numeric iat", { ...good, iat: "x" }, /'iat'/],
     ["lacks a section", { ...good, machine: undefined }, /section is missing/],
     ["has a non-boolean suspended", { ...good, license: { ...good.license, suspended: "no" } }, /suspended/],
@@ -136,19 +136,19 @@ describe("a correctly signed offline proof v2 with an unusable payload", () => {
   });
 
   it("refuses a signature segment that is not base64url", () => {
-    expect(failure("v2.abc.%%%").kind).toBe("invalid-base64");
+    expect(failure("v3.abc.%%%").kind).toBe("invalid-base64");
   });
 
   it("refuses a correctly signed payload segment that is not base64url", () => {
     // Signed over the literal segment, so it is the decode — after the
     // signature — that refuses it.
-    expect(failure(`v2.%%%.${sign("%%%")}`).kind).toBe("invalid-base64");
+    expect(failure(`v3.%%%.${signSegment("%%%")}`).kind).toBe("invalid-base64");
   });
 
   it("refuses a signature segment that cannot decode", () => {
     // A single character is not a whole number of bits: `base64Decode` rejects it.
     const segment = b64url(new TextEncoder().encode(JSON.stringify(good)));
-    expect(failure(`v2.${segment}.A`).kind).toBe("invalid-base64");
+    expect(failure(`v3.${segment}.A`).kind).toBe("invalid-base64");
   });
 });
 

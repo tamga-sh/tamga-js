@@ -1,32 +1,33 @@
 /**
  * `.lic` offline license file parse/verify/decrypt pipeline.
  *
- * Ground-truthed against `tamga-rust`'s `src/checkout/license_file.rs` (the
- * reference implementation for this SDK family) and the Tamga API protocol
- * specification §4.
+ * Ground-truthed against the Tamga API protocol specification §4.
  *
  * **File format**:
  * ```text
  * -----BEGIN LICENSE FILE-----
- * <base64 of JSON: { "enc": "<base64>", "sig": "<base64 ed25519 sig over enc's UTF-8 bytes>", "alg": "<algorithm string>" }>
+ * <base64 of JSON: { "enc": "<base64>", "sig": "<base64 ML-DSA-87 signature, 4627 bytes, over enc's UTF-8 bytes>", "alg": "<algorithm string>" }>
  * -----END LICENSE FILE-----
  * ```
  *
- * **Format v2, and why v1 files are refused.** In v1 the `ttl`/`expiry` a
- * caller asked for lived only in the JSON:API envelope *around* the
- * certificate, never inside the signed bytes. A 24-hour trial file was
- * therefore cryptographically valid forever: the client is the attacker, so
- * any check built on the envelope is bypassed by keeping — or redistributing —
- * the raw `certificate` string. v2 moves `iat`/`exp`/`jti`/`kid` inside the
- * signature. Accepting both formats would give the old behaviour back, so a
- * file whose `alg` lacks the `+v2` suffix is rejected.
+ * **The signed claims.** `iat`/`exp`/`jti`/`kid` live inside the signature, so
+ * the expiry a file carries cannot be edited by whoever holds it — the
+ * envelope's `ttl`/`expiry` are unsigned metadata. Files from before API 0.6.0
+ * (Ed25519, RSA or ECDSA, `+v2` alg strings) are not accepted at all.
  *
- * `alg` is exactly `"base64+ed25519+v2"` (plain) or `"aes-256-gcm+ed25519+v2"`
- * (encrypted) — **Ed25519 only** for the checkout signature, independent of
- * the license's own key `scheme`.
+ * `alg` is exactly `"base64+ml-dsa-87"` (plain) or `"aes-256-gcm+ml-dsa-87"`
+ * (encrypted) — **ML-DSA-87 only**. The gate is an exact string match with no
+ * fallback: `alg` is not covered by the signature, so a verifier that accepted
+ * an older `alg` under a code path that pins ML-DSA-87 would be trusting
+ * attacker-controlled input to choose its policy.
+ *
+ * The signature is verified with the FIPS 204 context string
+ * `tamga/license-file/v1`, chosen by the `BEGIN LICENSE FILE` label and the
+ * function that was called, never by the payload. A machine file relabelled as
+ * a licence file therefore fails, even though one key signs both.
  *
  * ⚠️ CRITICAL — the single highest-risk interop bug in a from-scratch
- * reimplementation of this format: the Ed25519 signature covers `enc`'s
+ * reimplementation of this format: the ML-DSA signature covers `enc`'s
  * ASCII/UTF-8 **string** bytes (the base64 string itself), NOT the
  * base64-decoded payload bytes. Verifying against the decoded bytes will
  * silently accept forged files in some cases and reject valid ones in
@@ -36,18 +37,19 @@
  * 1. Strip the `-----BEGIN/END LICENSE FILE-----` PEM markers.
  * 2. Base64-decode the body → parse the inner `{ enc, sig, alg }` JSON.
  * 3. Base64-decode `sig`.
- * 4. Ed25519-verify `sig` against **`enc`'s ASCII/UTF-8 bytes — the base64
+ * 4. ML-DSA-87-verify `sig` (exactly 4627 bytes, pure, context
+ *    `tamga/license-file/v1`) against **`enc`'s ASCII/UTF-8 bytes — the base64
  *    STRING itself, not its decoded bytes**.
  * 5. Base64-decode `enc`.
  * 6. If `alg` contains `aes-256-gcm`: split `nonce(12B) ‖ ciphertext ‖
  *    tag(16B)`, AES-256-GCM-open with the key from
  *    `src/crypto/hkdf.ts::deriveLicenseFileKey` — HKDF-SHA256 (RFC 5869) with
  *    `salt = "tamga:license-file-key-v1"`, `ikm = <license key>`,
- *    `info = "license-file"`. The pre-v2 zero-pad/truncate transform is gone,
+ *    `info = "license-file"`. The zero-pad/truncate transform is gone,
  *    not deprecated; there is no code path that still produces that key.
  * 7. Parse the resulting bytes as `{"data": <License>, "meta": <claims>}`.
  * 8. **Enforce `meta.exp`.** Steps 1-7 only establish that the file is
- *    authentic; without this step v2 buys nothing over v1.
+ *    authentic; without this step the signed `exp` buys nothing.
  *
  * Other gotchas preserved here (doc comments, and enforced where code can):
  * - `includes` on the checkout response is **always `[]`** — there is no
@@ -65,7 +67,7 @@
  */
 
 import { CheckoutError } from "../errors.js";
-import { verifyEd25519 } from "../crypto/ed25519.js";
+import { SIGNING_CONTEXTS, verifyMlDsa87 } from "../crypto/mlDsa.js";
 import { decryptAesGcm } from "../crypto/aesGcm.js";
 import { deriveLicenseFileKey } from "../crypto/hkdf.js";
 import { base64Decode } from "../internal/base64.js";
@@ -91,8 +93,13 @@ const PEM_FOOTER = "-----END LICENSE FILE-----";
 const NONCE_LENGTH = 12;
 const TAG_LENGTH = 16;
 
-/** Discriminated `alg` values for `.lic` files — Ed25519 only. */
-export type LicenseFileAlgorithm = "base64+ed25519+v2" | "aes-256-gcm+ed25519+v2";
+/** The plain `alg` of a licence or machine file. */
+export const ALG_PLAIN = "base64+ml-dsa-87";
+/** The encrypted `alg` of a licence or machine file. */
+export const ALG_ENCRYPTED = "aes-256-gcm+ml-dsa-87";
+
+/** Discriminated `alg` values for `.lic` files — ML-DSA-87 only. */
+export type LicenseFileAlgorithm = typeof ALG_PLAIN | typeof ALG_ENCRYPTED;
 
 /** Parsed-but-unverified `.lic` file envelope. */
 export interface ParsedLicenseFile {
@@ -114,7 +121,7 @@ export interface LicenseFileResource {
 export interface LicenseFile {
   /** The PEM-wrapped `.lic` certificate string — pass to {@link verifyAndDecryptLicenseFile}. */
   certificate: string;
-  /** `"base64+ed25519+v2"` or `"aes-256-gcm+ed25519+v2"`, matching `certificate`'s inner `alg` field. */
+  /** `"base64+ml-dsa-87"` or `"aes-256-gcm+ml-dsa-87"`, matching `certificate`'s inner `alg` field. */
   algorithm: LicenseFileAlgorithm;
   /**
    * **Always `[]`** — there is no working `include[]` param despite this
@@ -170,12 +177,12 @@ export function parseLicenseFile(pem: string): ParsedLicenseFile {
 
 /**
  * The `alg` gate. Runs before any key or signature work on every entry point,
- * single-key and key-set alike, so a v1 file gets the same answer whichever
- * key it meets. Exactly two strings are legal; there is no v1 fallback — see
- * the module doc for why.
+ * single-key and key-set alike, so an older file gets the same answer whichever
+ * key it meets. Exactly two strings are legal; there is no fallback — see the
+ * module doc for why.
  */
 function assertSupportedLicenseFileAlg(alg: string): LicenseFileAlgorithm {
-  if (alg === "base64+ed25519+v2" || alg === "aes-256-gcm+ed25519+v2") return alg;
+  if (alg === ALG_PLAIN || alg === ALG_ENCRYPTED) return alg;
   throw CheckoutError.unsupportedAlgorithm(alg);
 }
 
@@ -192,14 +199,15 @@ function decodeSignature(sig: string): Uint8Array {
  * string or a {@link LicenseFileResource}'s `certificate` field), returning
  * the embedded {@link License} once the signature (and decryption, if
  * encrypted) has checked out. Works fully offline — no network access
- * required — once `ed25519PublicKey` is embedded in the calling
- * application.
+ * required — once `publicKey` is embedded in the calling application. That is
+ * the account's ML-DSA-87 public key as SubjectPublicKeyInfo DER (the 2614
+ * bytes of the base64 `mlDsa87PublicKey` the API publishes).
  *
- * `licenseKey` is required only for the encrypted (`aes-256-gcm+ed25519`)
- * variant; omit it for a plain (`base64+ed25519`) file.
+ * `licenseKey` is required only for the encrypted (`aes-256-gcm+ml-dsa-87`)
+ * variant; omit it for a plain (`base64+ml-dsa-87`) file.
  *
- * Only format v2 is accepted: `alg` must carry the `+v2` suffix and the signed
- * payload must carry its `meta` claims. A v1 file is rejected outright, with no
+ * Only those two `alg` strings are accepted, and the signed payload must carry
+ * its `meta` claims. A file from before API 0.6.0 is rejected outright, with no
  * fallback — see the module doc comment for why.
  *
  * `meta.exp` is enforced here, not left to the caller: expiry is checked
@@ -208,25 +216,25 @@ function decodeSignature(sig: string): Uint8Array {
  * `CheckoutError` of kind `"expired"`.
  *
  * See the module doc comment for the full verification flow this implements,
- * and `src/crypto/ed25519.ts` for the critical signing gotcha: the signature
+ * and `src/crypto/mlDsa.ts` for the encodings and the context string. The critical signing gotcha: the signature
  * covers the base64 **string**, not its decoded bytes. The AES key comes from
  * `src/crypto/hkdf.ts::deriveLicenseFileKey` (HKDF-SHA256).
  */
 export async function verifyAndDecryptLicenseFile(
   pem: string,
-  ed25519PublicKey: Uint8Array,
+  publicKey: Uint8Array,
   licenseKey?: string,
   now?: number,
   options: LicenseVerifyOptions = {},
 ): Promise<License> {
-  return (await verifyLicenseFileWithClaims(pem, ed25519PublicKey, licenseKey, now, options))
+  return (await verifyLicenseFileWithClaims(pem, publicKey, licenseKey, now, options))
     .license;
 }
 
 /**
  * The claims carried *inside* the signed bytes.
  *
- * These are the point of format v2: unlike the response envelope, they cannot
+ * These are the point of the signed format: unlike the response envelope, they cannot
  * be edited by whoever holds the file.
  */
 export interface LicenseFileClaims {
@@ -268,7 +276,7 @@ export interface VerifiedLicenseFile {
  */
 export async function verifyLicenseFileWithClaims(
   pem: string,
-  ed25519PublicKey: Uint8Array,
+  publicKey: Uint8Array,
   licenseKey?: string,
   now?: number,
   options: LicenseVerifyOptions = {},
@@ -278,9 +286,9 @@ export async function verifyLicenseFileWithClaims(
   const sigBytes = decodeSignature(cert.sig);
 
   // ⚠️ The signature covers `enc`'s ASCII/UTF-8 STRING bytes — the base64
-  // STRING itself, never its decoded bytes. See src/crypto/ed25519.ts.
+  // STRING itself, never its decoded bytes.
   const encStringBytes = new TextEncoder().encode(cert.enc);
-  if (!verifyEd25519(encStringBytes, sigBytes, ed25519PublicKey)) {
+  if (!verifyMlDsa87(encStringBytes, sigBytes, publicKey, SIGNING_CONTEXTS.licenseFile)) {
     throw CheckoutError.cryptoFailure("signature verification failed", "signature");
   }
 
@@ -291,7 +299,7 @@ export async function verifyLicenseFileWithClaims(
 
 /** Step 2 of the check order: an unsigned `alg` can only fail closed here. */
 function assertEncryptionRequirement(alg: LicenseFileAlgorithm, options: LicenseVerifyOptions): void {
-  if (options.requireEncrypted === true && alg === "base64+ed25519+v2") {
+  if (options.requireEncrypted === true && alg === ALG_PLAIN) {
     throw CheckoutError.encryptionRequired();
   }
 }
@@ -306,9 +314,8 @@ function assertEncryptionRequirement(alg: LicenseFileAlgorithm, options: License
  * outcomes:
  *
  * - no held key verifies the signature and the `kid` is not in the set →
- *   {@link import("../errors.js").SigningKeyError} of kind `"unknown-key-id"`
- *   (or `"no-published-signing-key"` when the file names the id of an empty
- *   key). Ship an application update carrying the new key (a vendor backend
+ *   {@link import("../errors.js").SigningKeyError} of kind `"unknown-key-id"`.
+ *   Ship an application update carrying the new key (a vendor backend
  *   may refetch its key set) — do not accuse the file;
  * - no held key verifies and the `kid` *is* in the set →
  *   {@link import("../errors.js").CheckoutError} of kind `"crypto"` with
@@ -352,7 +359,7 @@ export async function verifyLicenseFileWithKeySet(
   // ⚠️ Every held key against `enc`'s STRING bytes, before a byte of `enc`
   // is decoded — the same order as the single-key path.
   const encStringBytes = new TextEncoder().encode(cert.enc);
-  if (findVerifyingKey(keySet, encStringBytes, sigBytes) === undefined) {
+  if (findVerifyingKey(keySet, encStringBytes, sigBytes, SIGNING_CONTEXTS.licenseFile) === undefined) {
     // No held key signed this. `enc` is opened now, and only now, and only
     // so the `kid` it names can label the failure.
     throw await labelKeySetFailure(keySet, () =>
@@ -362,8 +369,8 @@ export async function verifyLicenseFileWithKeySet(
 
   assertEncryptionRequirement(alg, options);
   const plaintext = await decodeLicenseFilePlaintext(cert, alg, licenseKey);
-  // Every v2 file names its key. A verified payload without a `kid` is
-  // malformed, not merely unlabelled — the same rule as tamga-rust's `finish`.
+  // Every file names its key. A verified payload without a `kid` is
+  // malformed, not merely unlabelled.
   probeKeyIdClaim(plaintext);
   return finishLicenseFile(plaintext, alg, licenseKey, now, options);
 }
@@ -390,7 +397,7 @@ async function decodeLicenseFilePlaintext(
     throw CheckoutError.invalidBase64();
   }
 
-  if (alg === "base64+ed25519+v2") {
+  if (alg === ALG_PLAIN) {
     return encBytes;
   }
   if (licenseKey === undefined) {
@@ -436,7 +443,7 @@ function finishLicenseFile(
   // decryption.)
   const embeddedKey = attributes.key;
   if (
-    alg === "base64+ed25519+v2" &&
+    alg === ALG_PLAIN &&
     licenseKey !== undefined &&
     typeof embeddedKey === "string" &&
     !constantTimeEqual(licenseKey, embeddedKey)

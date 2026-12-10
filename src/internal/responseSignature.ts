@@ -1,18 +1,28 @@
 /**
- * Verification of signed validation responses (an RFC 9421 subset, Ed25519
+ * Verification of signed validation responses (an RFC 9421 subset, ML-DSA-87
  * only).
  *
  * The three validate endpoints sign their reply when the request carries
- * `Tamga-Accept-Signature: algorithm="ed25519"; nonce="<nonce>"`. The server
- * answers with `Content-Digest`, `Signature-Input` and `Signature` in one exact
- * canonical form, which is why this parser is a strict match and not a general
- * structured-field parser: anything it does not recognise is a failure.
+ * `Tamga-Accept-Signature: algorithm="ml-dsa-87"; nonce="<nonce>"`. A signed
+ * `2xx` reply keeps its status but replaces its body with the envelope
+ *
+ * ```json
+ * {"meta":{"signed":{"body":"<b64>","content_digest":"sha-512=:…:","signature_input":"sig1=(…)…","signature":"sig1=:<b64>:"}}}
+ * ```
+ *
+ * and sends no signature headers (a 4627-byte signature is too large for a
+ * reverse proxy's default response-header buffer). `body` is the response the
+ * endpoint would have sent unsigned; it is handed to the caller only after
+ * every check below has passed. The parser is a strict match, not a general
+ * structured-field or JSON parser: anything it does not recognise, an unknown
+ * member or a duplicated key included, is a failure, so a relay cannot add an
+ * unsigned `data` or `meta.valid` beside a genuine envelope.
  */
 
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha512 } from "@noble/hashes/sha2.js";
 
-import { findVerifyingKey, type SigningKeySet } from "../checkout/keySet.js";
-import { verifyEd25519 } from "../crypto/ed25519.js";
+import type { SigningKeySet } from "../checkout/keySet.js";
+import { ML_DSA_87_SIGNATURE_LENGTH, SIGNING_CONTEXTS, verifyMlDsa87 } from "../crypto/mlDsa.js";
 import { ResponseSignatureError } from "../errors.js";
 import { base64Decode, base64Encode } from "./base64.js";
 import { getWebCrypto } from "./webcrypto.js";
@@ -22,13 +32,14 @@ export interface ResponseSigningConfig {
   /**
    * Keys the signatures are checked against. Build it from keys compiled into
    * your application (`SigningKeySet.fromPublicKeys`); see
-   * {@link import("../client.js").TamgaClient.getSigningKeySet}.
+   * {@link import("../client.js").TamgaClient.getSigningKeySet}. Only the key
+   * whose `kid` equals the signature's `keyid` is used.
    */
   keySet: SigningKeySet;
   /**
-   * Fail with `RESPONSE_SIGNATURE_MISSING` when a validation response carries
-   * no signature. Default `false`, which passes an unsigned response through
-   * unverified: set it to `true`, or a server that simply drops the headers
+   * Fail with `RESPONSE_SIGNATURE_MISSING` when a validation response is not a
+   * signed envelope. Default `false`, which passes an unsigned response through
+   * unverified: set it to `true`, or a relay that simply strips the envelope
    * downgrades you silently.
    */
   require?: boolean;
@@ -36,26 +47,22 @@ export interface ResponseSigningConfig {
   generateNonce?: () => string | Promise<string>;
 }
 
-/** Maximum distance between the signature's `created` and the signed `meta.ts`. */
+/** Maximum distance between the signature's `created` and the signed `ts`. */
 const MAX_CREATED_SKEW_SECONDS = 60;
 
 /** 4-component form: the reply to a request that carried no body. */
 const SIGNATURE_INPUT_NO_BODY =
-  /^sig1=\("@status" "content-digest" "@method";req "@path";req\);created=(\d{1,12});keyid="([0-9a-f]{16})";alg="ed25519";nonce="([A-Za-z0-9_-]{16,64})"$/;
+  /^sig1=\("@status" "content-digest" "@method";req "@path";req\);created=([0-9]{1,12});keyid="([0-9a-f]{16})";alg="ml-dsa-87";nonce="([A-Za-z0-9_-]{16,64})"$/;
 
 /** 5-component form: the reply to a request with a body, which it binds. */
 const SIGNATURE_INPUT_WITH_BODY =
-  /^sig1=\("@status" "content-digest" "@method";req "@path";req "content-digest";req\);created=(\d{1,12});keyid="([0-9a-f]{16})";alg="ed25519";nonce="([A-Za-z0-9_-]{16,64})"$/;
+  /^sig1=\("@status" "content-digest" "@method";req "@path";req "content-digest";req\);created=([0-9]{1,12});keyid="([0-9a-f]{16})";alg="ml-dsa-87";nonce="([A-Za-z0-9_-]{16,64})"$/;
 
 const SIGNATURE_PATTERN = /^sig1=:([A-Za-z0-9+/]+={0,2}):$/;
 
 const NONCE_BYTES = 24;
-const ED25519_SIGNATURE_LENGTH = 64;
 
-/**
- * 24 CSPRNG bytes as unpadded base64url — 32 characters. Async because Node 18
- * has no `globalThis.crypto`; see `getWebCrypto`.
- */
+/** 24 CSPRNG bytes as unpadded base64url — 32 characters. */
 export async function generateNonce(): Promise<string> {
   const bytes = new Uint8Array(NONCE_BYTES);
   (await getWebCrypto()).getRandomValues(bytes);
@@ -64,13 +71,133 @@ export async function generateNonce(): Promise<string> {
 
 /** The `Tamga-Accept-Signature` header value for `nonce`. */
 export function acceptSignatureHeader(nonce: string): string {
-  return `algorithm="ed25519"; nonce="${nonce}"`;
+  return `algorithm="ml-dsa-87"; nonce="${nonce}"`;
 }
 
 /** `/v1/...` out of a request pathname, so a path-prefixing proxy still matches. */
 export function signedPath(pathname: string): string {
   const index = pathname.indexOf("/v1/");
   return index < 0 ? pathname : pathname.slice(index);
+}
+
+/** The four members of `meta.signed`. */
+export interface SignedEnvelope {
+  body: string;
+  content_digest: string;
+  signature_input: string;
+  signature: string;
+}
+
+const ENVELOPE_FIELDS: readonly (keyof SignedEnvelope)[] = [
+  "body",
+  "content_digest",
+  "signature_input",
+  "signature",
+];
+
+/**
+ * A strict reader for exactly `{"meta":{"signed":{four strings}}}`: objects and
+ * strings only, every member required and named, no duplicate keys, nothing
+ * after the closing brace. `JSON.parse` cannot be used for this because it
+ * keeps the last of two duplicated keys without saying so.
+ */
+class EnvelopeReader {
+  private pos = 0;
+
+  constructor(private readonly text: string) {}
+
+  read(): SignedEnvelope {
+    const top = this.object(["meta"], (name) => (name === "meta" ? this.metaObject() : undefined));
+    this.whitespace();
+    if (this.pos !== this.text.length) this.fail("trailing data after the envelope");
+    return top.meta as SignedEnvelope;
+  }
+
+  private metaObject(): SignedEnvelope {
+    const meta = this.object(["signed"], () => this.signedObject());
+    return meta.signed as SignedEnvelope;
+  }
+
+  private signedObject(): SignedEnvelope {
+    return this.object(ENVELOPE_FIELDS, () => this.string()) as unknown as SignedEnvelope;
+  }
+
+  private object(
+    names: readonly string[],
+    value: (name: string) => unknown,
+  ): Record<string, unknown> {
+    const result: Record<string, unknown> = {};
+    const seen = new Set<string>();
+    this.expect("{");
+    this.whitespace();
+    if (this.peek() === "}") this.fail("an envelope object is empty");
+    for (;;) {
+      this.whitespace();
+      const name = this.string();
+      if (!names.includes(name)) this.fail(`unexpected member ${JSON.stringify(name)}`);
+      if (seen.has(name)) this.fail(`duplicated member ${JSON.stringify(name)}`);
+      seen.add(name);
+      this.whitespace();
+      this.expect(":");
+      this.whitespace();
+      result[name] = value(name);
+      this.whitespace();
+      if (this.peek() === ",") {
+        this.pos++;
+        continue;
+      }
+      this.expect("}");
+      break;
+    }
+    if (seen.size !== names.length) this.fail("an envelope member is missing");
+    return result;
+  }
+
+  private string(): string {
+    if (this.peek() !== '"') this.fail("expected a string");
+    const start = this.pos;
+    this.pos++;
+    while (this.pos < this.text.length) {
+      const ch = this.text[this.pos];
+      if (ch === "\\") {
+        this.pos += 2;
+        continue;
+      }
+      this.pos++;
+      if (ch === '"') {
+        try {
+          return JSON.parse(this.text.slice(start, this.pos)) as string;
+        } catch {
+          this.fail("malformed string");
+        }
+      }
+    }
+    return this.fail("unterminated string");
+  }
+
+  private whitespace(): void {
+    while (this.pos < this.text.length && " \t\n\r".includes(this.text[this.pos] as string)) this.pos++;
+  }
+
+  private peek(): string | undefined {
+    return this.text[this.pos];
+  }
+
+  private expect(ch: string): void {
+    if (this.peek() !== ch) this.fail(`expected ${JSON.stringify(ch)}`);
+    this.pos++;
+  }
+
+  private fail(reason: string): never {
+    throw ResponseSignatureError.invalid(`the body is not the signed envelope: ${reason}`);
+  }
+}
+
+/** Whether a parsed body carries `meta.signed` at all, i.e. claims to be signed. */
+function claimsToBeSigned(body: unknown): boolean {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return false;
+  const meta = (body as { meta?: unknown }).meta;
+  return typeof meta === "object" && meta !== null && Object.hasOwn(meta, "signed");
 }
 
 /** The `meta.ts` (or flat `ts`, for quick-validate) of a response body, in Unix seconds. */
@@ -86,13 +213,21 @@ function bodyTimestamp(body: unknown): number | undefined {
   return Number.isNaN(millis) ? undefined : millis / 1000;
 }
 
+function decodeStrictBase64(value: string, what: string): Uint8Array {
+  if (value !== value.trim()) throw ResponseSignatureError.invalid(`${what} is not valid base64`);
+  try {
+    return base64Decode(value);
+  } catch {
+    throw ResponseSignatureError.invalid(`${what} is not valid base64`);
+  }
+}
+
 export interface SignedResponse {
   status: number;
-  headers: Headers;
-  /** The raw body bytes, exactly as received. */
-  bytes: Uint8Array;
+  /** The response body text, after any transport decompression. */
+  text: string;
   method: string;
-  /** The request URL's pathname. */
+  /** The request URL's pathname, exactly as it went on the wire. */
   pathname: string;
   /** The nonce this request sent. */
   nonce: string;
@@ -105,102 +240,98 @@ export interface SignedResponse {
 }
 
 /**
- * Verifies `response` per the contract, or throws
- * {@link ResponseSignatureError} (`missing` when `require` is set and there is
- * no signature at all, `invalid` for every other failure).
+ * Verifies `response` per the contract (sdk.md §2a) and returns the decoded
+ * inner body text — the response the endpoint would have sent unsigned.
  *
- * Returns `false` when the response carries no signature and none is required:
- * the caller then passes it through unverified. The local clock is never read.
+ * Returns `undefined` when the body does not claim to be signed (it has no
+ * `meta.signed`) and none is required: the caller then uses the body as it
+ * came, unverified. Throws {@link ResponseSignatureError} `missing` when a
+ * signature is required and absent, and `invalid` for every other failure; a
+ * failure never yields the unverified body. The local clock is never read.
  */
 export function verifyResponseSignature(
   response: SignedResponse,
   config: ResponseSigningConfig,
-): boolean {
-  const signatureInput = response.headers.get("Signature-Input");
-  const signature = response.headers.get("Signature");
-  const contentDigest = response.headers.get("Content-Digest");
-
-  if (signatureInput === null && signature === null && contentDigest === null) {
+): string | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(response.text);
+  } catch {
+    parsed = undefined;
+  }
+  if (!claimsToBeSigned(parsed)) {
     if (config.require === true) throw ResponseSignatureError.missing();
-    return false;
-  }
-  if (signatureInput === null || signature === null || contentDigest === null) {
-    throw ResponseSignatureError.invalid("a signature header is missing");
+    return undefined;
   }
 
-  // A signed reply carries no content-coding: the digest is over the bytes the
-  // server sent. A coded reply (whose wire bytes `fetch` may already have
-  // decompressed before we see them) cannot be checked against that digest, so
-  // it is refused rather than hashed as something it is not.
-  const coding = (response.headers.get("Content-Encoding") ?? "").trim().toLowerCase();
-  if (coding !== "" && coding !== "identity") {
-    throw ResponseSignatureError.invalid("the reply is content-coded, so its digest cannot be checked");
-  }
+  // 1. Strict shape, then the original body.
+  const envelope = new EnvelopeReader(response.text).read();
+  const bodyBytes = decodeStrictBase64(envelope.body, "body");
 
-  // 1. The form is chosen by what was sent. The other form — in particular a
+  // 2. The form is chosen by what was sent. The other form — in particular a
   // 4-component reply to a request that had a body — is a downgrade.
   const sentBody = response.requestBody !== undefined && response.requestBody.length > 0;
-  const input = (sentBody ? SIGNATURE_INPUT_WITH_BODY : SIGNATURE_INPUT_NO_BODY).exec(signatureInput);
-  if (input === null) throw ResponseSignatureError.invalid("Signature-Input is not in the expected form");
+  const input = (sentBody ? SIGNATURE_INPUT_WITH_BODY : SIGNATURE_INPUT_NO_BODY).exec(
+    envelope.signature_input,
+  );
+  if (input === null) throw ResponseSignatureError.invalid("signature_input is not in the expected form");
   const [, createdText, keyId, nonce] = input as unknown as [string, string, string, string];
 
+  // 3.
   if (nonce !== response.nonce) {
     throw ResponseSignatureError.invalid("nonce does not match this request");
   }
 
-  const expectedDigest = `sha-256=:${base64Encode(sha256(response.bytes))}:`;
-  if (contentDigest !== expectedDigest) {
-    throw ResponseSignatureError.invalid("Content-Digest does not match the body");
+  // 4.
+  const expectedDigest = `sha-512=:${base64Encode(sha512(bodyBytes))}:`;
+  if (envelope.content_digest !== expectedDigest) {
+    throw ResponseSignatureError.invalid("content_digest does not match the body");
   }
 
-  const signatureMatch = SIGNATURE_PATTERN.exec(signature);
-  if (signatureMatch === null) throw ResponseSignatureError.invalid("Signature is not in the expected form");
-  let signatureBytes: Uint8Array;
-  try {
-    signatureBytes = base64Decode(signatureMatch[1] as string);
-  } catch {
-    throw ResponseSignatureError.invalid("Signature is not valid base64");
-  }
-  if (signatureBytes.length !== ED25519_SIGNATURE_LENGTH) {
-    throw ResponseSignatureError.invalid("Signature has the wrong length");
-  }
-
-  const params = signatureInput.slice("sig1=".length);
-  // 4. Built from this SDK's own request, never from the response: the request
-  // digest is recomputed from the bytes that were sent and is not a header.
+  // 5. Built from this SDK's own request, never from the response.
   const base = [
     `"@status": ${response.status}`,
-    `"content-digest": ${contentDigest}`,
+    `"content-digest": ${envelope.content_digest}`,
     `"@method";req: ${response.method.toUpperCase()}`,
     `"@path";req: ${signedPath(response.pathname)}`,
     ...(sentBody
-      ? [`"content-digest";req: sha-256=:${base64Encode(sha256(response.requestBody as Uint8Array))}:`]
+      ? [`"content-digest";req: sha-512=:${base64Encode(sha512(response.requestBody as Uint8Array))}:`]
       : []),
-    `"@signature-params": ${params}`,
+    `"@signature-params": ${envelope.signature_input.slice("sig1=".length)}`,
   ].join("\n");
+
+  // 6. The `keyid` key and no other: trying every key would let a verdict
+  // signed with a retired key that is still in the set pass forever.
+  const signatureMatch = SIGNATURE_PATTERN.exec(envelope.signature);
+  if (signatureMatch === null) throw ResponseSignatureError.invalid("signature is not in the expected form");
+  const signatureBytes = decodeStrictBase64(signatureMatch[1] as string, "signature");
+  if (signatureBytes.length !== ML_DSA_87_SIGNATURE_LENGTH) {
+    throw ResponseSignatureError.invalid("signature has the wrong length");
+  }
+  const key = config.keySet.find(keyId);
+  if (key === undefined) {
+    throw ResponseSignatureError.invalid(`the key set holds no key with kid ${keyId}`);
+  }
   const message = new TextEncoder().encode(base);
-  // The `keyid` names the likely key; every other held key is still tried,
-  // so a stale label cannot lock out a genuine signature.
-  const named = config.keySet.find(keyId);
-  const verified =
-    (named !== undefined && verifyEd25519(message, signatureBytes, named)) ||
-    findVerifyingKey(config.keySet, message, signatureBytes) !== undefined;
-  if (!verified) {
-    throw ResponseSignatureError.invalid("signature does not verify against any key in the key set");
+  if (!verifyMlDsa87(message, signatureBytes, key, SIGNING_CONTEXTS.validationResponse)) {
+    throw ResponseSignatureError.invalid("signature does not verify");
   }
 
+  // 7. Both values are signed, so the local clock is not involved.
+  let bodyText: string;
   let body: unknown;
   try {
-    body = JSON.parse(new TextDecoder().decode(response.bytes));
+    bodyText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bodyBytes);
+    body = JSON.parse(bodyText);
   } catch {
-    throw ResponseSignatureError.invalid("body is not JSON");
+    throw ResponseSignatureError.invalid("the signed body is not JSON");
   }
   const signedAt = bodyTimestamp(body);
   if (signedAt === undefined) {
-    throw ResponseSignatureError.invalid("body carries no signed timestamp");
+    throw ResponseSignatureError.invalid("the signed body carries no timestamp");
   }
   if (Math.abs(Number(createdText) - signedAt) > MAX_CREATED_SKEW_SECONDS) {
     throw ResponseSignatureError.invalid("signature time is not within 60 s of the response timestamp");
   }
-  return true;
+  return bodyText;
 }

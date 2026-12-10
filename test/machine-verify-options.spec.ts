@@ -4,7 +4,6 @@
  * options work, and `verifyLicenseAndMachine` cross-checks the pair.
  */
 
-import { ed25519 } from "@noble/curves/ed25519.js";
 import { describe, expect, it } from "vitest";
 
 import { SigningKeySet } from "../src/checkout/keySet.js";
@@ -20,7 +19,7 @@ import { CheckoutError } from "../src/errors.js";
 import {
   FIXTURE_LICENSE_ID,
   FIXTURE_POLICY_ID,
-  buildEd25519MachinePemWithKey,
+  buildMachinePemWithKey,
   buildLicensePem,
   buildMachinePem,
   licensePayloadJsonWithAttributes,
@@ -28,6 +27,7 @@ import {
   payloadJsonWithMeta,
   representativeLicensePayloadJson,
   representativeMachinePayloadJson,
+  newSigningKey,
 } from "./helpers/checkoutFixtures.js";
 
 const IAT = 1_767_225_600;
@@ -52,9 +52,9 @@ async function rejection(promise: Promise<unknown>): Promise<CheckoutError> {
 describe("B1: lossless verified machine", () => {
   it("exposes license_id, policy_id and the optional ids, and round-trips the raw payload", async () => {
     const payload = machinePayloadJsonWithAttributes({ owner_id: "o-1", group_id: "g-1", environment_id: "e-1" });
-    const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", payload);
+    const { pem, publicKey } = await buildMachinePem(payload);
 
-    const { machine, raw } = await verifyMachineFileWithClaims(pem, "ED25519_SIGN", publicKey, undefined, NOW);
+    const { machine, raw } = await verifyMachineFileWithClaims(pem, publicKey, undefined, NOW);
 
     expect(raw).toBe(payload);
     expect(machine.attributes.license_id).toBe(FIXTURE_LICENSE_ID);
@@ -72,21 +72,21 @@ describe("B1: lossless verified machine", () => {
     const payload = () => machinePayloadJsonWithAttributes({ [field]: undefined });
 
     it("is refused by verifyAndDecryptMachineFile, with no expectations set", async () => {
-      const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", payload());
-      const error = await rejection(verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW));
+      const { pem, publicKey } = await buildMachinePem(payload());
+      const error = await rejection(verifyAndDecryptMachineFile(pem, publicKey, undefined, NOW));
       expect(error.kind).toBe("invalid-json");
       expect(error.message).toContain(field);
     });
 
     it("is refused by verifyMachineFileWithClaims", async () => {
-      const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", payload());
-      const error = await rejection(verifyMachineFileWithClaims(pem, "ED25519_SIGN", publicKey, undefined, NOW));
+      const { pem, publicKey } = await buildMachinePem(payload());
+      const error = await rejection(verifyMachineFileWithClaims(pem, publicKey, undefined, NOW));
       expect(error.message).toContain(field);
     });
 
     it("is refused by verifyMachineFileWithKeySet", async () => {
-      const { secretKey, publicKey } = ed25519.keygen();
-      const pem = await buildEd25519MachinePemWithKey(payload(), secretKey);
+      const { secretKey, publicKey } = newSigningKey();
+      const pem = await buildMachinePemWithKey(payload(), secretKey);
       const keySet = SigningKeySet.fromPublicKeys([base64Encode(publicKey)]);
       const error = await rejection(verifyMachineFileWithKeySet(pem, keySet, undefined, NOW));
       expect(error.kind).toBe("invalid-json");
@@ -94,17 +94,17 @@ describe("B1: lossless verified machine", () => {
     });
 
     it("is refused through an encrypted file too", async () => {
-      const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", payload(), machineKey());
+      const { pem, publicKey } = await buildMachinePem(payload(), machineKey());
       const error = await rejection(
-        verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, { licenseKey: KEY, fingerprint: FINGERPRINT }, NOW),
+        verifyAndDecryptMachineFile(pem, publicKey, { licenseKey: KEY, fingerprint: FINGERPRINT }, NOW),
       );
       expect(error.message).toContain(field);
     });
 
     it("is refused by the pair helper", async () => {
-      const { secretKey, publicKey } = ed25519.keygen();
+      const { secretKey, publicKey } = newSigningKey();
       const lic = await buildLicensePem(representativeLicensePayloadJson(), secretKey);
-      const mach = await buildEd25519MachinePemWithKey(payload(), secretKey);
+      const mach = await buildMachinePemWithKey(payload(), secretKey);
       const keySet = SigningKeySet.fromPublicKeys([base64Encode(publicKey)]);
       const error = await rejection(verifyLicenseAndMachine(lic, mach, KEY, FINGERPRINT, keySet, { now: NOW }));
       expect(error.kind).toBe("invalid-json");
@@ -114,10 +114,10 @@ describe("B1: lossless verified machine", () => {
 
   it("accepts a fully formed machine payload at every entry point", async () => {
     const payload = machinePayloadJsonWithAttributes({ owner_id: "o-1", group_id: "g-1", environment_id: "e-1" });
-    const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", payload);
-    await expect(verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW)).resolves.toBeDefined();
-    const { secretKey, publicKey: keySetKey } = ed25519.keygen();
-    const keySetPem = await buildEd25519MachinePemWithKey(payload, secretKey);
+    const { pem, publicKey } = await buildMachinePem(payload);
+    await expect(verifyAndDecryptMachineFile(pem, publicKey, undefined, NOW)).resolves.toBeDefined();
+    const { secretKey, publicKey: keySetKey } = newSigningKey();
+    const keySetPem = await buildMachinePemWithKey(payload, secretKey);
     const keySet = SigningKeySet.fromPublicKeys([base64Encode(keySetKey)]);
     await expect(verifyMachineFileWithKeySet(keySetPem, keySet, undefined, NOW)).resolves.toMatchObject({
       machine: { attributes: { license_id: FIXTURE_LICENSE_ID, policy_id: FIXTURE_POLICY_ID } },
@@ -125,43 +125,41 @@ describe("B1: lossless verified machine", () => {
   });
 
   it("a present id of the wrong type is a payload error even without expectations", async () => {
-    const { pem, publicKey } = await buildMachinePem(
-      "ED25519_SIGN",
-      machinePayloadJsonWithAttributes({ license_id: 42 }),
+    const { pem, publicKey } = await buildMachinePem(machinePayloadJsonWithAttributes({ license_id: 42 }),
     );
-    const error = await rejection(verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW));
+    const error = await rejection(verifyAndDecryptMachineFile(pem, publicKey, undefined, NOW));
     expect(error.kind).toBe("invalid-json");
   });
 });
 
 describe("B4: a plain .mach is bound to its fingerprint", () => {
   it("accepts the right fingerprint without a license key", async () => {
-    const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", representativeMachinePayloadJson());
+    const { pem, publicKey } = await buildMachinePem(representativeMachinePayloadJson());
     await expect(
-      verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, { fingerprint: FINGERPRINT }, NOW),
+      verifyAndDecryptMachineFile(pem, publicKey, { fingerprint: FINGERPRINT }, NOW),
     ).resolves.toBeDefined();
   });
 
   it("refuses another machine's fingerprint with FINGERPRINT_MISMATCH", async () => {
-    const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", representativeMachinePayloadJson());
+    const { pem, publicKey } = await buildMachinePem(representativeMachinePayloadJson());
     const error = await rejection(
-      verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, { fingerprint: "fp-other" }, NOW),
+      verifyAndDecryptMachineFile(pem, publicKey, { fingerprint: "fp-other" }, NOW),
     );
     expect(error.code).toBe("FINGERPRINT_MISMATCH");
   });
 
   it("does not compare when the caller passes no fingerprint", async () => {
-    const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", representativeMachinePayloadJson());
-    await expect(verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW)).resolves.toBeDefined();
+    const { pem, publicKey } = await buildMachinePem(representativeMachinePayloadJson());
+    await expect(verifyAndDecryptMachineFile(pem, publicKey, undefined, NOW)).resolves.toBeDefined();
   });
 
   it("still opens an encrypted file with both key parts", async () => {
-    const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", representativeMachinePayloadJson(), machineKey());
+    const { pem, publicKey } = await buildMachinePem(representativeMachinePayloadJson(), machineKey());
     await expect(
-      verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, { licenseKey: KEY, fingerprint: FINGERPRINT }, NOW),
+      verifyAndDecryptMachineFile(pem, publicKey, { licenseKey: KEY, fingerprint: FINGERPRINT }, NOW),
     ).resolves.toBeDefined();
     const error = await rejection(
-      verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, { licenseKey: KEY }, NOW),
+      verifyAndDecryptMachineFile(pem, publicKey, { licenseKey: KEY }, NOW),
     );
     expect(error.kind).toBe("fingerprint-missing");
   });
@@ -169,19 +167,18 @@ describe("B4: a plain .mach is bound to its fingerprint", () => {
 
 describe("B4: machine options", () => {
   it("requireEncrypted refuses a plain file with ENCRYPTION_REQUIRED", async () => {
-    const plain = await buildMachinePem("ED25519_SIGN", representativeMachinePayloadJson());
+    const plain = await buildMachinePem(representativeMachinePayloadJson());
     const error = await rejection(
-      verifyAndDecryptMachineFile(plain.pem, "ED25519_SIGN", plain.publicKey, undefined, NOW, {
+      verifyAndDecryptMachineFile(plain.pem, plain.publicKey, undefined, NOW, {
         requireEncrypted: true,
       }),
     );
     expect(error.code).toBe("ENCRYPTION_REQUIRED");
 
-    const encrypted = await buildMachinePem("ED25519_SIGN", representativeMachinePayloadJson(), machineKey());
+    const encrypted = await buildMachinePem(representativeMachinePayloadJson(), machineKey());
     await expect(
       verifyAndDecryptMachineFile(
         encrypted.pem,
-        "ED25519_SIGN",
         encrypted.publicKey,
         { licenseKey: KEY, fingerprint: FINGERPRINT },
         NOW,
@@ -191,25 +188,25 @@ describe("B4: machine options", () => {
   });
 
   it("requireExpiry refuses a file without exp with EXPIRY_REQUIRED", async () => {
-    const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", representativeMachinePayloadJson());
+    const { pem, publicKey } = await buildMachinePem(representativeMachinePayloadJson());
     const error = await rejection(
-      verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW, { requireExpiry: true }),
+      verifyAndDecryptMachineFile(pem, publicKey, undefined, NOW, { requireExpiry: true }),
     );
     expect(error.code).toBe("EXPIRY_REQUIRED");
   });
 
   it("expectedLicenseId and expectedPolicyIds refuse a foreign machine file", async () => {
-    const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", representativeMachinePayloadJson());
+    const { pem, publicKey } = await buildMachinePem(representativeMachinePayloadJson());
     const wrongLicense = await rejection(
-      verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW, { expectedLicenseId: "lic-x" }),
+      verifyAndDecryptMachineFile(pem, publicKey, undefined, NOW, { expectedLicenseId: "lic-x" }),
     );
     expect(wrongLicense.code).toBe("LICENSE_MISMATCH");
     const wrongPolicy = await rejection(
-      verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW, { expectedPolicyIds: ["p-x"] }),
+      verifyAndDecryptMachineFile(pem, publicKey, undefined, NOW, { expectedPolicyIds: ["p-x"] }),
     );
     expect(wrongPolicy.code).toBe("POLICY_MISMATCH");
     await expect(
-      verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW, {
+      verifyAndDecryptMachineFile(pem, publicKey, undefined, NOW, {
         expectedLicenseId: FIXTURE_LICENSE_ID,
         expectedPolicyIds: [FIXTURE_POLICY_ID],
       }),
@@ -217,17 +214,17 @@ describe("B4: machine options", () => {
   });
 
   it("refuses an iat in the future with FILE_NOT_YET_VALID", async () => {
-    const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", representativeMachinePayloadJson());
+    const { pem, publicKey } = await buildMachinePem(representativeMachinePayloadJson());
     const error = await rejection(
-      verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, IAT - 600),
+      verifyAndDecryptMachineFile(pem, publicKey, undefined, IAT - 600),
     );
     expect(error.code).toBe("FILE_NOT_YET_VALID");
   });
 
   it("carries the verified machine on the exp error", async () => {
     const payload = payloadJsonWithMeta(representativeMachinePayloadJson(), { exp: NOW - 3600 });
-    const { pem, publicKey } = await buildMachinePem("ED25519_SIGN", payload);
-    const error = await rejection(verifyAndDecryptMachineFile(pem, "ED25519_SIGN", publicKey, undefined, NOW));
+    const { pem, publicKey } = await buildMachinePem(payload);
+    const error = await rejection(verifyAndDecryptMachineFile(pem, publicKey, undefined, NOW));
     expect(error.kind).toBe("expired");
     expect(error.result?.raw).toBe(payload);
   });
@@ -239,9 +236,9 @@ describe("B4: verifyLicenseAndMachine", () => {
     machinePayload = representativeMachinePayloadJson(),
     opts: { encrypted?: boolean } = {},
   ) {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const lic = await buildLicensePem(licensePayload, secretKey, opts.encrypted ? deriveLicenseFileKey(KEY) : undefined);
-    const mach = await buildEd25519MachinePemWithKey(machinePayload, secretKey, opts.encrypted ? machineKey() : undefined);
+    const mach = await buildMachinePemWithKey(machinePayload, secretKey, opts.encrypted ? machineKey() : undefined);
     return { lic, mach, keySet: SigningKeySet.fromPublicKeys([base64Encode(publicKey)]) };
   }
 
@@ -302,9 +299,9 @@ describe("B4: verifyLicenseAndMachine", () => {
     ).toBe("ENCRYPTION_REQUIRED");
 
     // An encrypted license with a plain machine file.
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const lic = await buildLicensePem(representativeLicensePayloadJson(), secretKey, deriveLicenseFileKey(KEY));
-    const mach = await buildEd25519MachinePemWithKey(representativeMachinePayloadJson(), secretKey);
+    const mach = await buildMachinePemWithKey(representativeMachinePayloadJson(), secretKey);
     const keySet = SigningKeySet.fromPublicKeys([base64Encode(publicKey)]);
     expect(
       (await rejection(verifyLicenseAndMachine(lic, mach, KEY, FINGERPRINT, keySet, { now: NOW, requireEncrypted: true }))).code,
@@ -323,17 +320,17 @@ describe("B4: verifyLicenseAndMachine", () => {
   });
 
   it("passes requireExpiry and now through to the machine file", async () => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const withExp = (json: string) => payloadJsonWithMeta(json, { exp: NOW + 600 });
     const lic = await buildLicensePem(withExp(representativeLicensePayloadJson()), secretKey);
     const keySet = SigningKeySet.fromPublicKeys([base64Encode(publicKey)]);
 
-    const machineWithoutExp = await buildEd25519MachinePemWithKey(representativeMachinePayloadJson(), secretKey);
+    const machineWithoutExp = await buildMachinePemWithKey(representativeMachinePayloadJson(), secretKey);
     expect(
       (await rejection(verifyLicenseAndMachine(lic, machineWithoutExp, KEY, FINGERPRINT, keySet, { now: NOW, requireExpiry: true }))).code,
     ).toBe("EXPIRY_REQUIRED");
 
-    const machineWithExp = await buildEd25519MachinePemWithKey(withExp(representativeMachinePayloadJson()), secretKey);
+    const machineWithExp = await buildMachinePemWithKey(withExp(representativeMachinePayloadJson()), secretKey);
     await expect(
       verifyLicenseAndMachine(lic, machineWithExp, KEY, FINGERPRINT, keySet, { now: NOW, requireExpiry: true }),
     ).resolves.toBeDefined();

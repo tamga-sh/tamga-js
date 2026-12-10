@@ -1,6 +1,6 @@
 /**
  * Loader for the server-produced machine-file fixtures in
- * `test/fixtures/machine-file-v2/`.
+ * `test/fixtures/machine-file-ml-dsa/`.
  *
  * ⚠️ Nothing here builds a certificate. Every byte under test comes from the
  * Tamga API's own `encode_machine_file` — see that directory's
@@ -8,23 +8,17 @@
  * on this code path.
  *
  * Reading is deliberately `node:fs` + `new URL(..., import.meta.url)`: that
- * pair resolves and reads identically on Node, Deno (`--allow-read`) and Bun,
- * which is what `scripts/smoke.mjs` exercises the built output with. A bundler
- * -specific JSON import or a `process.cwd()`-relative path would work under
- * vitest and break on one of the other two.
+ * pair resolves and reads identically on Node, Deno (`--allow-read`) and Bun.
  */
 
 import { hkdfSync, webcrypto } from "node:crypto";
 import { readFileSync } from "node:fs";
 
-import type { LicenseScheme } from "../../src/models/policy.js";
+const FIXTURE_DIR = new URL("../fixtures/machine-file-ml-dsa/", import.meta.url);
+const HEADER = "-----BEGIN MACHINE FILE-----";
+const FOOTER = "-----END MACHINE FILE-----";
 
-const FIXTURE_DIR = new URL("../fixtures/machine-file-v2/", import.meta.url);
-
-/**
- * One `manifest.json` entry. Field meanings are documented in
- * `test/fixtures/machine-file-v2/PROVENANCE.md`.
- */
+/** One `manifest.json` entry, as the server's generator writes it. */
 export interface MachineFixtureEntry {
   file: string;
   alg: string;
@@ -40,40 +34,20 @@ export interface MachineFixtureEntry {
   /** The signed `license_id` / `policy_id` of that machine. */
   license_id: string;
   policy_id: string;
-  /** The server's Rust variant name — map with {@link schemeFromManifest}. */
+  /** The server's Rust variant name (`MlDsa87Sign`). */
   scheme: string;
 }
 
-/**
- * The manifest's `scheme` is the server's `LicenseScheme` **Rust variant
- * name**, not this SDK's wire literal. Mapping here rather than in the specs
- * keeps the fixtures loadable verbatim: the manifest is copied byte-for-byte
- * from the generator's output and must not be rewritten to suit the SDK.
- */
-const SCHEME_BY_MANIFEST_NAME: Record<string, LicenseScheme> = {
-  Ed25519Sign: "ED25519_SIGN",
-  EcdsaP256Sign: "ECDSA_P256_SIGN",
-  Rsa2048Pkcs1Sign: "RSA_2048_PKCS1_SIGN",
-  Rsa2048Pkcs1PssSign: "RSA_2048_PKCS1_PSS_SIGN",
-  Rsa2048JwtRs256: "RSA_2048_JWT_RS256",
-};
-
-/** Maps a manifest `scheme` string onto the SDK's {@link LicenseScheme}. */
-export function schemeFromManifest(name: string): LicenseScheme {
-  const scheme = SCHEME_BY_MANIFEST_NAME[name];
-  if (scheme === undefined) {
-    throw new Error(
-      `unknown manifest scheme "${name}" — add it to SCHEME_BY_MANIFEST_NAME, do not skip the fixture`,
-    );
-  }
-  return scheme;
+interface MachineCert {
+  enc: string;
+  sig: string;
+  alg: string;
 }
 
 /** Every fixture in the manifest, as `[name, entry]` pairs, sorted by name. */
 export function loadMachineFixtureManifest(): [string, MachineFixtureEntry][] {
   const raw = readFileSync(new URL("manifest.json", FIXTURE_DIR), "utf8");
-  const parsed = JSON.parse(raw) as Record<string, MachineFixtureEntry>;
-  const entries = Object.entries(parsed);
+  const entries = Object.entries(JSON.parse(raw) as Record<string, MachineFixtureEntry>);
   if (entries.length === 0) {
     throw new Error("machine-file fixture manifest is empty — the fixture set failed to load");
   }
@@ -93,87 +67,47 @@ export function keyMaterialFor(
   return { licenseKey: entry.license_key, fingerprint: entry.fingerprint };
 }
 
-/**
- * Decodes a fixture's raw public key.
- *
- * Standard base64 via `Buffer` rather than the SDK's own `base64Decode`: a
- * test must not depend on the module it is testing to read its own inputs.
- */
+/** Decodes a fixture's public key with `Buffer`, not with the module under test. */
 export function publicKeyFor(entry: MachineFixtureEntry): Uint8Array {
   return new Uint8Array(Buffer.from(entry.public_key_b64, "base64"));
 }
 
-/**
- * Re-wraps a certificate into a PEM after mutating its `{ enc, sig, alg }`
- * fields — for the negative cases (tampered `enc`, stripped `+v2`).
- *
- * Note `alg` is **not** covered by the signature; only `enc`'s string bytes
- * are. Rewriting `alg` therefore needs no re-signing, which is precisely why
- * the `+v2` gate has to hold on its own rather than riding on signature
- * validity.
- */
-export function rewrapMachinePem(
-  pem: string,
-  patch: Partial<{ enc: string; sig: string; alg: string }>,
-): string {
+function certOf(pem: string): MachineCert {
   const trimmed = pem.trim();
-  const header = "-----BEGIN MACHINE FILE-----";
-  const footer = "-----END MACHINE FILE-----";
-  const body = trimmed.slice(header.length, trimmed.length - footer.length).trim();
-  const cert = JSON.parse(Buffer.from(body, "base64").toString("utf8")) as {
-    enc: string;
-    sig: string;
-    alg: string;
-  };
-  const next = { ...cert, ...patch };
-  const encoded = Buffer.from(JSON.stringify(next), "utf8").toString("base64");
-  return `${header}\n${encoded}\n${footer}`;
+  const body = trimmed.slice(HEADER.length, trimmed.length - FOOTER.length).trim();
+  return JSON.parse(Buffer.from(body, "base64").toString("utf8")) as MachineCert;
 }
 
 /** Reads a fixture's inner `{ enc, sig, alg }` without going through the SDK. */
-export function readMachineCert(entry: MachineFixtureEntry): {
-  enc: string;
-  sig: string;
-  alg: string;
-} {
-  const trimmed = readMachineFixturePem(entry).trim();
-  const header = "-----BEGIN MACHINE FILE-----";
-  const footer = "-----END MACHINE FILE-----";
-  const body = trimmed.slice(header.length, trimmed.length - footer.length).trim();
-  return JSON.parse(Buffer.from(body, "base64").toString("utf8")) as {
-    enc: string;
-    sig: string;
-    alg: string;
-  };
+export function readMachineCert(entry: MachineFixtureEntry): MachineCert {
+  return certOf(readMachineFixturePem(entry));
 }
 
 /**
- * Reads a fixture's signed `meta` claims **without** using `src/` — Node's own
- * crypto only, so the specs can anchor their reference clock to the file's own
- * `iat` before trusting anything the SDK says about it.
- *
- * This is not a second implementation of the verifier: no signature is checked
- * here and nothing is asserted about the format. It exists because a fixture's
- * `exp` is `iat ± 3600`, so any test comparing against the wall clock would go
- * green for one hour after the fixtures were minted and red forever after.
- * Anchoring to `iat` makes the expiry assertions reproducible on any machine at
- * any date.
+ * Re-wraps a certificate after patching its `{ enc, sig, alg }` — for the
+ * negative cases. `alg` is not covered by the signature, so rewriting it needs
+ * no re-signing, which is why the `alg` gate has to hold on its own.
  */
-export async function signedClaimsOf(entry: MachineFixtureEntry): Promise<{
-  iat: number;
-  exp?: number;
-  jti: string;
-  kid: string;
-}> {
-  const { enc } = readMachineCert(entry);
+export function rewrapMachinePem(pem: string, patch: Partial<MachineCert>, label = "MACHINE FILE"): string {
+  const encoded = Buffer.from(JSON.stringify({ ...certOf(pem), ...patch }), "utf8").toString("base64");
+  return `-----BEGIN ${label}-----\n${encoded}\n-----END ${label}-----`;
+}
 
+/**
+ * Reads a fixture's signed `meta` claims with Node's own crypto, so the specs
+ * can anchor their reference clock to the file's own `iat` (a fixture's `exp`
+ * is `iat ± 3600`, so a wall-clock comparison would go red an hour after the
+ * fixtures were minted). No signature is checked here.
+ */
+export async function signedClaimsOf(
+  entry: MachineFixtureEntry,
+): Promise<{ iat: number; exp?: number; jti: string; kid: string }> {
+  const { enc } = readMachineCert(entry);
   let plaintext: Buffer;
   if (entry.license_key === null) {
     plaintext = Buffer.from(enc, "base64");
   } else {
     const dot = enc.indexOf(".");
-    const nonce = Buffer.from(enc.slice(0, dot), "base64");
-    const ciphertextAndTag = Buffer.from(enc.slice(dot + 1), "base64");
     const key = new Uint8Array(
       hkdfSync(
         "sha256",
@@ -183,20 +117,15 @@ export async function signedClaimsOf(entry: MachineFixtureEntry): Promise<{
         32,
       ),
     );
-    const cryptoKey = await webcrypto.subtle.importKey("raw", key, { name: "AES-GCM" }, false, [
-      "decrypt",
-    ]);
+    const cryptoKey = await webcrypto.subtle.importKey("raw", key, { name: "AES-GCM" }, false, ["decrypt"]);
     plaintext = Buffer.from(
       await webcrypto.subtle.decrypt(
-        { name: "AES-GCM", iv: nonce, tagLength: 128 },
+        { name: "AES-GCM", iv: Buffer.from(enc.slice(0, dot), "base64"), tagLength: 128 },
         cryptoKey,
-        ciphertextAndTag,
+        Buffer.from(enc.slice(dot + 1), "base64"),
       ),
     );
   }
-
-  const payload = JSON.parse(plaintext.toString("utf8")) as {
-    meta: { iat: number; exp?: number; jti: string; kid: string };
-  };
-  return payload.meta;
+  return (JSON.parse(plaintext.toString("utf8")) as { meta: { iat: number; exp?: number; jti: string; kid: string } })
+    .meta;
 }

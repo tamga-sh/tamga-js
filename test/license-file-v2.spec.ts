@@ -16,14 +16,14 @@ import {
   buildLicensePem,
   licensePayloadJsonExpiringAt,
   representativeLicensePayloadJson,
+  newSigningKey,
 } from "./helpers/checkoutFixtures.js";
-import { ed25519 } from "@noble/curves/ed25519.js";
 
 const EXP = 1_767_229_200;
 
 describe("signed expiry", () => {
   it("refuses an expired file even though its signature is valid", async () => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const pem = await buildLicensePem(licensePayloadJsonExpiringAt(EXP), secretKey);
 
     await expect(
@@ -32,7 +32,7 @@ describe("signed expiry", () => {
   });
 
   it("accepts a file still inside its ttl", async () => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const pem = await buildLicensePem(licensePayloadJsonExpiringAt(EXP), secretKey);
 
     const { claims } = await verifyLicenseFileWithClaims(pem, publicKey, undefined, EXP - 3600);
@@ -41,7 +41,7 @@ describe("signed expiry", () => {
 
   it("treats a file with no exp as perpetual, not as expired at the epoch", async () => {
     // Checkout without a `ttl` produces no `exp`.
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const pem = await buildLicensePem(representativeLicensePayloadJson(), secretKey);
 
     const { claims } = await verifyLicenseFileWithClaims(pem, publicKey, undefined, 2 ** 31 - 1);
@@ -51,7 +51,7 @@ describe("signed expiry", () => {
   it("tolerates seconds of clock skew, not hours", async () => {
     // A generous allowance would just be a free extension on every expired
     // file, since the clock belongs to the attacker.
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const pem = await buildLicensePem(licensePayloadJsonExpiringAt(EXP), secretKey);
 
     await expect(
@@ -63,7 +63,7 @@ describe("signed expiry", () => {
   });
 
   it("exposes a replay id and a key id", async () => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const pem = await buildLicensePem(representativeLicensePayloadJson(), secretKey);
 
     const { claims } = await verifyLicenseFileWithClaims(pem, publicKey);

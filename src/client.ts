@@ -875,7 +875,7 @@ export class TamgaClient {
    * cadence is configuration the server currently fails to honour, see
    * {@link import("./models/policy.js").CheckInInterval}), `overage_strategy`
    * (which of the two limit vocabularies {@link activateMachine} will hit),
-   * and `scheme` (which signature to verify a checked-out file against).
+   * and `scheme` (always `ML_DSA_87_SIGN`, or `null` for the same).
    *
    * ⚠️ Shares {@link getLicense}'s missing `require_license_scope` check — a
    * license key can read any license's policy in the account.
@@ -918,7 +918,7 @@ export class TamgaClient {
   // ---------------------------------------------------------------------
 
   /**
-   * `GET /signing-keys` — the account's **whole** Ed25519 signing-key history,
+   * `GET /signing-keys` — the account's **whole** ML-DSA-87 signing-key history,
    * retired keys included.
    *
    * Retired keys being present is the point of the route, not an oversight: a
@@ -978,7 +978,7 @@ export class TamgaClient {
    * fetches again on that signal; an installed application does not (see the
    * trust-anchor note below).
    *
-   * Unusable rows (a future non-Ed25519 algorithm, a key that does not decode)
+   * Unusable rows (a future non-ML-DSA-87 algorithm, a key that does not decode)
    * are skipped rather than failing the whole set — compare
    * {@link SigningKeySet.size} against `(await listSigningKeys()).length` if you
    * need to know that something was dropped, and check
@@ -1064,8 +1064,8 @@ export class TamgaClient {
    * `POST /machines/{machine_id}/actions/check-out` — JSON:API variant,
    * returning a full {@link MachineFileResource}. Throws `LICENSE_KEY_MISSING`
    * if `encrypt: true` is requested for a machine whose license has no
-   * `key` set, or `SCHEME_NOT_SUPPORTED` if the license's scheme is
-   * `RSA_2048_JWT_RS256`.
+   * `key` set, or `SCHEME_NOT_SUPPORTED` if the license's scheme is anything
+   * but `ML_DSA_87_SIGN`.
    */
   async checkOutMachineJson(
     machineId: string,
@@ -1856,33 +1856,28 @@ export class TamgaClient {
    * `dataset` defaults to `{}` (must be a JSON object; a non-object fails
    * server-side with `422 DATASET_INVALID`).
    *
-   * Returns `proofV2` (`null` from a server that predates it) next to the
-   * deprecated `proof`. Verify `proofV2` with `verifyOfflineProofV2`, passing
+   * Returns the `v3.…` `proof`. Verify it with `verifyOfflineProofV3`, passing
    * the account, machine and fingerprint, a `maxAge`, and the same `dataset`
    * — put a fresh random verifier nonce in it so a captured proof cannot be
-   * replayed. `proof` (`v1x0.…`) has no time or license binding and is
-   * deprecated; `verifyOfflineProof` stays for proofs already in the field.
+   * replayed. The `v1x0.` and `v2.` proofs of earlier servers no longer exist.
    *
    * ⚠️ **Role-gated: always `403` for a license-key credential**, same as
    * {@link resetHeartbeat} — the license-key role is not on the allowed list
    * even though it carries the `machine.proofs.generate` permission. Proofs
    * have to be minted by a backend holding an account-level token and then
-   * handed to the client; `verifyOfflineProof` (which needs no credential at
+   * handed to the client; `verifyOfflineProofV3` (which needs no credential at
    * all) is the half an embedded client can run.
    */
   async generateOfflineProof(
     machineId: string,
     dataset: Record<string, unknown> = {},
-  ): Promise<{ machine: Machine; proof: string; proofV2: string | null }> {
-    const { data, meta } = await sendJsonApiWithMeta<
-      Machine,
-      { proof: string; proof_v2?: string | null }
-    >(this.transport, {
+  ): Promise<{ machine: Machine; proof: string }> {
+    const { data, meta } = await sendJsonApiWithMeta<Machine, { proof: string }>(this.transport, {
       method: "POST",
       path: `/machines/${machineId}/actions/generate-offline-proof`,
       body: { meta: { dataset } },
     });
-    return { machine: data, proof: meta.proof, proofV2: meta.proof_v2 ?? null };
+    return { machine: data, proof: meta.proof };
   }
 
   // ---------------------------------------------------------------------

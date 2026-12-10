@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { ed25519 } from "@noble/curves/ed25519.js";
-import { verifyEd25519 } from "../src/crypto/ed25519.js";
+import { SIGNING_CONTEXTS, verifyMlDsa87 } from "../src/crypto/mlDsa.js";
 import { verifyAndDecryptLicenseFile } from "../src/checkout/licenseFile.js";
 import { base64Encode, base64Decode } from "../src/internal/base64.js";
-import { representativeLicensePayloadJson } from "./helpers/checkoutFixtures.js";
+import { representativeLicensePayloadJson, newSigningKey } from "./helpers/checkoutFixtures.js";
+import { CONTEXT, sign } from "./helpers/mlDsa.js";
 
 /**
  * ⚠️ Regression test pinning the single highest-risk interop bug in a
@@ -13,32 +13,32 @@ import { representativeLicensePayloadJson } from "./helpers/checkoutFixtures.js"
  */
 describe("license file signing gotcha — string bytes, not decoded bytes", () => {
   it("a signature computed over enc's DECODED bytes does not verify against enc's STRING bytes", () => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const payload = representativeLicensePayloadJson();
     const encString = base64Encode(new TextEncoder().encode(payload));
     const decodedEncBytes = base64Decode(encString);
 
     // Sign over the DECODED bytes — the wrong way to do it.
-    const wrongSignature = ed25519.sign(decodedEncBytes, secretKey);
+    const wrongSignature = sign(decodedEncBytes, secretKey, CONTEXT.licenseFile);
 
-    // verifyEd25519 (used by verifyAndDecryptLicenseFile) always verifies
+    // verifyMlDsa87 (used by verifyAndDecryptLicenseFile) always verifies
     // against the base64 STRING bytes, so this signature must NOT verify.
     const stringBytes = new TextEncoder().encode(encString);
-    expect(verifyEd25519(stringBytes, wrongSignature, publicKey)).toBe(false);
+    expect(verifyMlDsa87(stringBytes, wrongSignature, publicKey, SIGNING_CONTEXTS.licenseFile)).toBe(false);
   });
 
   it("verifyAndDecryptLicenseFile rejects a full .lic file signed over decoded bytes instead of the base64 string", async () => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const payload = representativeLicensePayloadJson();
     const encString = base64Encode(new TextEncoder().encode(payload));
     const decodedEncBytes = base64Decode(encString);
 
     // Build a PEM the WRONG way: sign over decoded bytes.
-    const wrongSignature = ed25519.sign(decodedEncBytes, secretKey);
+    const wrongSignature = sign(decodedEncBytes, secretKey, CONTEXT.licenseFile);
     const certJson = JSON.stringify({
       enc: encString,
       sig: base64Encode(wrongSignature),
-      alg: "base64+ed25519+v2",
+      alg: "base64+ml-dsa-87",
     });
     const pemBody = base64Encode(new TextEncoder().encode(certJson));
     const pem = `-----BEGIN LICENSE FILE-----\n${pemBody}\n-----END LICENSE FILE-----`;
@@ -47,15 +47,15 @@ describe("license file signing gotcha — string bytes, not decoded bytes", () =
   });
 
   it("verifyAndDecryptLicenseFile accepts the same payload signed correctly over the base64 STRING bytes", async () => {
-    const { secretKey, publicKey } = ed25519.keygen();
+    const { secretKey, publicKey } = newSigningKey();
     const payload = representativeLicensePayloadJson();
     const encString = base64Encode(new TextEncoder().encode(payload));
 
-    const correctSignature = ed25519.sign(new TextEncoder().encode(encString), secretKey);
+    const correctSignature = sign(new TextEncoder().encode(encString), secretKey, CONTEXT.licenseFile);
     const certJson = JSON.stringify({
       enc: encString,
       sig: base64Encode(correctSignature),
-      alg: "base64+ed25519+v2",
+      alg: "base64+ml-dsa-87",
     });
     const pemBody = base64Encode(new TextEncoder().encode(certJson));
     const pem = `-----BEGIN LICENSE FILE-----\n${pemBody}\n-----END LICENSE FILE-----`;

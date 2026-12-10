@@ -12,9 +12,11 @@ import { TamgaClient } from "../src/client.js";
 import { SigningKeySet } from "../src/checkout/keySet.js";
 import { ForbiddenError } from "../src/errors.js";
 import { lastCall, mockApiError, mockJsonApiResponse } from "./helpers/mockFetch.js";
+import { fixedKey, kidOfSpki } from "./helpers/mlDsa.js";
 
-const ZERO_KEY_B64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-const ZERO_KEY_KID = "51643eac9777b63a";
+const KEY = fixedKey("endpoint");
+const ZERO_KEY_B64 = KEY.spkiBase64;
+const ZERO_KEY_KID = kidOfSpki(KEY.spki);
 
 function client(): TamgaClient {
   return new TamgaClient({
@@ -31,7 +33,7 @@ function rotatedAccountKeys(): unknown[] {
       type: "signing-keys",
       id: "aaaaaaaaaaaaaaaa",
       attributes: {
-        algorithm: "ed25519",
+        algorithm: "ml_dsa_87",
         publicKey: ZERO_KEY_B64,
         status: "active",
         created: "2026-06-01T00:00:00Z",
@@ -41,7 +43,7 @@ function rotatedAccountKeys(): unknown[] {
       type: "signing-keys",
       id: ZERO_KEY_KID,
       attributes: {
-        algorithm: "ed25519",
+        algorithm: "ml_dsa_87",
         publicKey: ZERO_KEY_B64,
         status: "retired",
         created: "2026-01-01T00:00:00Z",
