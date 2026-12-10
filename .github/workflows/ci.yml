@@ -22,11 +22,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 22.12 is the floor (`engines.node`): the oldest release that runs
-        # vite 7 / vitest 4 and loads the ESM-only @noble packages from CJS
-        # via require(esm). 24 is the current LTS, 26 the newest line.
-        # Node 20 reached end of life on 2026-04-30 and is not tested.
-        node: ["22.12", "24", "26"]
+        # 24.8 is the floor (`engines.node`): the first release whose
+        # `crypto.verify` takes the FIPS 204 `context` option for ML-DSA-87
+        # (nodejs/node#59570; ML-DSA itself landed in 24.6). Tamga signs every
+        # format under its own context, so an older Node cannot verify any of
+        # them natively. 24 is the current LTS line, 26 the newest.
+        node: ["24.8", "24", "26"]
     steps:
       - uses: actions/checkout@v7
 
@@ -35,9 +36,9 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
-      # The corepack bundled with Node 22.12.0 predates npm's signing-key
-      # rotation and cannot verify the registry's signatures ("Cannot find
-      # matching keyid"), so every leg gets a current one.
+      # An older bundled corepack predates npm's signing-key rotation and
+      # cannot verify the registry's signatures ("Cannot find matching
+      # keyid"), so every leg gets a current one.
       - run: npm install -g corepack@latest
         timeout-minutes: 5
 
@@ -110,7 +111,7 @@ jobs:
       - uses: actions/setup-node@v7
         timeout-minutes: 10
         with:
-          node-version: "22"
+          node-version: "24"
 
       - run: corepack enable
 
@@ -160,7 +161,7 @@ jobs:
       - uses: actions/setup-node@v7
         timeout-minutes: 10
         with:
-          node-version: "22.12"
+          node-version: "24.8"
 
       # pnpm is installed directly, at the version `packageManager` names, instead of through
       # corepack: on the Windows runner the bundled corepack (which cannot verify npm's current
@@ -230,7 +231,7 @@ jobs:
       - uses: actions/setup-node@v7
         timeout-minutes: 10
         with:
-          node-version: "22"
+          node-version: "24"
 
       - run: corepack enable
 
