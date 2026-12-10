@@ -7,10 +7,8 @@
  * server writes. ML-DSA signing is randomised: everything here verifies, and
  * nothing compares a fresh signature with a committed one.
  *
- * The machine-file vector's payload is minimal (it carries no `policy_id`, which
- * this SDK requires of a machine file), so the machine verifier passes the
- * signature and stops at that check — the observable proof that the signature
- * step succeeded.
+ * Both file vectors carry every attribute the server's resource serializes, so
+ * each one verifies end to end, not only past the signature.
  */
 
 import { describe, expect, it } from "vitest";
@@ -25,6 +23,7 @@ import {
 import {
   parseMachineFile,
   verifyAndDecryptMachineFile,
+  verifyMachineFileWithClaims,
   verifyMachineFileWithKeySet,
 } from "../src/checkout/machineFile.js";
 import { signingKeyId } from "../src/crypto/keyId.js";
@@ -66,8 +65,9 @@ const IAT = 1_764_460_800;
 const NOW = IAT + 3600;
 const LICENCE_ID = "01936f3e-0000-7000-8000-00000000b001";
 const PRODUCT_ID = "01936f3e-0000-7000-8000-00000000d001";
-/** What the machine verifier says once the signature has passed on the minimal vector payload. */
-const MACHINE_PAST_THE_SIGNATURE = /policy_id/;
+const POLICY_ID = "01936f3e-0000-7000-8000-00000000c001";
+const MACHINE_ID = "01936f3e-0000-7000-8000-00000000e001";
+const FINGERPRINT = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -259,10 +259,36 @@ describe("machine file from the server", () => {
     expect(base64Decode(parsed.sig)).toHaveLength(4627);
   });
 
-  it("verifies with the vector key, stopping only at the missing policy_id", async () => {
-    const error = await failureOf(() => verifyAndDecryptMachineFile(pem, PUBLIC_KEY, undefined, NOW));
-    expect(error.kind).toBe("invalid-json");
-    expect(error.message).toMatch(MACHINE_PAST_THE_SIGNATURE);
+  it("verifies end to end with the vector key: signature, signed ids, fingerprint and expiry", async () => {
+    const verified = await verifyMachineFileWithClaims(pem, PUBLIC_KEY, { licenseKey: "unused", fingerprint: FINGERPRINT }, NOW, {
+      expectedLicenseId: LICENCE_ID,
+      expectedPolicyIds: [POLICY_ID],
+      requireExpiry: true,
+    });
+    expect(verified.machine.id).toBe(MACHINE_ID);
+    expect(verified.machine.attributes.license_id).toBe(LICENCE_ID);
+    expect(verified.machine.attributes.policy_id).toBe(POLICY_ID);
+    expect(verified.machine.attributes.fingerprint).toBe(FINGERPRINT);
+    expect(verified.claims.kid).toBe(V.key.kid);
+    expect(JSON.parse(verified.raw)).toEqual(JSON.parse(V.machine_file.payload_json));
+  });
+
+  it("then applies the caller's expectations: another machine, license or policy is refused", async () => {
+    const run = (keyMaterial: { licenseKey: string; fingerprint: string } | undefined, options = {}) =>
+      verifyMachineFileWithClaims(pem, PUBLIC_KEY, keyMaterial, NOW, options);
+    await expect(run({ licenseKey: "unused", fingerprint: "another-machine" })).rejects.toMatchObject({
+      code: "FINGERPRINT_MISMATCH",
+    });
+    await expect(run(undefined, { expectedLicenseId: "other" })).rejects.toMatchObject({ code: "LICENSE_MISMATCH" });
+    await expect(run(undefined, { expectedPolicyIds: ["other"] })).rejects.toMatchObject({ code: "POLICY_MISMATCH" });
+    await expect(run(undefined)).resolves.toBeDefined();
+  });
+
+  it("is refused once its signed meta.exp has passed", async () => {
+    const exp = (JSON.parse(V.machine_file.payload_json) as { meta: { exp: number } }).meta.exp;
+    await expect(verifyAndDecryptMachineFile(pem, PUBLIC_KEY, undefined, exp + 600)).rejects.toMatchObject({
+      kind: "expired",
+    });
   });
 
   it("verifies through both ML-DSA implementations", () => {
@@ -284,9 +310,9 @@ describe("machine file from the server", () => {
   });
 
   it("is selected by its kid through a key set", async () => {
-    const keySet = SigningKeySet.fromPublicKeys([V.key.public_key_spki_b64]);
-    const error = await failureOf(() => verifyMachineFileWithKeySet(pem, keySet, undefined, NOW));
-    expect(error.message).toMatch(MACHINE_PAST_THE_SIGNATURE);
+    const keySet = SigningKeySet.fromPublicKeys([V.other_public_key_spki_b64, V.key.public_key_spki_b64]);
+    const { machine } = await verifyMachineFileWithKeySet(pem, keySet, undefined, NOW);
+    expect(machine.id).toBe(MACHINE_ID);
   });
 
   it.each(["base64+ed25519+v2", "base64+ecdsa-p256+v2", "base64+ecdsa-p384-sha384", "base64+ml-dsa-87+v2", ""])(
@@ -353,8 +379,8 @@ describe("wrong_context: a genuine signature under another format's context is r
     try {
       verifyOfflineProofV3(proof, keySet, {
         accountId: "01936f3e-0000-7000-8000-00000000a001",
-        machineId: "01936f3e-0000-7000-8000-00000000e001",
-        fingerprint: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        machineId: MACHINE_ID,
+        fingerprint: FINGERPRINT,
         maxAge: "unlimited",
         now: NOW,
       });

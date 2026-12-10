@@ -2,8 +2,8 @@
 
 `ml_dsa_vectors.json`, `offline-proof-v3.json` and `response-signature.json` are
 copied byte for byte from `tests/fixtures/` of the Tamga API repository (branch
-`feat/p384-signing-migration`, commit `3551a92`, "refuse empty-context ML-DSA
-calls and check the wrong-context vectors"). They are produced by that directory's
+`feat/p384-signing-migration`, commit `908f22c`, "make the licence and machine
+file vectors carry the real resource attributes"). They are produced by that directory's
 `generate_ml_dsa_vectors.py` with Python `cryptography` (an ML-DSA
 implementation independent of both the server's aws-lc-rs and this SDK) and a
 fixed, non-secret test key, and are shared by every SDK. Do not edit them here;
@@ -13,9 +13,9 @@ changes every signature).
 SHA-256 of the copies:
 
 ```
-b4b46b4d206e23ad61e15ef79c1b1b604f83b3051cc119125e5777a20149ea36  ml_dsa_vectors.json
-bc4e729ff7d765f89aa4aea0811d02b5a98c178f9ca26f7ab606257a2eb86f41  offline-proof-v3.json
-8cb30147a697fa7066aa45790d377c8386fdb2405ea1eff9a43c03c3820bfcb2  response-signature.json
+fd7c5a1e0ff9ea1d7cfc10beb2cd0f889ac24fc47f2c726fb175facce26cbb83  ml_dsa_vectors.json
+03d97459cabaa3675f162d70a728503fb27d05a0848d9e51fcda1e1229c3b690  offline-proof-v3.json
+25ad8d2570d81a893da4dafe5f101af51febc96fd1a1703fa19c029f10580ca3  response-signature.json
 ```
 
 ML-DSA signing is randomised (hedged): the tests **verify** these signatures and
@@ -33,10 +33,10 @@ Contents:
   licence file, one machine file, one offline proof, one signed validation, and
   `wrong_context`: the same kinds of input signed by the vector key over the
   right bytes but under another format's context (or none), every one of which a
-  verifier must refuse. The licence payloads are complete enough to verify end
-  to end; the machine payload carries no `policy_id`, so this SDK's machine
-  verifier passes the signature and stops at that check (the full machine-file
-  pipeline is covered by `../machine-file-ml-dsa/`).
+  verifier must refuse. The licence and machine payloads carry every attribute
+  the server's resources serialize (and no `account_id`, which those resources
+  never carry), so both verify end to end. `../machine-file-ml-dsa/` adds
+  server-encoded encrypted and expired machine files.
 - `offline-proof-v3.json` — the `v3.` proof cases (valid, too old, issued in the
   future, other product, suspended licence, unknown key, payload swapped under a
   kept signature).

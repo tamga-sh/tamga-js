@@ -107,19 +107,9 @@ if (signingKeyId(vectors.key.public_key_spki_b64) !== vectors.key.kid) {
 const NOW = 1_764_460_800 + 3_600;
 const LICENCE_ID = "01936f3e-0000-7000-8000-00000000b001";
 
-// The machine-file vector's payload carries no `policy_id`, which this SDK
-// requires of a machine file, so a verifier that passed the signature stops
-// there; that is the success signal for the machine file.
-const PAST_THE_SIGNATURE = /policy_id/;
-async function expectPastTheSignature(label, run) {
-  try {
-    await run();
-  } catch (err) {
-    if (err?.kind === "invalid-json" && PAST_THE_SIGNATURE.test(err.message)) return;
-    throw new Error(`smoke test failed: ${label} did not get past the signature: ${err?.message}`);
-  }
-  throw new Error(`smoke test failed: ${label} unexpectedly resolved`);
-}
+const MACHINE_ID = "01936f3e-0000-7000-8000-00000000e001";
+const FINGERPRINT = vectors.machine_file.payload_json.match(/"fingerprint":"([0-9a-f]+)"/)[1];
+
 async function expectFailure(label, kind, reason, run) {
   try {
     await run();
@@ -151,9 +141,24 @@ for (const [label, pem, key] of [
     throw new Error(`smoke test failed: the ${label} did not verify through a key set`);
   }
 }
-await expectPastTheSignature("machine file", () => verifyMachineFileWithClaims(machinePem, publicKey, undefined, NOW));
-await expectPastTheSignature("machine file through a key set", () =>
-  verifyMachineFileWithKeySet(machinePem, keySet, undefined, NOW),
+// The machine-file vector carries the full resource, so it verifies end to end:
+// signature, signed ids, the caller's fingerprint and the signed expiry.
+const verifiedMachine = await verifyMachineFileWithClaims(
+  machinePem,
+  publicKey,
+  { licenseKey: "unused", fingerprint: FINGERPRINT },
+  NOW,
+  { expectedLicenseId: LICENCE_ID, requireExpiry: true },
+);
+if (verifiedMachine.machine.id !== MACHINE_ID || verifiedMachine.claims.kid !== vectors.key.kid) {
+  throw new Error("smoke test failed: the machine-file vector verified but named another machine or key");
+}
+const machineViaKeySet = await verifyMachineFileWithKeySet(machinePem, keySet, undefined, NOW);
+if (machineViaKeySet.machine.id !== MACHINE_ID) {
+  throw new Error("smoke test failed: the machine-file vector did not verify through a key set");
+}
+await expectFailure("machine file on another machine", "fingerprint-mismatch", undefined, () =>
+  verifyMachineFileWithClaims(machinePem, publicKey, { licenseKey: "unused", fingerprint: "another-machine" }, NOW),
 );
 await expectSignatureFailure("machine file under the wrong key", () =>
   verifyMachineFileWithClaims(machinePem, otherPublicKey, undefined, NOW),
