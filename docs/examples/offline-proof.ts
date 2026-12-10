@@ -2,18 +2,19 @@
  * Node example: generate and verify a machine offline proof token.
  *
  * A lighter-weight alternative to a full `.mach` checkout for periodic
- * "prove this machine is still valid" pings in air-gapped environments —
- * always RSA-2048 PKCS#1 v1.5 / SHA-256, regardless of the license's own
- * `scheme`.
+ * "prove this machine is still valid" pings in air-gapped environments.
+ * The proof is `v3.<payload>.<signature>`, signed with the account's
+ * ML-DSA-87 key under the `tamga/offline-proof/v3` context. Earlier proof
+ * formats no longer exist.
  *
  * ⚠️ `generateOfflineProof` is role-gated server-side and always answers
  * `403` for a license-key credential, so the minting half of this example
  * needs an account-level token (bearer/product/environment). Verification is
- * the half a shipped client runs: `verifyOfflineProof` needs no credential at
+ * the half a shipped client runs: `verifyOfflineProofV3` needs no credential at
  * all. In production, mint the proof in your backend and hand it to the
  * client.
  */
-import { TamgaClient, verifyOfflineProof } from "@tamga/sdk";
+import { SigningKeySet, TamgaClient, verifyOfflineProofV3 } from "@tamga/sdk";
 
 const client = new TamgaClient({
   accountId: process.env.TAMGA_ACCOUNT_ID ?? "your-account-id",
@@ -26,25 +27,27 @@ const fingerprint = process.env.TAMGA_MACHINE_FINGERPRINT ?? "fp-abc123";
 
 // dataset defaults to {} if omitted — must be a JSON object (a
 // non-object value fails server-side with 422 DATASET_INVALID).
-const dataset = { checkedAt: new Date().toISOString() };
+// Put a fresh random verifier nonce in it: that is what makes a captured proof
+// unreplayable.
+const dataset = { nonce: crypto.randomUUID() };
 
 const { machine, proof } = await client.generateOfflineProof(machineId, dataset);
 console.log(`Got proof token for machine ${machine.id}: ${proof}`);
 
-// Verification is fully offline — embed your account's RSA public key
-// (PKCS#1 `RSAPublicKey` DER as the API publishes it, or SPKI — both are
-// accepted) in the shipped application.
-const rsaPublicKey = new Uint8Array(
-  Buffer.from(process.env.TAMGA_RSA_PUBLIC_KEY_BASE64 ?? "", "base64"),
-);
+// Verification is fully offline — embed your account's ML-DSA-87 public key
+// (the 2614-byte SubjectPublicKeyInfo DER as base64, exactly as
+// `GET /signing-keys` publishes it) in the shipped application. A key set may
+// hold more than one key, so a rotation never locks an old proof out.
+const keySet = SigningKeySet.fromPublicKeys([process.env.TAMGA_ML_DSA_PUBLIC_KEY_BASE64 ?? ""]);
 
-const valid = await verifyOfflineProof(
-  proof,
-  process.env.TAMGA_ACCOUNT_ID ?? "your-account-id",
-  machine.id,
+// Throws a ProofError naming the failed check (signature, account, machine,
+// fingerprint, age, dataset, ...) instead of returning false.
+const verified = verifyOfflineProofV3(proof, keySet, {
+  accountId: process.env.TAMGA_ACCOUNT_ID ?? "your-account-id",
+  machineId: machine.id,
   fingerprint,
   dataset,
-  rsaPublicKey,
-);
+  maxAge: 15 * 60,
+});
 
-console.log(valid ? "Proof verified offline." : "Proof verification FAILED.");
+console.log(`Proof verified offline, issued at ${verified.payload.iat}.`);
