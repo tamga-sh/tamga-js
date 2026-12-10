@@ -972,27 +972,27 @@ export class TamgaClient {
    *
    * One call, and the result is worth holding for the life of the process: a
    * rotation *adds* a key rather than invalidating the ones already there, so a
-   * cached set only ever goes stale for files signed *after* it was fetched —
-   * which is exactly what an `"unknown-key-id"`
-   * {@link import("./errors.js").SigningKeyError} names. A vendor backend
-   * fetches again on that signal; an installed application does not (see the
-   * trust-anchor note below).
+   * cached set only ever goes stale for files signed *after* it was fetched. A
+   * vendor backend fetches again when a file fails its signature check against
+   * the cached set; an installed application does not (see the trust-anchor
+   * note below).
    *
    * Unusable rows (a future non-ML-DSA-87 algorithm, a key that does not decode)
    * are skipped rather than failing the whole set — compare
    * {@link SigningKeySet.size} against `(await listSigningKeys()).length` if you
    * need to know that something was dropped, and check
    * {@link SigningKeySet.mismatches} for keys whose served id disagrees with the
-   * `kid` computed from the key itself.
+   * `kid` computed from the key itself (those are left out). Keys published as
+   * retired are kept but marked, so signed validation responses skip them.
    *
    * Carries the same license-key restriction as {@link listSigningKeys}.
    *
    * ⚠️ **Trust anchor: vendor backends only.** An application installed on a
    * customer's machine or site must verify only against keys compiled into its
    * build and must never merge a set fetched here into it — see
-   * {@link listSigningKeys}. Refetching on an `"unknown-key-id"` error is
-   * advice for a vendor backend; an installed application ships the new key in
-   * a release before the account rotates.
+   * {@link listSigningKeys}. Refetching after a signature failure is advice for
+   * a vendor backend; an installed application ships the new key in a release
+   * before the account rotates.
    */
   async getSigningKeySet(): Promise<SigningKeySet> {
     return SigningKeySet.fromResources(await this.listSigningKeys());

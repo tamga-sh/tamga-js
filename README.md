@@ -391,21 +391,14 @@ below, which also checks that the machine file belongs to *that* license.
 
 Verifying against a single embedded key has one failure mode worth designing
 around: when the account rotates its signing key, every file signed
-*before* the rotation stops verifying — and it fails with exactly the error a
-forged file produces. The file is authentic and the license may well still be
-valid, so a paying customer gets locked out and the error points support at
-tampering rather than at a stale key.
+*before* the rotation stops verifying. The file is authentic and the license
+may well still be valid, so a paying customer gets locked out.
 
-Both file formats have always carried a `kid` claim naming the key that signed
-them. Verify through a `SigningKeySet` and the two outcomes separate:
+Verify through a `SigningKeySet` holding the current key and every retired
+one, and files from either side of a rotation keep verifying:
 
 ```ts
-import {
-  SigningKeySet,
-  SigningKeyError,
-  CheckoutError,
-  verifyLicenseFileWithKeySet,
-} from "@tamga/sdk";
+import { SigningKeySet, CheckoutError, verifyLicenseFileWithKeySet } from "@tamga/sdk";
 
 declare const pem: string;
 
@@ -421,18 +414,13 @@ try {
   const { license, claims } = await verifyLicenseFileWithKeySet(pem, keySet);
   console.log(`Verified offline: ${license.id}, signed by key ${claims.kid}`);
 } catch (error) {
-  if (error instanceof SigningKeyError) {
-    // The file names a key you do not have. Almost always a key set that
-    // predates a rotation — ship an update carrying the new public key. Do
-    // NOT accuse the file, and do not fetch keys at runtime to "fix" it.
-    console.warn(`${error.message} (set holds: ${keySet.keyIds.join(", ")})`);
-  } else if (error instanceof CheckoutError && error.kind === "crypto") {
-    // The file names a key you DO have, and the signature still failed.
-    // This one is a forgery.
-    throw error;
-  } else {
-    throw error;
+  if (error instanceof CheckoutError && error.kind === "crypto" && error.reason === "signature") {
+    // No key in the set verified it. The message lists the set's kids. Either
+    // the set predates a rotation (ship an update carrying the new public key;
+    // never fetch keys at runtime to "fix" it) or the file is not genuine.
+    console.warn(error.message);
   }
+  throw error;
 }
 ```
 
@@ -452,18 +440,19 @@ Three things about this are deliberate and worth knowing before you build on it:
 - **Retired keys belong in the set.** Filtering down to the active key
   reintroduces the very problem this solves.
 - **Every held key is tried against the signature before a byte of the file is
-  decoded.** The `kid` is read afterwards, only to label a failure: not held →
-  `SigningKeyError`; held → `CheckoutError` `"crypto"` with `reason:
-  "signature"`. Once a signature has verified, `reason: "decryption"` usually
+  decoded.** When none verifies, the result is `CheckoutError` `"crypto"` with
+  `reason: "signature"` and the set's kids in the message; the unverified file
+  is never decoded, decrypted or parsed to say more, so a stale set and a
+  forgery look the same. Once a signature has verified, `reason: "decryption"` usually
   means the wrong license key — except that `alg` is **not** covered by the
   signature, so a verified license file whose `alg` was flipped from the
   plain to the encrypted variant produces the same `reason: "decryption"`
   even with the correct key. Trust `alg` only when it comes from a source you
   control, not merely because the file verified.
-- **`SigningKeyError` has two kinds**: `"unknown-key-id"` (the file names a key
-  you do not hold) and `"invalid-key"` (a key you passed in is not a 2614-byte
-  ML-DSA-87 SubjectPublicKeyInfo; `fromPublicKeys` refuses it rather than skipping
-  it, because a pinned key that silently vanished would read as a stale key set).
+- **`SigningKeyError` has one kind, `"invalid-key"`**: a key you passed in is
+  not a 2614-byte ML-DSA-87 SubjectPublicKeyInfo. `fromPublicKeys` refuses it
+  rather than skipping it, because a pinned key that silently vanished would
+  refuse every genuine file in the field.
 
 `signingKeyId(publicKeyBase64)` computes the `kid` for a key you hold: the first
 8 bytes of SHA-384 over the **decoded** SPKI DER bytes, as 16 lower-case hex
@@ -474,7 +463,12 @@ SPKI.
 
 `GET /signing-keys` publishes keys with `algorithm: "ml_dsa_87"` only;
 `SigningKeySet.fromResources` keeps those and ignores anything else, so a
-resource of another algorithm can never end up trusted.
+resource of another algorithm can never end up trusted. It indexes each key by
+the kid computed from the key itself and leaves out (and lists in
+`mismatches`) any resource whose served `id` disagrees. Keys published as
+`retired` stay in the set for files and offline proofs, but a signed validation
+response is never accepted from one: responses are live and always signed with
+the active key.
 
 > **Upgrade note — `@tamga/sdk` 0.9.0: ML-DSA-87 only.** The Tamga API replaced
 > Ed25519, ECDSA and every RSA scheme with ML-DSA-87 (FIPS 204), with no
@@ -504,6 +498,16 @@ resource of another algorithm can never end up trusted.
 >   `verifyOfflineProofV2` became `verifyOfflineProofV3`, `generateOfflineProof`
 >   no longer returns `proofV2`, and the Ed25519, ECDSA and RSA verifier exports
 >   were removed in favour of `verifyMlDsa87`.
+> - A file that no key in your `SigningKeySet` verifies is now always
+>   `CheckoutError` `"crypto"`/`reason: "signature"`, with the set's kids in the
+>   message. The SDK no longer opens an unverified file to read its `kid`, so
+>   the `SigningKeyError` kind `"unknown-key-id"` and its `keyId` property are
+>   gone: catch the signature failure instead.
+> - `SigningKeySet.fromResources` indexes by the kid computed from each key and
+>   drops a resource whose served `id` disagrees (still listed in `mismatches`).
+>   Signed validation responses refuse a key the set marks retired.
+> - A `now` or offline-proof `maxAge` that is not a finite number throws
+>   `RangeError` instead of switching the expiry or age check off.
 
 > **Compatibility warning — only ML-DSA-87 files are accepted.** `alg` must be
 > exactly `base64+ml-dsa-87` or `aes-256-gcm+ml-dsa-87`, the signature must

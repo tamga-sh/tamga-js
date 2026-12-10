@@ -23,7 +23,8 @@
  */
 
 import { ProofError } from "./errors.js";
-import { findVerifyingKey, type SigningKeySet } from "./checkout/keySet.js";
+import { assertFiniteNumber } from "./checkout/claims.js";
+import { findVerifyingKey, noVerifyingKeyMessage, type SigningKeySet } from "./checkout/keySet.js";
 import { base64Decode } from "./internal/base64.js";
 import { canonicalJsonStringify } from "./internal/canonicalJson.js";
 import { ML_DSA_87_SIGNATURE_LENGTH, SIGNING_CONTEXTS } from "./crypto/mlDsa.js";
@@ -57,7 +58,8 @@ export interface OfflineProofV3Expectations {
   /**
    * How old a proof may be, in seconds, or `"unlimited"`. Required on purpose:
    * with no limit a proof captured once is valid forever, so the choice has to
-   * be written down.
+   * be written down. A number must be finite (`RangeError` otherwise); use
+   * `"unlimited"`, not `Infinity`.
    */
   maxAge: number | "unlimited";
   /** The license the proof must be about. */
@@ -71,7 +73,7 @@ export interface OfflineProofV3Expectations {
    * unreplayable.
    */
   dataset?: Record<string, unknown>;
-  /** The trusted clock in Unix **seconds**. Defaults to the system clock. */
+  /** The trusted clock in Unix **seconds**, finite. Defaults to the system clock. */
   now?: number;
 }
 
@@ -113,12 +115,16 @@ function decodeBase64Url(segment: string): Uint8Array {
  * {@link import("./client.js").TamgaClient.getSigningKeySet}.
  *
  * @throws {ProofError} with `kind` / `code` naming the failed check.
+ * @throws {RangeError} when `now` or a numeric `maxAge` is not a finite number
+ *   (`NaN` or `Infinity` would switch the age check off).
  */
 export function verifyOfflineProofV3(
   proof: string,
   keySet: SigningKeySet,
   expected: OfflineProofV3Expectations,
 ): VerifiedProofV3 {
+  if (expected.now !== undefined) assertFiniteNumber(expected.now, "now");
+  if (expected.maxAge !== "unlimited") assertFiniteNumber(expected.maxAge, "maxAge");
   if (!proof.startsWith(PROOF_V3_PREFIX)) {
     throw ProofError.malformedProof("missing v3. prefix");
   }
@@ -134,7 +140,7 @@ export function verifyOfflineProofV3(
   }
   const signedBytes = new TextEncoder().encode(payloadSegment);
   if (findVerifyingKey(keySet, signedBytes, signature, SIGNING_CONTEXTS.offlineProof) === undefined) {
-    throw ProofError.signatureInvalid();
+    throw ProofError.signatureInvalid(noVerifyingKeyMessage(keySet));
   }
 
   const raw = new TextDecoder().decode(decodeBase64Url(payloadSegment));

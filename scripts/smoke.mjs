@@ -185,17 +185,19 @@ await expectFailure("a licence file given to the machine-file verifier", "malfor
   verifyMachineFileWithClaims(vectors.licence_file.plain.certificate, publicKey, undefined, NOW),
 );
 
-// A key set that predates a rotation must fail distinguishably, not as a forgery.
+// A key set that predates a rotation is a signature failure naming the set's
+// kids; the unverified file is never opened to say more.
+const staleSet = SigningKeySet.fromPublicKeys([vectors.other_public_key_spki_b64]);
 try {
   await verifyMachineFileWithKeySet(
     machinePem,
-    SigningKeySet.fromPublicKeys([vectors.other_public_key_spki_b64]),
+    staleSet,
     undefined,
     NOW,
   );
   throw new Error("smoke test failed: a stale key set verified the vector machine file");
 } catch (err) {
-  if (err?.kind !== "unknown-key-id") throw err;
+  if (err?.kind !== "crypto" || err.reason !== "signature" || !err.message.includes(staleSet.keyIds[0])) throw err;
 }
 
 // The offline proof: the valid vector verifies; a tampered one and the

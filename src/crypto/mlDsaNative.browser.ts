@@ -10,6 +10,6 @@ import type { MlDsa87Verify } from "./mlDsaNative.js";
 
 export type { MlDsa87Verify } from "./mlDsaNative.js";
 
-export function loadNativeMlDsa87(_probeKeySpki: Uint8Array): MlDsa87Verify | undefined {
+export function loadNativeMlDsa87(): MlDsa87Verify | undefined {
   return undefined;
 }

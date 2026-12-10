@@ -71,7 +71,7 @@ import { SIGNING_CONTEXTS, verifyMlDsa87 } from "../crypto/mlDsa.js";
 import { decryptAesGcm } from "../crypto/aesGcm.js";
 import { deriveLicenseFileKey } from "../crypto/hkdf.js";
 import { base64Decode } from "../internal/base64.js";
-import { findVerifyingKey, labelKeySetFailure, probeKeyIdClaim, type SigningKeySet } from "./keySet.js";
+import { findVerifyingKey, noVerifyingKeyMessage, requireKeyIdClaim, type SigningKeySet } from "./keySet.js";
 import type { License } from "../models/license.js";
 import { protectSecrets } from "../internal/redact.js";
 import {
@@ -305,21 +305,15 @@ function assertEncryptionRequirement(alg: LicenseFileAlgorithm, options: License
 }
 
 /**
- * As {@link verifyLicenseFileWithClaims}, selecting the public key by the
- * file's own `kid` claim from a set of keys the caller already trusts.
+ * As {@link verifyLicenseFileWithClaims}, against every key in a set the
+ * caller already trusts.
  *
- * **This is what makes a signing-key rotation survivable.** Verifying against
- * one embedded key reports a file signed before the rotation with exactly the
- * error a forged file produces. Through a key set the two are distinct
- * outcomes:
- *
- * - no held key verifies the signature and the `kid` is not in the set →
- *   {@link import("../errors.js").SigningKeyError} of kind `"unknown-key-id"`.
- *   Ship an application update carrying the new key (a vendor backend
- *   may refetch its key set) — do not accuse the file;
- * - no held key verifies and the `kid` *is* in the set →
- *   {@link import("../errors.js").CheckoutError} of kind `"crypto"` with
- *   `reason: "signature"`. Refuse the file.
+ * **This is what makes a signing-key rotation survivable:** a set holding the
+ * current key and the retired ones keeps verifying files signed on either side
+ * of a rotation. When no key in the set verifies the signature, the file is
+ * refused with {@link import("../errors.js").CheckoutError} of kind `"crypto"`
+ * and `reason: "signature"`, whose message lists the set's kids. The
+ * unverified payload is never decoded, decrypted or parsed to say more.
  *
  * Build the set with
  * {@link import("./keySet.js").SigningKeySet.fromPublicKeys} from public keys
@@ -335,10 +329,7 @@ function assertEncryptionRequirement(alg: LicenseFileAlgorithm, options: License
  * The order is the same as {@link verifyLicenseFileWithClaims}'s: the `alg`
  * gate, then every held key against the signature over `enc`'s string bytes,
  * and only then is `enc` decoded — so nothing attacker-chosen reaches the
- * decoder, the cipher or the JSON parser on the success path. When no key
- * verifies, `enc` is decoded — and, when encrypted, decrypted under the
- * license key — solely to read `meta.kid` and label the failure. Once a
- * signature has verified, a `"crypto"` failure with `reason: "decryption"`
+ * decoder, the cipher or the JSON parser. Once a signature has verified, a `"crypto"` failure with `reason: "decryption"`
  * usually means the wrong license key — but not always: `alg` is not covered
  * by the signature, so a verified file whose `alg` was flipped from the plain
  * to the encrypted variant produces this same reason even with the correct
@@ -360,18 +351,14 @@ export async function verifyLicenseFileWithKeySet(
   // is decoded — the same order as the single-key path.
   const encStringBytes = new TextEncoder().encode(cert.enc);
   if (findVerifyingKey(keySet, encStringBytes, sigBytes, SIGNING_CONTEXTS.licenseFile) === undefined) {
-    // No held key signed this. `enc` is opened now, and only now, and only
-    // so the `kid` it names can label the failure.
-    throw await labelKeySetFailure(keySet, () =>
-      decodeLicenseFilePlaintext(cert, alg, licenseKey),
-    );
+    throw CheckoutError.cryptoFailure(noVerifyingKeyMessage(keySet), "signature");
   }
 
   assertEncryptionRequirement(alg, options);
   const plaintext = await decodeLicenseFilePlaintext(cert, alg, licenseKey);
   // Every file names its key. A verified payload without a `kid` is
   // malformed, not merely unlabelled.
-  probeKeyIdClaim(plaintext);
+  requireKeyIdClaim(plaintext);
   return finishLicenseFile(plaintext, alg, licenseKey, now, options);
 }
 
@@ -381,9 +368,8 @@ export async function verifyLicenseFileWithKeySet(
  * {@link assertSupportedLicenseFileAlg}, which every caller has already run.
  *
  * Shared by {@link verifyLicenseFileWithClaims} and
- * {@link verifyLicenseFileWithKeySet}; on both it runs after the signature has
- * verified, with one exception — the key-set failure path opens `enc` solely
- * to read the `kid` that labels the failure.
+ * {@link verifyLicenseFileWithKeySet}; on both it runs only after the signature
+ * has verified.
  */
 async function decodeLicenseFilePlaintext(
   cert: ParsedLicenseFile,

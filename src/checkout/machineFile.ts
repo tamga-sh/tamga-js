@@ -83,7 +83,7 @@ import {
 } from "./claims.js";
 
 export type { MachineVerifyOptions } from "./claims.js";
-import { findVerifyingKey, labelKeySetFailure, probeKeyIdClaim, type SigningKeySet } from "./keySet.js";
+import { findVerifyingKey, noVerifyingKeyMessage, requireKeyIdClaim, type SigningKeySet } from "./keySet.js";
 import { ALG_ENCRYPTED, ALG_PLAIN, type LicenseFileClaims } from "./licenseFile.js";
 import type { Machine } from "../models/machine.js";
 
@@ -354,15 +354,12 @@ function assertEncryptionRequirement(
 }
 
 /**
- * As {@link verifyMachineFileWithClaims}, selecting the public key by the
- * file's own `kid` claim from a set of keys the caller already trusts.
- *
- * Same rotation defect and the same two distinct outcomes as
- * {@link import("./licenseFile.js").verifyLicenseFileWithKeySet}: no held key
- * verifies and the `kid` is unknown → {@link import("../errors.js").SigningKeyError}
- * (a stale key set); no held key verifies and the `kid` is held →
- * {@link import("../errors.js").CheckoutError} `"crypto"`/`reason: "signature"`
- * (a forgery).
+ * As {@link verifyMachineFileWithClaims}, against every key in a set the
+ * caller already trusts — see
+ * {@link import("./licenseFile.js").verifyLicenseFileWithKeySet}. When no key
+ * verifies, the file is refused with {@link import("../errors.js").CheckoutError}
+ * `"crypto"`/`reason: "signature"` listing the set's kids; the unverified
+ * payload is never opened.
  *
  * `keyMaterial` is required only for an encrypted file, and `meta.exp` is
  * enforced, both exactly as in {@link verifyMachineFileWithClaims}. Every held
@@ -393,15 +390,12 @@ export async function verifyMachineFileWithKeySet(
   // the payload is decoded — the same order as `verifyMachineFileWithClaims`.
   const encStringBytes = new TextEncoder().encode(cert.enc);
   if (findVerifyingKey(keySet, encStringBytes, sigBytes, SIGNING_CONTEXTS.machineFile) === undefined) {
-    // No held key signed this: opened only so the `kid` can label it.
-    throw await labelKeySetFailure(keySet, () =>
-      decodeMachineFilePlaintext(cert, encoding, keyMaterial),
-    );
+    throw CheckoutError.cryptoFailure(noVerifyingKeyMessage(keySet), "signature");
   }
 
   assertEncryptionRequirement(encoding, options);
   const plaintext = await decodeMachineFilePlaintext(cert, encoding, keyMaterial);
-  probeKeyIdClaim(plaintext);
+  requireKeyIdClaim(plaintext);
   return finishMachineFile(plaintext, keyMaterial, now, options);
 }
 

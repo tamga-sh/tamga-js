@@ -5,8 +5,8 @@
  * Two implementations, one contract:
  *
  * - **Node.js ≥ 24.8** uses its own OpenSSL 3.5 verifier through `node:crypto`
- *   (`crypto.verify(null, data, { key, context }, sig)`), see
- *   `mlDsaNative.ts`.
+ *   (`crypto.verify(null, data, { key, context }, sig)`) once a known
+ *   signature has shown that it honours the context, see `mlDsaNative.ts`.
  * - **Deno, Bun and browsers** have no usable native ML-DSA (Bun's
  *   `node:crypto` cannot import the key, and WebCrypto's ML-DSA is an
  *   experimental, asynchronous API that most browsers do not ship), so they
@@ -93,13 +93,7 @@ const noble: MlDsa87Verify = (message, signature, publicKeySpki, context) =>
 let selected: MlDsa87Verify | undefined;
 
 function implementation(): MlDsa87Verify {
-  if (selected === undefined) {
-    // Every 2592-byte string encodes some ML-DSA-87 public key, so an all-zero
-    // one is a valid probe and needs no real key to be on hand.
-    const probe = new Uint8Array(ML_DSA_87_SPKI_LENGTH);
-    probe.set(ML_DSA_87_SPKI_PREFIX);
-    selected = loadNativeMlDsa87(probe) ?? noble;
-  }
+  selected ??= loadNativeMlDsa87() ?? noble;
   return selected;
 }
 

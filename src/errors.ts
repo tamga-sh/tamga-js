@@ -894,58 +894,25 @@ export class CheckoutError extends TamgaError {
 }
 
 /**
- * Failures selecting a signing key by an offline file's `kid` claim, or
- * building the {@link import("./checkout/keySet.js").SigningKeySet} to select
- * from — see `src/checkout/keySet.ts`'s module doc comment.
+ * A public key handed to
+ * {@link import("./checkout/keySet.js").SigningKeySet.fromPublicKeys} is not
+ * standard base64 of a 2614-byte ML-DSA-87 SubjectPublicKeyInfo (kind
+ * `"invalid-key"`). Raised eagerly, at construction, so a typo in a key pinned
+ * in an application binary fails loudly at startup rather than refusing every
+ * genuine file at runtime, in the field.
  *
- * **Its own class on purpose, and the distinction is the whole point of
- * verifying through a key set.** A file whose `kid` names no key the caller
- * trusts has not been shown to be forged — the far likelier explanation is that
- * the account rotated its signing key after the file was issued and this key set
- * predates the rotation. Reporting that as a {@link CheckoutError} of kind
- * `"crypto"`, which is what verification against a single embedded key does,
- * sends a paying customer with an authentic file down the tampering path and
- * sends support to the wrong place. These are different incidents:
- *
- * - `"unknown-key-id"` → ship an application update carrying the new key (a
- *   vendor backend may refetch its key set) and retry. Do **not** accuse the
- *   file. An installed application never fetches keys at runtime to fix this.
- * - `"invalid-key"` → a key handed to
- *   {@link import("./checkout/keySet.js").SigningKeySet.fromPublicKeys} is not
- *   standard base64 of a 2614-byte ML-DSA-87 SubjectPublicKeyInfo. Raised eagerly, at construction, so a
- *   typo in a key pinned in an application binary fails loudly at startup
- *   rather than reporting every genuine file as signed by an unknown key, at
- *   runtime, in the field.
- *
- * A file whose `kid` **is** in the set and whose signature then fails still
- * raises `CheckoutError` of kind `"crypto"`, unchanged. That one is a forgery.
+ * A file or proof that no key in the set verifies is a signature failure
+ * (`CheckoutError` `"crypto"`/`"signature"`, `ProofError`
+ * `"signature-invalid"`), never this: the unverified payload is not read to
+ * tell a stale set from a forgery.
  */
 export class SigningKeyError extends TamgaError {
   constructor(
     message: string,
-    readonly kind: "unknown-key-id" | "invalid-key",
-    /**
-     * The `kid` involved, when there is one — verbatim, as the file claimed it.
-     * Log it next to
-     * {@link import("./checkout/keySet.js").SigningKeySet.keyIds} to see what
-     * the set did hold.
-     */
-    readonly keyId?: string,
+    readonly kind: "invalid-key",
   ) {
     super(message);
     this.name = "SigningKeyError";
-  }
-
-  /**
-   * The file names a `kid` the supplied key set does not hold — a stale key
-   * set, not a forgery.
-   */
-  static unknownKeyId(keyId: string): SigningKeyError {
-    return new SigningKeyError(
-      `no signing key for kid "${keyId}" in the supplied key set — the account may have rotated its signing key since this file was issued; an application update carrying the new public key is needed`,
-      "unknown-key-id",
-      keyId,
-    );
   }
 
   /** A caller-supplied public key is not standard base64 of an ML-DSA-87 SubjectPublicKeyInfo. */
@@ -982,11 +949,10 @@ export class ProofError extends TamgaError {
     return new ProofError(`malformed v3 proof: ${detail}`, "malformed-proof");
   }
 
-  static signatureInvalid(): ProofError {
-    return new ProofError(
-      "proof signature does not verify against any key in the key set",
-      "signature-invalid",
-    );
+  static signatureInvalid(
+    detail = "signature verification failed: no key in the key set verified it",
+  ): ProofError {
+    return new ProofError(`proof ${detail}`, "signature-invalid");
   }
 
   static invalidPayload(detail: string): ProofError {

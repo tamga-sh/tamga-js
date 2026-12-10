@@ -33,7 +33,9 @@ export interface ResponseSigningConfig {
    * Keys the signatures are checked against. Build it from keys compiled into
    * your application (`SigningKeySet.fromPublicKeys`); see
    * {@link import("../client.js").TamgaClient.getSigningKeySet}. Only the key
-   * whose `kid` equals the signature's `keyid` is used.
+   * whose `kid` equals the signature's `keyid` is used, and never one the set
+   * marks retired ({@link SigningKeySet.isRetired}): responses are always
+   * signed with the active key.
    */
   keySet: SigningKeySet;
   /**
@@ -97,9 +99,13 @@ const ENVELOPE_FIELDS: readonly (keyof SignedEnvelope)[] = [
 
 /**
  * A strict reader for exactly `{"meta":{"signed":{four strings}}}`: objects and
- * strings only, every member required and named, no duplicate keys, nothing
- * after the closing brace. `JSON.parse` cannot be used for this because it
- * keeps the last of two duplicated keys without saying so.
+ * strings only, every member required and named, no duplicate keys. `JSON.parse`
+ * cannot be used for this because it keeps the last of two duplicated keys
+ * without saying so.
+ *
+ * It only ever sees text that `JSON.parse` has already accepted whole (see
+ * {@link verifyResponseSignature}), so trailing data after the closing brace
+ * has been refused before it gets here and is not checked again.
  */
 class EnvelopeReader {
   private pos = 0;
@@ -108,8 +114,6 @@ class EnvelopeReader {
 
   read(): SignedEnvelope {
     const top = this.object(["meta"], (name) => (name === "meta" ? this.metaObject() : undefined));
-    this.whitespace();
-    if (this.pos !== this.text.length) this.fail("trailing data after the envelope");
     return top.meta as SignedEnvelope;
   }
 
@@ -300,8 +304,10 @@ export function verifyResponseSignature(
     `"@signature-params": ${envelope.signature_input.slice("sig1=".length)}`,
   ].join("\n");
 
-  // 6. The `keyid` key and no other: trying every key would let a verdict
-  // signed with a retired key that is still in the set pass forever.
+  // 6. The `keyid` key and no other, and never a retired one: a response is
+  // live and always signed with the active key, while trying every key would
+  // let a verdict signed with a retired key that is still in the set pass
+  // forever. `keyId` matched [0-9a-f]{16} above, so it is safe to echo.
   const signatureMatch = SIGNATURE_PATTERN.exec(envelope.signature);
   if (signatureMatch === null) throw ResponseSignatureError.invalid("signature is not in the expected form");
   const signatureBytes = decodeStrictBase64(signatureMatch[1] as string, "signature");
@@ -311,6 +317,9 @@ export function verifyResponseSignature(
   const key = config.keySet.find(keyId);
   if (key === undefined) {
     throw ResponseSignatureError.invalid(`the key set holds no key with kid ${keyId}`);
+  }
+  if (config.keySet.isRetired(keyId)) {
+    throw ResponseSignatureError.invalid(`the key with kid ${keyId} is retired; responses are signed with the active key`);
   }
   const message = new TextEncoder().encode(base);
   if (!verifyMlDsa87(message, signatureBytes, key, SIGNING_CONTEXTS.validationResponse)) {

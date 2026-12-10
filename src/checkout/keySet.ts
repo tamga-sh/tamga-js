@@ -1,36 +1,28 @@
 /**
  * {@link SigningKeySet} — the trusted ML-DSA-87 keys an offline file is
- * allowed to have been signed by, indexed by the `kid` its claims name.
+ * allowed to have been signed by, indexed by the `kid` computed from each key.
  *
- * ## The defect this closes
+ * ## Why a set
  *
- * Verifying against one embedded public key collapses two completely different
- * outcomes into one error. A file signed last month, before the account rotated
- * its signing key, is authentic and its license may well still be valid — but
- * it fails against the current key with exactly the error a forgery produces,
- * and the caller has no way to tell "my key set is stale" from "this file was
- * tampered with". The first calls for shipping an update with the new key (a
- * vendor backend may refetch its key set); the second calls for refusing the
- * customer. A paying customer holding
- * a valid file gets locked out, and the error sends support to the wrong place.
+ * An account rotates its signing key, and files signed before the rotation stay
+ * authentic. Verifying against one embedded key refuses all of them the moment
+ * the account rotates; a set holding the current key and every retired one
+ * keeps them verifying.
  *
- * ## How the `kid` is used, and why that is safe
+ * ## How it is used, and why that is safe
  *
  * Every key the set holds is tried against the signature over `enc`'s base64
  * string **before a single byte of `enc` is decoded**, so the only bytes that
- * reach a decoder, a cipher or the JSON parser on the success path are bytes a
- * trusted key has already vouched for. The `kid` claim is read only afterwards,
- * and only when no key verified, to label the failure: a `kid` the set holds
- * means a forgery (`CheckoutError` `"crypto"`/`reason: "signature"`); a `kid`
- * it does not hold means a set that has not caught up with a rotation
- * ({@link import("../errors.js").SigningKeyError}). The distinction this module
- * exists for survives because the `kid` still decides the label; what changed
- * in 0.4.4 is that a file no longer chooses which key its signature is checked
- * against, and no unverified ciphertext is decrypted except to read that one
- * claim. Trying every key is sound because a `SigningKeySet` can only be built
- * from keys the caller supplies, never from anything the file carries. Which
- * source is acceptable depends on who runs the code: see the trust-anchor note
- * on {@link SigningKeySet}.
+ * ever reach a decoder, a cipher or the JSON parser are bytes a trusted key has
+ * already vouched for. When no key verifies, the file is refused as a
+ * signature failure whose message lists the kids the set holds; the unverified
+ * payload is not decoded, decrypted or parsed to label the failure. A stale set
+ * and a forgery therefore look the same from here: log the set's kids next to
+ * the failure and compare them with the account's current key. Trying every
+ * key is sound because a `SigningKeySet` can only be built from keys the caller
+ * supplies, never from anything the file carries. Which source is acceptable
+ * depends on who runs the code: see the trust-anchor note on
+ * {@link SigningKeySet}.
  *
  * ## ML-DSA-87 only
  *
@@ -51,14 +43,20 @@ import type { SigningKey } from "../models/signingKey.js";
 /** The algorithm string the server writes for every key it publishes. */
 const ML_DSA_87_ALGORITHM = "ml_dsa_87";
 
+/** The status the server writes for a key it no longer signs with. */
+const RETIRED_STATUS = "retired";
+
+/** How many kids a failure message lists before it stops. */
+const MAX_KEY_IDS_IN_MESSAGE = 8;
+
 /**
  * A published key whose resource `id` does not equal the `kid` computed from
- * its own `publicKey`.
+ * its own `publicKey`. Such a key is left out of the set.
  *
  * Reported rather than thrown — see {@link SigningKeySet.mismatches}.
  */
 export interface SigningKeyIdMismatch {
-  /** The `kid` the server served as the resource `id`. This is what the set indexes by. */
+  /** The `kid` the server served as the resource `id`, verbatim (untrusted text). */
   servedKeyId: string;
   /** The `kid` computed locally from `publicKey` — what the id was expected to be. */
   computedKeyId: string;
@@ -84,10 +82,13 @@ export interface SigningKeyIdMismatch {
  *
  * Immutable once built, and cheap to hold: a rotation *adds* a key rather than
  * invalidating the ones already there, so a cached set only ever goes stale for
- * files signed *after* it was fetched — which is exactly what an
- * `"unknown-key-id"` {@link import("../errors.js").SigningKeyError} names. For
- * an installed application the remedy is a release carrying the new key; only
- * a vendor backend refetches.
+ * files signed *after* it was fetched. For an installed application the remedy
+ * is a release carrying the new key; only a vendor backend refetches.
+ *
+ * Retired keys verify licence files, machine files and offline proofs, which
+ * can predate a rotation. A signed validation response is live and always
+ * signed with the active key, so a key marked retired (known only for a set
+ * built by {@link fromResources}) is never used for one.
  */
 export class SigningKeySet {
   /** `kid` → SPKI DER public key (2614 bytes), in insertion order. */
@@ -95,12 +96,16 @@ export class SigningKeySet {
 
   private readonly mismatchList: readonly SigningKeyIdMismatch[];
 
+  private readonly retiredIds: ReadonlySet<string>;
+
   private constructor(
     entries: ReadonlyMap<string, Uint8Array>,
     mismatches: readonly SigningKeyIdMismatch[],
+    retired: ReadonlySet<string>,
   ) {
     this.entries = entries;
     this.mismatchList = mismatches;
+    this.retiredIds = retired;
   }
 
   /**
@@ -137,7 +142,7 @@ export class SigningKeySet {
       const kid = signingKeyId(publicKey);
       if (!entries.has(kid)) entries.set(kid, bytes);
     }
-    return new SigningKeySet(entries, []);
+    return new SigningKeySet(entries, [], new Set());
   }
 
   /**
@@ -147,56 +152,54 @@ export class SigningKeySet {
    * ⚠️ Vendor backends only — an installed application must not trust keys it
    * fetched at runtime; see the trust-anchor note on {@link SigningKeySet}.
    *
-   * **The `kid` is taken from each resource's `id`, which *is* the `kid`** —
-   * the server sets it from the same value it writes into a file's claim, so no
-   * local hashing decides what this set is indexed by. Computing the id locally
-   * is a cross-check here, not a requirement: every resource's `publicKey` is
-   * hashed anyway and any disagreement is recorded in {@link mismatches}, which
-   * is how a caller notices a key it cannot actually use before a customer
-   * does.
+   * **Each key is indexed by the `kid` computed from its own `publicKey`**,
+   * never by the served resource `id`. A resource whose `id` disagrees with
+   * that computation is left out and recorded in {@link mismatches}: the served
+   * id is just text in a response, and a set that indexed by it could be made
+   * to hold a key under a kid that is not its own.
    *
    * **Lenient where {@link fromPublicKeys} is strict, and for the opposite
    * reason:** this input is the server's whole key history, and one unusable
-   * row — a future non-ML-DSA-87 algorithm, a legacy key that does not decode —
-   * must not strand every file the account has already signed. Such entries are
-   * skipped; a file naming one surfaces as an `"unknown-key-id"`
-   * {@link import("../errors.js").SigningKeyError} with the `kid` in hand.
-   * Compare {@link size} against the number of resources fetched if you need to
-   * know something was dropped.
+   * row — a future non-ML-DSA-87 algorithm, a legacy key that does not decode,
+   * a mismatched id — must not strand every file the account has already
+   * signed. Such entries are skipped. Compare {@link size} against the number
+   * of resources fetched if you need to know something was dropped.
    *
-   * ⚠️ Retired keys are kept, deliberately. Filtering on
-   * `attributes.status === "active"` reintroduces the exact defect this class
-   * exists to fix.
+   * ⚠️ Retired keys are kept, deliberately: files signed before a rotation
+   * still verify with them. Filtering on `attributes.status === "active"`
+   * reintroduces the exact defect this class exists to fix. They are marked
+   * ({@link isRetired}) so that signed validation responses, which are always
+   * signed with the active key, skip them.
    */
   static fromResources(resources: Iterable<SigningKey>): SigningKeySet {
     const entries = new Map<string, Uint8Array>();
     const mismatches: SigningKeyIdMismatch[] = [];
+    const retired = new Set<string>();
 
     for (const resource of resources) {
-      const { algorithm, publicKey } = resource.attributes;
+      const { algorithm, publicKey, status } = resource.attributes;
       if (algorithm.toLowerCase() !== ML_DSA_87_ALGORITHM) continue;
 
       const bytes = decodeMlDsa87PublicKey(publicKey);
       if (bytes === undefined) continue;
 
-      // The served id is authoritative — it is literally the value the server
-      // stamps into the file's `kid` claim. The local computation only gets to
-      // raise a hand when the two disagree.
       const computedKeyId = signingKeyId(publicKey);
       if (computedKeyId !== resource.id) {
         mismatches.push({ servedKeyId: resource.id, computedKeyId, publicKey });
+        continue;
       }
-      if (!entries.has(resource.id)) entries.set(resource.id, bytes);
+      if (entries.has(computedKeyId)) continue;
+      entries.set(computedKeyId, bytes);
+      if (status === RETIRED_STATUS) retired.add(computedKeyId);
     }
 
-    return new SigningKeySet(entries, mismatches);
+    return new SigningKeySet(entries, mismatches, retired);
   }
 
   /**
    * The SPKI DER public key (2614 bytes) this set holds under `kid`, or `undefined`.
    *
-   * Matching is exact and case-sensitive: the server emits lowercase hex on
-   * both sides, in the resource `id` and in the file's claim alike.
+   * Matching is exact and case-sensitive: every kid is lowercase hex.
    */
   find(keyId: string): Uint8Array | undefined {
     return this.entries.get(keyId);
@@ -208,20 +211,30 @@ export class SigningKeySet {
   }
 
   /**
+   * Whether the key under `kid` was published with `status: "retired"`. Only a
+   * set built by {@link fromResources} knows; for {@link fromPublicKeys} this
+   * is always `false`. A retired key still verifies files and offline proofs,
+   * but never a signed validation response.
+   */
+  isRetired(keyId: string): boolean {
+    return this.retiredIds.has(keyId);
+  }
+
+  /**
    * How many usable keys the set holds.
    *
-   * An empty set is not an error — every verification through it reports
-   * `"unknown-key-id"`, which is the honest answer — but it is almost always a
-   * sign that the fetch or the embedded key list is wrong.
+   * An empty set is not an error — every verification through it fails — but
+   * it is almost always a sign that the fetch or the embedded key list is
+   * wrong.
    */
   get size(): number {
     return this.entries.size;
   }
 
   /**
-   * The `kid`s this set can verify against, in insertion order. Worth putting
-   * in the log line next to an `"unknown-key-id"` failure — the two together
-   * say precisely what the file wanted and what was on hand.
+   * The `kid`s this set can verify against, in insertion order. Every one is
+   * computed locally from its key. Signature failures list them in their
+   * message, so a log line says what was on hand.
    */
   get keyIds(): readonly string[] {
     return [...this.entries.keys()];
@@ -229,17 +242,16 @@ export class SigningKeySet {
 
   /**
    * Published keys whose resource `id` disagreed with the `kid` computed from
-   * their own `publicKey`, from the most recent {@link fromResources} call.
-   * Always empty for a set built by {@link fromPublicKeys}, which derives every
-   * id itself and so has nothing to disagree with.
+   * their own `publicKey`, from the {@link fromResources} call that built this
+   * set. Always empty for a set built by {@link fromPublicKeys}, which derives
+   * every id itself and so has nothing to disagree with.
    *
-   * Recorded rather than thrown, because the served `id` is the authoritative
-   * value — it is what the server stamps into the file's `kid` claim — and
-   * rejecting the whole response over a disagreement would strand every file
-   * the account ever signed. A non-empty list means one of three things, all
-   * worth an alert: this SDK's `kid` computation has drifted from the server's,
-   * the server changed how it derives the id, or the response was altered in
-   * transit. The affected key still verifies files under its served id.
+   * Such a key is **left out of the set**, and recorded rather than thrown so
+   * that one bad row does not strand every file the account ever signed. A
+   * non-empty list means one of three things, all worth an alert: this SDK's
+   * `kid` computation has drifted from the server's, the server changed how it
+   * derives the id, or the response was altered in transit. `servedKeyId` is
+   * untrusted text; escape it before logging it.
    */
   get mismatches(): readonly SigningKeyIdMismatch[] {
     return this.mismatchList;
@@ -266,25 +278,17 @@ function decodeMlDsa87PublicKey(publicKeyBase64: string): Uint8Array | undefined
 /**
  * Whether `keyId` is shaped like a `kid` the server emits: exactly
  * {@link import("../crypto/keyId.js").SIGNING_KEY_ID_LENGTH} lowercase hex
- * characters.
- *
- * A claim that fails this is malformed rather than merely unknown, but both are
- * reported as `"unknown-key-id"` — the remedy is the same and the shape of an
- * attacker-supplied string is not worth a second error kind.
+ * characters. Check a kid that came from outside (a response, a log) with this
+ * before using or echoing it.
  */
 export function isWellFormedKeyId(keyId: string): boolean {
   return keyId.length === SIGNING_KEY_ID_LENGTH && /^[0-9a-f]+$/.test(keyId);
 }
 
 /**
- * Reads **only** the `kid` claim out of payload bytes — unverified ones when
- * labelling a failure, verified ones when asserting a file names its key.
- *
- * Deliberately a minimal probe rather than a full payload parse: the one value
- * taken from unverified bytes should be the one value needed to pick a key, and
- * everything else waits until the signature has passed. The full parse, the
- * `meta` shape checks and the `exp` enforcement all still happen afterwards, on
- * the same bytes, once they are authenticated.
+ * Requires a **verified** payload to carry a string `kid` claim: every file
+ * names the key that signed it, so one without is malformed. Never called on
+ * unverified bytes, and the claim is not echoed anywhere.
  *
  * Shared by both file formats, whose payloads carry the same `meta` block built
  * from the same server-side struct.
@@ -292,7 +296,7 @@ export function isWellFormedKeyId(keyId: string): boolean {
  * Not part of the public surface — an internal helper for
  * `src/checkout/licenseFile.ts` and `src/checkout/machineFile.ts`.
  */
-export function probeKeyIdClaim(plaintext: Uint8Array): string {
+export function requireKeyIdClaim(plaintext: Uint8Array): void {
   let payload: unknown;
   try {
     payload = JSON.parse(new TextDecoder().decode(plaintext));
@@ -311,10 +315,9 @@ export function probeKeyIdClaim(plaintext: Uint8Array): string {
   const kid = (meta as { kid?: unknown }).kid;
   if (typeof kid !== "string") {
     throw CheckoutError.invalidJson(
-      "payload's signed 'meta' claims carry no 'kid', so no signing key can be selected",
+      "payload's signed 'meta' claims carry no 'kid'",
     );
   }
-  return kid;
 }
 
 /**
@@ -344,51 +347,17 @@ export function findVerifyingKey(
 }
 
 /**
- * Labels a signature that no held key verified, from the `kid` the
- * still-unverified payload names.
+ * The message for a signature no key in `keySet` verified: the failure plus the
+ * kids the set holds (at most {@link MAX_KEY_IDS_IN_MESSAGE}). Every kid in a
+ * set is computed locally from its key, so the text is lowercase hex and cannot
+ * inject anything into a log line.
  *
- * `decode` opens `enc` — and, when encrypted, decrypts it — ONLY so `meta.kid`
- * can be read; nothing else is taken from those bytes. The outcomes:
- *
- * - the `kid` is held → `CheckoutError` `"crypto"`/`"signature"`: the file
- *   names a key we have and that key did not sign it. A forgery.
- * - the `kid` is not held → `"unknown-key-id"`: a stale set, not a forgery.
- * - the payload cannot be decoded, decrypted or parsed, or names no usable
- *   `kid` → `"crypto"`/`"signature"`: with nothing to label it by, the
- *   signature failure stands.
- * - a missing license key or fingerprint → that `CheckoutError`, unchanged: a
- *   missing argument is the caller's to fix, and hiding it behind a signature
- *   verdict would send them chasing keys.
- *
- * Returned rather than thrown so the caller can `throw await` it in one
- * expression. Not part of the public surface.
+ * Not part of the public surface.
  */
-export async function labelKeySetFailure(
-  keySet: SigningKeySet,
-  decode: () => Promise<Uint8Array>,
-): Promise<CheckoutError | SigningKeyError> {
-  const signatureFailure = (): CheckoutError =>
-    CheckoutError.cryptoFailure("signature verification failed", "signature");
-
-  let plaintext: Uint8Array;
-  try {
-    plaintext = await decode();
-  } catch (error) {
-    if (
-      error instanceof CheckoutError &&
-      (error.kind === "license-key-missing" || error.kind === "fingerprint-missing")
-    ) {
-      return error;
-    }
-    return signatureFailure();
-  }
-
-  let keyId: string;
-  try {
-    keyId = probeKeyIdClaim(plaintext);
-  } catch {
-    return signatureFailure();
-  }
-  if (keySet.has(keyId)) return signatureFailure();
-  return SigningKeyError.unknownKeyId(keyId);
+export function noVerifyingKeyMessage(keySet: SigningKeySet): string {
+  const ids = keySet.keyIds;
+  if (ids.length === 0) return "signature verification failed: the key set holds no keys";
+  const listed = ids.slice(0, MAX_KEY_IDS_IN_MESSAGE).join(", ");
+  const more = ids.length > MAX_KEY_IDS_IN_MESSAGE ? `, and ${ids.length - MAX_KEY_IDS_IN_MESSAGE} more` : "";
+  return `signature verification failed: no key in the key set verified it (kids: ${listed}${more})`;
 }
