@@ -121,7 +121,7 @@ describe("a license file signed before a key rotation still verifies", () => {
       attributes: { algorithm: "ml_dsa_87", publicKey: key.publicKeyB64, status, created: "2026-01-01T00:00:00Z" },
     });
     const keySet = SigningKeySet.fromResources([row(newKey, "active"), row(oldKey, "retired")]);
-    expect(keySet.isRetired(oldKey.kid)).toBe(true);
+    expect(keySet.isLive(oldKey.kid)).toBe(false);
 
     await expect(verifyLicenseFileWithKeySet(pem, keySet, undefined, ISSUED_AT)).resolves.toBeDefined();
     const machine = await buildMachinePemWithKey(machinePayloadJsonWithKid(oldKey.kid), oldKey.secretKey);

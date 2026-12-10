@@ -107,6 +107,28 @@ describe("SigningKeySet.fromPublicKeys — the offline, keys-in-the-binary path"
   });
 });
 
+describe("SigningKeySet.fromPublicKeys liveness", () => {
+  it("holds every pinned key as live unless the application passes it as retired", () => {
+    const set = SigningKeySet.fromPublicKeys([ZERO_KEY_B64], { retired: [SEQUENTIAL_KEY_B64] });
+
+    expect([...set.keyIds].sort()).toEqual([SEQUENTIAL_KEY_KID, ZERO_KEY_KID].sort());
+    expect(set.has(SEQUENTIAL_KEY_KID)).toBe(true);
+    expect(set.isLive(ZERO_KEY_KID)).toBe(true);
+    expect(set.isLive(SEQUENTIAL_KEY_KID)).toBe(false);
+    expect(SigningKeySet.fromPublicKeys([ZERO_KEY_B64]).isLive(ZERO_KEY_KID)).toBe(true);
+  });
+
+  it("treats a key listed both as current and as retired as retired", () => {
+    const set = SigningKeySet.fromPublicKeys([ZERO_KEY_B64], { retired: [ZERO_KEY_B64] });
+    expect(set.size).toBe(1);
+    expect(set.isLive(ZERO_KEY_KID)).toBe(false);
+  });
+
+  it("is as strict about a retired key as about a current one", () => {
+    expect(() => SigningKeySet.fromPublicKeys([ZERO_KEY_B64], { retired: ["QUJD"] })).toThrow(SigningKeyError);
+  });
+});
+
 describe("SigningKeySet.fromResources — the published-key-set path", () => {
   /** A published resource for `key`, served under its own computed kid unless `id` says otherwise. */
   function published(
@@ -137,18 +159,22 @@ describe("SigningKeySet.fromResources — the published-key-set path", () => {
     expect(set.has(SEQUENTIAL_KEY_KID)).toBe(true);
   });
 
-  it("marks the keys published as retired, and only those", () => {
-    const set = SigningKeySet.fromResources([
-      published(KEY_A, { status: "active" }),
-      published(KEY_B, { status: "retired", retired: "2026-06-01T00:00:00Z" }),
-      published(KEY_C, { status: "compromised" }),
-    ]);
+  it.each([
+    ["active, no retired value", { status: "active" }, true],
+    ["retired", { status: "retired", retired: "2026-06-01T00:00:00Z" }, false],
+    ["active but with a retired value", { status: "active", retired: "2026-06-01T00:00:00Z" }, false],
+    ["an unknown status", { status: "compromised" }, false],
+    ["a differently cased status", { status: "Active" }, false],
+    ["an empty status", { status: "" }, false],
+    ["a missing status", { status: undefined as unknown as string }, false],
+  ] as const)("treats a fetched key with %s as live: %s", (_label, attributes, live) => {
+    const set = SigningKeySet.fromResources([published(KEY_A, attributes)]);
+    expect(set.has(ZERO_KEY_KID)).toBe(true);
+    expect(set.isLive(ZERO_KEY_KID)).toBe(live);
+  });
 
-    expect(set.isRetired(ZERO_KEY_KID)).toBe(false);
-    expect(set.isRetired(SEQUENTIAL_KEY_KID)).toBe(true);
-    expect(set.isRetired(kidOfSpki(KEY_C.spki))).toBe(false);
-    expect(set.isRetired("0000000000000000")).toBe(false);
-    expect(SigningKeySet.fromPublicKeys([ZERO_KEY_B64]).isRetired(ZERO_KEY_KID)).toBe(false);
+  it("is not live for a kid it does not hold", () => {
+    expect(SigningKeySet.fromResources([published(KEY_A, { status: "active" })]).isLive("0000000000000000")).toBe(false);
   });
 
   it("skips one unusable row without stranding the others", () => {
@@ -207,7 +233,7 @@ describe("SigningKeySet.fromResources — the published-key-set path", () => {
       published(KEY_A, { status: "retired" }),
     ]);
     expect(set.keyIds).toEqual([ZERO_KEY_KID]);
-    expect(set.isRetired(ZERO_KEY_KID)).toBe(false);
+    expect(set.isLive(ZERO_KEY_KID)).toBe(true);
   });
 
   it("reports no mismatch when the server's id agrees with the computed one", () => {

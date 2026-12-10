@@ -43,8 +43,8 @@ import type { SigningKey } from "../models/signingKey.js";
 /** The algorithm string the server writes for every key it publishes. */
 const ML_DSA_87_ALGORITHM = "ml_dsa_87";
 
-/** The status the server writes for a key it no longer signs with. */
-const RETIRED_STATUS = "retired";
+/** The one status that makes a fetched key live, i.e. usable for signed responses. */
+const ACTIVE_STATUS = "active";
 
 /** How many kids a failure message lists before it stops. */
 const MAX_KEY_IDS_IN_MESSAGE = 8;
@@ -85,10 +85,12 @@ export interface SigningKeyIdMismatch {
  * files signed *after* it was fetched. For an installed application the remedy
  * is a release carrying the new key; only a vendor backend refetches.
  *
- * Retired keys verify licence files, machine files and offline proofs, which
+ * Every key verifies licence files, machine files and offline proofs, which
  * can predate a rotation. A signed validation response is live and always
- * signed with the active key, so a key marked retired (known only for a set
- * built by {@link fromResources}) is never used for one.
+ * signed with the active key, so only a **live** key ({@link isLive}) is used
+ * for one: a fetched key is live only when its `status` is exactly `"active"`
+ * and it has no `retired` value; a pinned key is live unless the application
+ * passed it as retired.
  */
 export class SigningKeySet {
   /** `kid` → SPKI DER public key (2614 bytes), in insertion order. */
@@ -96,16 +98,16 @@ export class SigningKeySet {
 
   private readonly mismatchList: readonly SigningKeyIdMismatch[];
 
-  private readonly retiredIds: ReadonlySet<string>;
+  private readonly liveIds: ReadonlySet<string>;
 
   private constructor(
     entries: ReadonlyMap<string, Uint8Array>,
     mismatches: readonly SigningKeyIdMismatch[],
-    retired: ReadonlySet<string>,
+    live: ReadonlySet<string>,
   ) {
     this.entries = entries;
     this.mismatchList = mismatches;
-    this.retiredIds = retired;
+    this.liveIds = live;
   }
 
   /**
@@ -129,20 +131,28 @@ export class SigningKeySet {
    *
    * A later duplicate of a `kid` already present is ignored, so listing the
    * same key twice is harmless.
+   *
+   * Every key in `publicKeys` is live. Pass the keys the account no longer
+   * signs with as `options.retired` (same format, same strictness): they still
+   * verify files and offline proofs, but never a signed validation response. A
+   * key listed in both is retired.
    */
-  static fromPublicKeys(publicKeys: Iterable<string>): SigningKeySet {
+  static fromPublicKeys(
+    publicKeys: Iterable<string>,
+    options: { retired?: Iterable<string> } = {},
+  ): SigningKeySet {
     const entries = new Map<string, Uint8Array>();
-    for (const publicKey of publicKeys) {
-      const bytes = decodeMlDsa87PublicKey(publicKey);
-      if (bytes === undefined) {
-        throw SigningKeyError.invalidKey(
-          "expected standard base64 of a 2614-byte ML-DSA-87 SubjectPublicKeyInfo",
-        );
-      }
-      const kid = signingKeyId(publicKey);
-      if (!entries.has(kid)) entries.set(kid, bytes);
+    const live = new Set<string>();
+    const retired = new Set<string>();
+    for (const publicKey of options.retired ?? []) {
+      const kid = addPinnedKey(entries, publicKey);
+      retired.add(kid);
     }
-    return new SigningKeySet(entries, [], new Set());
+    for (const publicKey of publicKeys) {
+      const kid = addPinnedKey(entries, publicKey);
+      if (!retired.has(kid)) live.add(kid);
+    }
+    return new SigningKeySet(entries, [], live);
   }
 
   /**
@@ -167,17 +177,19 @@ export class SigningKeySet {
    *
    * ⚠️ Retired keys are kept, deliberately: files signed before a rotation
    * still verify with them. Filtering on `attributes.status === "active"`
-   * reintroduces the exact defect this class exists to fix. They are marked
-   * ({@link isRetired}) so that signed validation responses, which are always
-   * signed with the active key, skip them.
+   * reintroduces the exact defect this class exists to fix. Liveness is an
+   * allowlist instead ({@link isLive}): only a key whose `status` is exactly
+   * `"active"` and which has no `retired` value may verify a signed
+   * validation response. A missing, unknown or differently cased status is
+   * not live.
    */
   static fromResources(resources: Iterable<SigningKey>): SigningKeySet {
     const entries = new Map<string, Uint8Array>();
     const mismatches: SigningKeyIdMismatch[] = [];
-    const retired = new Set<string>();
+    const live = new Set<string>();
 
     for (const resource of resources) {
-      const { algorithm, publicKey, status } = resource.attributes;
+      const { algorithm, publicKey, status, retired } = resource.attributes;
       if (algorithm.toLowerCase() !== ML_DSA_87_ALGORITHM) continue;
 
       const bytes = decodeMlDsa87PublicKey(publicKey);
@@ -190,10 +202,10 @@ export class SigningKeySet {
       }
       if (entries.has(computedKeyId)) continue;
       entries.set(computedKeyId, bytes);
-      if (status === RETIRED_STATUS) retired.add(computedKeyId);
+      if (status === ACTIVE_STATUS && retired === undefined) live.add(computedKeyId);
     }
 
-    return new SigningKeySet(entries, mismatches, retired);
+    return new SigningKeySet(entries, mismatches, live);
   }
 
   /**
@@ -211,13 +223,15 @@ export class SigningKeySet {
   }
 
   /**
-   * Whether the key under `kid` was published with `status: "retired"`. Only a
-   * set built by {@link fromResources} knows; for {@link fromPublicKeys} this
-   * is always `false`. A retired key still verifies files and offline proofs,
-   * but never a signed validation response.
+   * Whether the key under `kid` is live: one the account signs with now, and so
+   * the only kind that may verify a signed validation response. For
+   * {@link fromResources}, `status` exactly `"active"` with no `retired` value;
+   * for {@link fromPublicKeys}, any key not passed as `retired`. `false` for a
+   * kid the set does not hold. Every held key, live or not, verifies files and
+   * offline proofs.
    */
-  isRetired(keyId: string): boolean {
-    return this.retiredIds.has(keyId);
+  isLive(keyId: string): boolean {
+    return this.liveIds.has(keyId);
   }
 
   /**
@@ -256,6 +270,17 @@ export class SigningKeySet {
   get mismatches(): readonly SigningKeyIdMismatch[] {
     return this.mismatchList;
   }
+}
+
+/** Adds one pinned key to `entries` (first one wins), throwing `"invalid-key"` for a bad one. Returns its kid. */
+function addPinnedKey(entries: Map<string, Uint8Array>, publicKey: string): string {
+  const bytes = decodeMlDsa87PublicKey(publicKey);
+  if (bytes === undefined) {
+    throw SigningKeyError.invalidKey("expected standard base64 of a 2614-byte ML-DSA-87 SubjectPublicKeyInfo");
+  }
+  const kid = signingKeyId(publicKey);
+  if (!entries.has(kid)) entries.set(kid, bytes);
+  return kid;
 }
 
 /**

@@ -118,15 +118,15 @@ describe("listSigningKeys", () => {
 });
 
 describe("getSigningKeySet", () => {
-  it("returns a set indexed by the computed kids, retired key marked", async () => {
+  it("returns a set indexed by the computed kids, only the active key live", async () => {
     mockJsonApiResponse(rotatedAccountKeys());
 
     const keySet = await client().getSigningKeySet();
 
     expect(keySet).toBeInstanceOf(SigningKeySet);
     expect(keySet.keyIds).toEqual([NEW_KEY_KID, ZERO_KEY_KID]);
-    expect(keySet.isRetired(NEW_KEY_KID)).toBe(false);
-    expect(keySet.isRetired(ZERO_KEY_KID)).toBe(true);
+    expect(keySet.isLive(NEW_KEY_KID)).toBe(true);
+    expect(keySet.isLive(ZERO_KEY_KID)).toBe(false);
     expect(keySet.mismatches).toEqual([]);
   });
 

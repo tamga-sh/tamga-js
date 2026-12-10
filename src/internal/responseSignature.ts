@@ -33,8 +33,8 @@ export interface ResponseSigningConfig {
    * Keys the signatures are checked against. Build it from keys compiled into
    * your application (`SigningKeySet.fromPublicKeys`); see
    * {@link import("../client.js").TamgaClient.getSigningKeySet}. Only the key
-   * whose `kid` equals the signature's `keyid` is used, and never one the set
-   * marks retired ({@link SigningKeySet.isRetired}): responses are always
+   * whose `kid` equals the signature's `keyid` is used, and only if the set
+   * holds it as live ({@link SigningKeySet.isLive}): responses are always
    * signed with the active key.
    */
   keySet: SigningKeySet;
@@ -304,7 +304,7 @@ export function verifyResponseSignature(
     `"@signature-params": ${envelope.signature_input.slice("sig1=".length)}`,
   ].join("\n");
 
-  // 6. The `keyid` key and no other, and never a retired one: a response is
+  // 6. The `keyid` key and no other, and only a live one: a response is
   // live and always signed with the active key, while trying every key would
   // let a verdict signed with a retired key that is still in the set pass
   // forever. `keyId` matched [0-9a-f]{16} above, so it is safe to echo.
@@ -318,8 +318,10 @@ export function verifyResponseSignature(
   if (key === undefined) {
     throw ResponseSignatureError.invalid(`the key set holds no key with kid ${keyId}`);
   }
-  if (config.keySet.isRetired(keyId)) {
-    throw ResponseSignatureError.invalid(`the key with kid ${keyId} is retired; responses are signed with the active key`);
+  if (!config.keySet.isLive(keyId)) {
+    throw ResponseSignatureError.invalid(
+      `the key with kid ${keyId} is not live (not published as active, or pinned as retired); responses are signed with the active key`,
+    );
   }
   const message = new TextEncoder().encode(base);
   if (!verifyMlDsa87(message, signatureBytes, key, SIGNING_CONTEXTS.validationResponse)) {

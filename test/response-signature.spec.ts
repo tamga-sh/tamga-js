@@ -179,23 +179,46 @@ describe("response-signature vectors (version 4)", () => {
     },
   );
 
-  it("refuses a valid vector whose key the published set marks retired", () => {
+  describe("only a live key verifies a response", () => {
     // A response is live and always signed with the active key. Files and
-    // proofs, which can predate a rotation, still accept the same key.
+    // proofs, which can predate a rotation, still accept every held key.
     const valid = caseNamed("valid_validate_key_with_body");
-    const published = (status: string) =>
+    const published = (attributes: { status?: string; retired?: string }) =>
       SigningKeySet.fromResources([
         {
           id: VECTORS.kid,
           type: "signing-keys",
-          attributes: { algorithm: "ml_dsa_87", publicKey: VECTORS.public_key_b64, status, created: "2026-01-01T00:00:00Z" },
+          attributes: {
+            algorithm: "ml_dsa_87",
+            publicKey: VECTORS.public_key_b64,
+            created: "2026-01-01T00:00:00Z",
+            ...attributes,
+          } as never,
         },
       ]);
 
-    const error = failureOf(() => verifyResponseSignature(responseOf(valid), { keySet: published("retired") }));
-    expect(error.code).toBe("RESPONSE_SIGNATURE_INVALID");
-    expect(error.message).toMatch(/is retired/);
-    expect(verifyResponseSignature(responseOf(valid), { keySet: published("active") })).toBe(valid.response.body);
+    it("accepts a fetched key that is active with no retired value", () => {
+      expect(verifyResponseSignature(responseOf(valid), { keySet: published({ status: "active" }) })).toBe(
+        valid.response.body,
+      );
+    });
+
+    it.each([
+      ["retired", { status: "retired", retired: "2026-06-01T00:00:00Z" }],
+      ["active with a retired value", { status: "active", retired: "2026-06-01T00:00:00Z" }],
+      ["an unknown status", { status: "suspended" }],
+      ["a differently cased status", { status: "ACTIVE" }],
+      ["a missing status", {}],
+    ])("refuses a fetched key that is %s", (_label, attributes) => {
+      const error = failureOf(() => verifyResponseSignature(responseOf(valid), { keySet: published(attributes) }));
+      expect(error.code).toBe("RESPONSE_SIGNATURE_INVALID");
+      expect(error.message).toMatch(/is not live/);
+    });
+
+    it("refuses a pinned key the application passed as retired", () => {
+      const keySet = SigningKeySet.fromPublicKeys([], { retired: [VECTORS.public_key_b64] });
+      expect(() => verifyResponseSignature(responseOf(valid), { keySet })).toThrow(/is not live/);
+    });
   });
 
   it("rejects a valid vector when the key set holds only another key", () => {

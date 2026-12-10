@@ -125,7 +125,7 @@ describe("checks beyond the vectors", () => {
         },
       },
     ]);
-    expect(keySet.isRetired(VECTORS.kid)).toBe(true);
+    expect(keySet.isLive(VECTORS.kid)).toBe(false);
     expect(verifyOfflineProofV3(proofOf("valid"), keySet, expectations()).payload.v).toBe(3);
   });
 

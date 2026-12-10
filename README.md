@@ -465,10 +465,13 @@ SPKI.
 `SigningKeySet.fromResources` keeps those and ignores anything else, so a
 resource of another algorithm can never end up trusted. It indexes each key by
 the kid computed from the key itself and leaves out (and lists in
-`mismatches`) any resource whose served `id` disagrees. Keys published as
-`retired` stay in the set for files and offline proofs, but a signed validation
-response is never accepted from one: responses are live and always signed with
-the active key.
+`mismatches`) any resource whose served `id` disagrees. Every key in the set
+verifies files and offline proofs, but a signed validation response is accepted
+only from a live key (`isLive`), because responses are always signed with the
+active key: a fetched key is live only when its `status` is exactly `"active"`
+and it has no `retired` value (any other or missing status is not), and a
+pinned key is live unless you pass it as retired:
+`SigningKeySet.fromPublicKeys([current], { retired: [previous] })`.
 
 > **Upgrade note — `@tamga/sdk` 0.9.0: ML-DSA-87 only.** The Tamga API replaced
 > Ed25519, ECDSA and every RSA scheme with ML-DSA-87 (FIPS 204), with no
@@ -505,7 +508,8 @@ the active key.
 >   gone: catch the signature failure instead.
 > - `SigningKeySet.fromResources` indexes by the kid computed from each key and
 >   drops a resource whose served `id` disagrees (still listed in `mismatches`).
->   Signed validation responses refuse a key the set marks retired.
+>   Signed validation responses accept only a live key: fetched as exactly
+>   `"active"` with no `retired` value, or pinned and not passed as `retired`.
 > - A `now` or offline-proof `maxAge` that is not a finite number throws
 >   `RangeError` instead of switching the expiry or age check off.
 
