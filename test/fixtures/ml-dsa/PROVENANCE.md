@@ -2,11 +2,8 @@
 
 `ml_dsa_vectors.json`, `offline-proof-v3.json` and `response-signature.json` are
 copied byte for byte from `tests/fixtures/` of the Tamga API repository (branch
-`feat/p384-signing-migration`, on top of commit `ac015d9`, "sign every format
-under its own FIPS 204 context string"). They were copied from that checkout's
-working tree, which adds the `wrong_context.offline_proofs` and
-`wrong_context.validation_responses` sets to the committed generator; re-copy
-once that change is committed. They are produced by that directory's
+`feat/p384-signing-migration`, commit `3551a92`, "refuse empty-context ML-DSA
+calls and check the wrong-context vectors"). They are produced by that directory's
 `generate_ml_dsa_vectors.py` with Python `cryptography` (an ML-DSA
 implementation independent of both the server's aws-lc-rs and this SDK) and a
 fixed, non-secret test key, and are shared by every SDK. Do not edit them here;

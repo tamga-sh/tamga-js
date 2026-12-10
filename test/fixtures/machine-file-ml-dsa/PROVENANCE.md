@@ -5,7 +5,8 @@ serializer. They were not written by hand and not produced by this SDK.**
 
 They are the output of
 `cargo run --example gen_machine_file_fixtures -- <dir>` in the Tamga API
-repository (branch `feat/p384-signing-migration`, commit `ac015d9`). That example
+repository (branch `feat/p384-signing-migration`, run at commit `ac015d9`; the
+example and `src/shared/crypto/machine_file.rs` are unchanged at `3551a92`). That example
 builds the payload the way `features/machines/check_out_machine.rs` does —
 `{"data": MachineResource::from(<Machine>), "meta": LicenseFileClaims}` — and
 hands it to the real `encode_machine_file`, signing with a freshly generated
