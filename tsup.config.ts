@@ -24,6 +24,14 @@ const root = dirname(fileURLToPath(import.meta.url));
  * package.json's `exports` selects it, and `scripts/bundle-check.mjs` proves
  * the result. Both share one set of declaration files, because the public types
  * are identical.
+ *
+ * The third build is the `@tamga/sdk/testing` subpath (test-only signer and
+ * builders). Nothing in `src/` outside `src/testing/` imports it, so the two
+ * bundles above are what they would be without it. It imports the package by
+ * its own name and leaves that import external: the consumer's resolver then
+ * picks the main entry for its runtime (Node or browser build) and the
+ * declarations name the main entry's own types, so a `SigningKeySet` from
+ * `testing` is the very class `@tamga/sdk` exports.
  */
 const HARDWARE_DIR = resolve(root, "src/hardware");
 const BROWSER_RUNTIME = resolve(root, "src/hardware/runtime.browser.ts");
@@ -65,5 +73,16 @@ export default defineConfig([
         },
       },
     ],
+  },
+  {
+    entry: { testing: "src/testing/index.ts" },
+    format: ["esm", "cjs"],
+    target: "es2022",
+    dts: true,
+    clean: false,
+    sourcemap: true,
+    splitting: false,
+    treeshake: true,
+    external: ["@tamga/sdk"],
   },
 ]);

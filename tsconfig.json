@@ -16,6 +16,7 @@
     "isolatedModules": true,
     "verbatimModuleSyntax": true,
     "resolveJsonModule": true,
+    "paths": { "@tamga/sdk": ["./src/index.ts"] },
     "noEmit": true,
     "outDir": "dist"
   },

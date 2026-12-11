@@ -11,6 +11,13 @@
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "typesVersions": {
+    "*": {
+      "testing": [
+        "./dist/testing.d.ts"
+      ]
+    }
+  },
   "exports": {
     ".": {
       "browser": {
@@ -31,6 +38,16 @@
         "types": "./dist/index.d.cts",
         "default": "./dist/index.cjs"
       }
+    },
+    "./testing": {
+      "import": {
+        "types": "./dist/testing.d.ts",
+        "default": "./dist/testing.js"
+      },
+      "require": {
+        "types": "./dist/testing.d.cts",
+        "default": "./dist/testing.cjs"
+      }
     }
   },
   "files": [
@@ -43,7 +60,7 @@
   },
   "scripts": {
     "build": "node scripts/clean-dist.mjs && tsup",
-    "bundle:check": "node scripts/bundle-check.mjs",
+    "bundle:check": "node scripts/bundle-check.mjs && node scripts/testing-check.mjs",
     "dev": "tsup --watch",
     "lint": "eslint src test",
     "typecheck": "tsc --noEmit",

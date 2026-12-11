@@ -29,6 +29,10 @@ async function bundle(platform) {
     platform,
     format: "esm",
     logLevel: "silent",
+    // An application has no `paths` entry mapping `@tamga/sdk` to this repo's
+    // sources (tsconfig.json has one for `src/testing`), so bundle as one
+    // would: through the package's own `exports` map, onto `dist`.
+    tsconfigRaw: "{}",
     // The Node control leaves Node-only specifiers external so they stay visible
     // in the output. The browser bundle gets one exception: the existing
     // WebCrypto fallback (`src/internal/webcrypto.ts`) is a dynamic
