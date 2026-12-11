@@ -45,11 +45,13 @@ src/
   errors.ts                    # TamgaApiError, JSON:API error parsing, typed error code matchers
   fingerprint.ts               # computeFingerprint: pure canonicalisation, reads nothing
   hardware/                    # opt-in hardware detection (see the Hardware fingerprint note)
+  testing/                     # `@tamga/sdk/testing` subpath: TEST-ONLY ML-DSA-87 signer (@noble/post-quantum) + builders for .lic/.mach, v3 proofs, signed validation responses, key sets. Never imported by the main entry; imports `@tamga/sdk` by name (external in tsup, `paths` in tsconfig, alias in vitest) so it shares the main entry's SigningKeySet
 
 test/                         # vitest specs, mirrors src/ layout; helpers/ holds shared fetch mocks + checkout fixtures
   fixtures/ml-dsa/            # the API's conformance vectors (licence/machine file, kid, v3 proof, signed responses, wrong_context) — ground truth, verify-only, see its PROVENANCE.md
 scripts/smoke.mjs             # cross-runtime (Deno/Bun) smoke test against the built dist/ output
 scripts/bundle-check.mjs      # proves the browser build has no node:fs / koffi; run after `pnpm build` (pnpm bundle:check)
+scripts/testing-check.mjs     # proves the built `@tamga/sdk/testing` subpath: main bundles never reach it, ESM/CJS round trip, types resolve; chained into `pnpm bundle:check`
 scripts/hardware-smoke.mjs     # run by the CI `hardware` job against a packed, installed copy, with and without koffi
 scripts/hardware-oracle.mjs    # independent oracle: descriptor bytes -> value/missing/placeholder; used by the Windows smoke and by test/hardware-oracle.spec.ts
 ```
@@ -108,6 +110,7 @@ Server-side realities from the Tamga API protocol specification → Known Server
 ## Testing
 
 - Vitest, coverage via `@vitest/coverage-v8`, thresholds fixed at 80% (lines/functions/branches/statements) in `vitest.config.ts` — this is the same bar CI enforces (`.github/workflows/ci.yml`), not a stricter local-only check.
+- `@tamga/sdk/testing` (`src/testing/`) is a public, TEST-ONLY signer, so its specs split the same way the fixtures warning below does: `test/testing-signer.spec.ts` round-trips every builder through the public verifiers (self-generated, structural and negative), and `test/testing-parity.spec.ts` holds the builders to the server's own vectors (byte-identical plain `enc`, proof payload segment, response `content_digest`/`signature_input`; encrypted `enc` opened by an independent `node:crypto` implementation; a signature over the server's published signature base). A new builder needs both. `scripts/testing-check.mjs` proves the built subpath.
 - Run everything: `pnpm test:coverage`. Run one file: `pnpm vitest run test/ml-dsa-vectors.spec.ts`.
 - Coverage sits comfortably above the 80% gate (low-to-mid 90s on statements/lines). `src/internal/base64.ts`'s ~54% is the main outlier (its `atob`/`btoa` browser-fallback branch is unreachable under Node's test environment, where `Buffer` is always defined — a known, documented cross-runtime gap, not a regression to chase).
 - Changes under `src/checkout/*`, `src/crypto/*`, or `src/proof.ts` require a security review before merge (see `SECURITY.md` and `CONTRIBUTING.md`) — this is a human PR gate, not a CI job, and is not satisfied by a general code review alone. One such review found and fixed a real `__proto__`-keyed signature-bypass vulnerability in `src/internal/canonicalJson.ts`.

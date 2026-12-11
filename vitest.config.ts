@@ -1,3 +1,5 @@
+import { fileURLToPath } from "node:url";
+
 import { defineConfig } from "vitest/config";
 
 /**
@@ -6,6 +8,12 @@ import { defineConfig } from "vitest/config";
  * — this mirrors the 80% bar used elsewhere across the Tamga SDK family.
  */
 export default defineConfig({
+  resolve: {
+    // `src/testing/*` imports the package by its own name (so the published
+    // `testing` entry shares one `SigningKeySet` with the main entry); tests run
+    // against the source, not a build.
+    alias: { "@tamga/sdk": fileURLToPath(new URL("./src/index.ts", import.meta.url)) },
+  },
   test: {
     environment: "node",
     include: ["test/**/*.spec.ts"],

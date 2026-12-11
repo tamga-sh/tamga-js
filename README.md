@@ -639,6 +639,73 @@ a heartbeat policy, so the machine is kept) and throws `ActivationRollbackError`
 default under license-key auth. `quickValidate` is not product-bound — use `validateById` when the product
 matters. Every verified `.mach` must carry the signed `license_id` and `policy_id` (the server signs them since 2026-09-06): a machine file issued earlier is refused at every verify entry point, so check it out again.
 
+## Testing your integration
+
+Every Tamga signature is ML-DSA-87 under a per-format context string, so a test
+cannot sign its own licence file with a few lines of a generic crypto library any
+more. `@tamga/sdk/testing` is a **test-only** subpath that generates a throwaway
+ML-DSA-87 key and builds licence files, machine files, offline proofs and signed
+validation responses in the exact format the server writes, so your tests can
+feed them to the SDK's public verifiers:
+
+```ts
+import { verifyLicenseAndMachine, verifyOfflineProofV3 } from "@tamga/sdk";
+import {
+  TestSigningKey,
+  buildLicenseFile,
+  buildMachineFile,
+  buildOfflineProofV3,
+  testKeySet,
+} from "@tamga/sdk/testing";
+
+const key = TestSigningKey.generate(); // or TestSigningKey.fromSeed(32 bytes) for a stable fixture
+const keySet = testKeySet(key); // add { retired: [oldKey] } to test a rotation
+
+const licenseKey = "TEST-0000-0000-0000-0000";
+const fingerprint = "test-fingerprint";
+const lic = await buildLicenseFile({ signingKey: key, encrypt: true, licenseKey, entitlements: ["PRO"] });
+const mach = await buildMachineFile({ signingKey: key, encrypt: true, licenseKey, fingerprint });
+
+const { license, machine } = await verifyLicenseAndMachine(lic, mach, licenseKey, fingerprint, keySet, {
+  requireEncrypted: true,
+  requiredEntitlements: ["PRO"],
+});
+
+const proof = buildOfflineProofV3({ signingKey: key, machine: { fingerprint }, dataset: { nonce: "n-1" } });
+verifyOfflineProofV3(proof, keySet, {
+  accountId: "01926b3e-0000-7000-8000-0000000000a1", // TEST_DEFAULTS.accountId
+  machineId: "01926b3e-0000-7000-8000-000000000002", // TEST_DEFAULTS.machineId
+  fingerprint,
+  maxAge: 60,
+  dataset: { nonce: "n-1" },
+});
+```
+
+What it gives you:
+
+- `TestSigningKey`: `generate()`, `fromSeed(seed)`, `publicKeySpki` (the 2614-byte
+  SPKI DER the verifiers take), `publicKeyBase64` (what `SigningKeySet.fromPublicKeys`
+  takes), `kid`, and `sign(message, context)` with one of `SIGNING_CONTEXTS`.
+  `signWithRawContext` exists to prove that a signature under the wrong context is
+  refused. There is no way to import any other private key.
+- `buildLicenseFile` / `buildMachineFile`: plain or `encrypt: true`, with a minimal
+  valid payload whose every field is overridable (`licensePayload` and
+  `machinePayload` expose it), or your own `payload` signed as is for payloads the
+  server would never mint. `claims` and `ttlSeconds` set `iat`, `exp`, `jti` and `kid`.
+- `buildOfflineProofV3`: a `v3.` proof, with `dataset` for the verifier's nonce.
+- `buildSignedValidationResponse`: the `{"meta":{"signed":{…}}}` envelope for a
+  request nonce, method, path and request body. Mock `fetch` with it and give the
+  client `responseSigning: { keySet, require: true, generateNonce: () => nonce }`.
+- `testKeySet(current, { retired })`: a `SigningKeySet` with live and retired keys.
+
+> **Test-only.** Import `@tamga/sdk/testing` from test code only; the main entry
+> never imports it, so it is not in a production bundle unless you put it there.
+> Never embed a test public key in a build you ship (anyone with the signer can
+> then mint files your application accepts), and never use a test key with real
+> licences, machines or customer data. Keys live in private fields: logging or
+> serialising one shows only its `kid`. Signatures are randomised, so compare what
+> a verifier returns, never the signed bytes.
+
 ## Fingerprint canonicalisation
 
 A machine's `fingerprint` is what a seat is counted against, and the server
