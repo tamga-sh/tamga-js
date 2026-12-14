@@ -10,11 +10,9 @@
 
 import { constantTimeEqual, type LicenseVerifyOptions } from "../checkout/claims.js";
 import { verifyLicenseAndMachine } from "../checkout/pair.js";
-import { SigningKeySet } from "../checkout/keySet.js";
+import { CheckoutError, HardwareFingerprint, isHardwareFingerprint, type SigningKeySet } from "@tamga/sdk";
 import type { VerifiedLicenseFile } from "../checkout/licenseFile.js";
 import type { VerifiedMachineFile } from "../checkout/machineFile.js";
-import { CheckoutError } from "../errors.js";
-import { HardwareFingerprint, isHardwareFingerprint } from "../hardware/types.js";
 import { resolveFingerprintInput } from "../hardware/metadata.js";
 import {
   decodeBundlePayload,
@@ -170,6 +168,23 @@ export interface OfflineReceipt {
   readonly createdAt: number;
 }
 
+/**
+ * Structural, not `instanceof`: this subpath may be loaded as a different copy than the one
+ * that built the set (ESM and CJS side by side), and the set is only ever used through its methods.
+ */
+function isSigningKeySet(value: unknown): value is SigningKeySet {
+  const candidate = value as Partial<Record<keyof SigningKeySet, unknown>> | null;
+  return (
+    typeof candidate === "object" &&
+    candidate !== null &&
+    typeof candidate.find === "function" &&
+    typeof candidate.isLive === "function" &&
+    typeof candidate.has === "function" &&
+    Array.isArray(candidate.keyIds) &&
+    typeof candidate.size === "number"
+  );
+}
+
 function wallClock(): number {
   return Math.floor(Date.now() / 1000);
 }
@@ -215,7 +230,7 @@ export class OfflineActivator {
       throw OfflineError.config("licenseId must be a lower-case canonical UUID");
     }
     if (typeof licenseKey !== "string" || licenseKey.length === 0) throw OfflineError.config("licenseKey is required");
-    if (!(trustedKeys instanceof SigningKeySet) || trustedKeys.size === 0) {
+    if (!isSigningKeySet(trustedKeys) || trustedKeys.size === 0) {
       throw OfflineError.config("trustedKeys must hold at least one ML-DSA-87 key");
     }
     const tolerance = config.rollbackTolerance ?? DEFAULT_ROLLBACK_TOLERANCE_SECS;
@@ -419,8 +434,9 @@ export class OfflineActivator {
   }
 
   /**
-   * Reports the offline state without verifying anything. A damaged record is
-   * `STATE_TAMPERED`. Call it at start-up instead of creating a new request: a
+   * Reports the offline state without verifying the bundle's signature or
+   * expiry. A damaged record is `STATE_TAMPERED`, and an installed bundle that
+   * was revoked is `OFFLINE_BUNDLE_REVOKED`. Call it at start-up instead of creating a new request: a
    * request already waiting is shown again by {@link pendingRequest}.
    */
   status(): Promise<OfflineStatus> {
@@ -848,10 +864,9 @@ export class OfflineActivator {
       if (payload.meta.iat > now + BUNDLE_ISSUED_SKEW_SECS) throw CheckoutError.fileNotYetValid(payload.meta.iat);
       const verified = await this.#verifyPair(payload, now);
       if (sys - state.high_water >= HIGH_WATER_PERSIST_SECS) {
-        await this.#raiseMark(installed.jti, sys);
-      } else {
-        this.#memoHighWater = Math.max(this.#memoHighWater, sys);
+        return (await this.#raiseMark(installed.jti, sys)) ?? verified;
       }
+      this.#memoHighWater = Math.max(this.#memoHighWater, sys);
       return verified;
     });
   }
@@ -862,12 +877,21 @@ export class OfflineActivator {
    * is read again and only its mark is raised: writing the stale copy back would
    * resurrect a revoked bundle and lose a receipt.
    */
-  #raiseMark(verifiedJti: string, sys: number): Promise<void> {
+  #raiseMark(verifiedJti: string, sys: number): Promise<VerifiedOffline | undefined> {
     return this.#locked(async () => {
       const fresh = await this.#load();
       if (fresh.tombstones.includes(verifiedJti)) throw OfflineError.bundleRevoked();
-      if (fresh.installed?.jti !== verifiedJti) throw OfflineError.stateMissing("the installed bundle changed while it was being verified");
+      const installed = fresh.installed;
+      if (installed === undefined) throw OfflineError.stateMissing("the installed bundle was removed while it was being verified");
+      let again: VerifiedOffline | undefined;
+      if (installed.jti !== verifiedJti) {
+        // A renewal landed in between and is the bundle now installed: report that one, verified once, not the old one.
+        if (fresh.tombstones.includes(installed.jti)) throw OfflineError.bundleRevoked();
+        const { payload } = this.#open(installed.bundle, false);
+        again = await this.#verifyPair(payload, this.#trustedNow(fresh, sys));
+      }
       await this.#save({ ...fresh, high_water: Math.max(fresh.high_water, sys) }, false);
+      return again;
     });
   }
 }

@@ -971,15 +971,34 @@ describe("receipts dated in the future (A28)", () => {
 });
 
 describe("the result matches the record that was written (A34)", () => {
-  it("does not report success for a bundle that another process replaced under the lock", async () => {
+  it("verifies the fresh record once more when a renewal landed meanwhile, and reports that bundle (A34b)", async () => {
+    const h = harness();
+    await activate(h);
+    const oldJti = (await peek(h)).installed?.jti as string;
+    h.clock.now = T0 + 10 * DAY;
+    h.backend.beforeLock = async () => {
+      const other = h.restart();
+      const request = await other.createRequest("renew");
+      await other.importBundle(await h.bundle(request));
+    };
+    const verified = await h.activator.verifyInstalled();
+    const state = await peek(h);
+    expect(state.installed?.jti).not.toBe(oldJti);
+    expect(verified.bundle.jti).toBe(state.installed?.jti);
+    expect(verified.bundle.kind).toBe("renew");
+    expect(state.high_water).toBe(T0 + 10 * DAY);
+  });
+
+  it("answers OFFLINE_BUNDLE_REVOKED when the bundle that replaced it is already revoked", async () => {
     const h = harness();
     await activate(h);
     h.clock.now = T0 + 120;
+    const other = "01926b3e-0000-7000-8000-0000000000c9";
     h.backend.beforeLock = async () => {
       const state = await peek(h);
-      await seed(h, { ...state, installed: { ...(state.installed as NonNullable<typeof state.installed>), jti: "01926b3e-0000-7000-8000-0000000000c9" } });
+      await seed(h, { ...state, installed: { ...(state.installed as NonNullable<typeof state.installed>), jti: other }, tombstones: [other] });
     };
-    expect(await offlineCode(h.activator.verifyInstalled())).toBe("STATE_MISSING");
+    expect(await offlineCode(h.activator.verifyInstalled())).toBe("OFFLINE_BUNDLE_REVOKED");
   });
 
   it("answers OFFLINE_BUNDLE_REVOKED when the swapped-out bundle was tombstoned", async () => {
@@ -1116,11 +1135,8 @@ describe("a third-party withLock is held to its contract (JTS-2)", () => {
 
   it("reports the task's own error rather than the lock's", async () => {
     const { activator } = backendWith(async (task) => {
-      try {
-        await task();
-      } finally {
-        throw new Error("release failed too");
-      }
+      await task().catch(() => undefined);
+      throw new Error("release failed too");
     });
     const error = await caught(activator.createRequest("renew"));
     expect((error as OfflineError).code).toBe("STATE_MISSING");
