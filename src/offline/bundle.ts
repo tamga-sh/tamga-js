@@ -9,7 +9,7 @@
  */
 
 import { constantTimeEqual } from "../checkout/claims.js";
-import type { SigningKeySet } from "../checkout/keySet.js";
+import type { SigningKeySet } from "@tamga/sdk";
 import { ML_DSA_87_SIGNATURE_LENGTH, SIGNING_CONTEXTS, verifyMlDsa87 } from "../crypto/mlDsa.js";
 import { base64Decode, base64Encode } from "../internal/base64.js";
 import { isCanonicalNonce } from "./request.js";

@@ -233,26 +233,3 @@ export type {
   SourceAttempt,
   UnavailableReason,
 } from "./hardware/index.js";
-
-export {
-  OfflineActivator,
-  OfflineError,
-  FileStateBackend,
-  MemoryStateBackend,
-  defaultOfflineStateDir,
-} from "./offline/index.js";
-export type {
-  OfflineActivatorConfig,
-  OfflineBundleInfo,
-  OfflineErrorCode,
-  OfflineErrorKind,
-  OfflineMachineInfo,
-  OfflineReceipt,
-  OfflineRequest,
-  OfflineRequestKind,
-  OfflineStateName,
-  OfflineStatus,
-  OfflineVerifyOptions,
-  StateBackend,
-  VerifiedOffline,
-} from "./offline/index.js";

@@ -1,4 +1,10 @@
-export { OfflineActivator } from "./activator.js";
+export {
+  DEFAULT_ROLLBACK_TOLERANCE_SECS,
+  MAX_ROLLBACK_TOLERANCE_SECS,
+  MIN_ROLLBACK_TOLERANCE_SECS,
+  OfflineActivator,
+} from "./activator.js";
+export type { OfflineBundleKind } from "./bundle.js";
 export type {
   OfflineActivatorConfig,
   OfflineBundleInfo,

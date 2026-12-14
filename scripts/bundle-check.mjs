@@ -21,9 +21,9 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 
 const FORBIDDEN_IN_BROWSER = ["node:fs", "node:module", "koffi", "getBuiltinModule"];
 
-async function bundle(platform) {
+async function bundle(platform, specifier = "@tamga/sdk") {
   const result = await build({
-    stdin: { contents: 'export * from "@tamga/sdk";', resolveDir: root, loader: "js" },
+    stdin: { contents: `export * from "${specifier}";`, resolveDir: root, loader: "js" },
     bundle: true,
     write: false,
     platform,
@@ -57,10 +57,27 @@ for (const needle of ["node:fs", "koffi"]) {
   }
 }
 
+// The offline subpath: the same two proofs, and the main entry must not reach it. Bundling it as an
+// application would also proves every name it imports from "@tamga/sdk" really is exported there
+// (esbuild fails on a missing export).
+const offlineBrowser = await bundle("browser", "@tamga/sdk/offline");
+for (const needle of FORBIDDEN_IN_BROWSER) {
+  if (offlineBrowser.includes(needle)) failures.push(`offline browser bundle contains ${JSON.stringify(needle)}`);
+}
+const offlineNode = await bundle("node", "@tamga/sdk/offline");
+if (!offlineNode.includes("node:fs")) failures.push("control failed: the offline Node bundle does not contain node:fs");
+for (const marker of ["class OfflineActivator", "OFFLINE_BUNDLE_INVALID"]) {
+  if (browser.includes(marker)) failures.push(`the main browser bundle contains offline code (${JSON.stringify(marker)})`);
+}
+// One copy of the shared error classes: the offline subpath must not bundle its own `CheckoutError`.
+if (/class CheckoutError\b/.test(offlineBrowser) || /class TamgaError\b/.test(offlineBrowser)) {
+  failures.push("the offline subpath bundles its own copy of a class it shares with the main entry");
+}
+
 // The published types must not import koffi: a consumer without it would fail to
 // type-check. (Doc comments may name it.)
 const KOFFI_IMPORT = /(?:from|import\s*\(|require\s*\()\s*["']koffi["']/;
-for (const file of ["dist/index.d.ts", "dist/index.d.cts"]) {
+for (const file of ["dist/index.d.ts", "dist/index.d.cts", "dist/offline.d.ts", "dist/offline.d.cts"]) {
   if (KOFFI_IMPORT.test(readFileSync(new URL(`../${file}`, import.meta.url), "utf8"))) {
     failures.push(`${file} imports koffi`);
   }
@@ -71,5 +88,5 @@ if (failures.length > 0) {
   process.exit(1);
 }
 process.stdout.write(
-  `bundle check passed: browser bundle ${browser.length} bytes, none of ${FORBIDDEN_IN_BROWSER.join(", ")}; Node control contains them\n`,
+  `bundle check passed: browser bundle ${browser.length} bytes (offline subpath ${offlineBrowser.length}), none of ${FORBIDDEN_IN_BROWSER.join(", ")}; Node control contains them\n`,
 );

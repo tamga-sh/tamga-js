@@ -19,14 +19,15 @@ const root = dirname(fileURLToPath(import.meta.url));
  * There are two bundles. The Node bundle (`index.*`) holds the hardware readers
  * and the native ML-DSA-87 lookup. The browser bundle (`index.browser.*`) is the
  * same code with `src/hardware/runtime.ts` swapped for `runtime.browser.ts` and
- * `src/crypto/mlDsaNative.ts` for `mlDsaNative.browser.ts` and `src/offline/nodeFs.ts` for
- * `nodeFs.browser.ts`, so it contains no
+ * `src/crypto/mlDsaNative.ts` for `mlDsaNative.browser.ts`, so it contains no
  * `node:fs`, no `node:module`, no `getBuiltinModule` and no `koffi`; the `browser` condition in
  * package.json's `exports` selects it, and `scripts/bundle-check.mjs` proves
  * the result. Both share one set of declaration files, because the public types
  * are identical.
  *
- * The third build is the `@tamga/sdk/testing` subpath (test-only signer and
+ * The `@tamga/sdk/offline` subpath is built the same two ways (Node, and a browser build with
+ * `src/offline/nodeFs.ts` swapped for `nodeFs.browser.ts`) and keeps the offline module out of the main
+ * entry. The next build is the `@tamga/sdk/testing` subpath (test-only signer and
  * builders). Nothing in `src/` outside `src/testing/` imports it, so the two
  * bundles above are what they would be without it. It imports the package by
  * its own name and leaves that import external: the consumer's resolver then
@@ -40,6 +41,24 @@ const CRYPTO_DIR = resolve(root, "src/crypto");
 const BROWSER_ML_DSA_NATIVE = resolve(root, "src/crypto/mlDsaNative.browser.ts");
 const OFFLINE_DIR = resolve(root, "src/offline");
 const BROWSER_OFFLINE_NODE_FS = resolve(root, "src/offline/nodeFs.browser.ts");
+
+/** Modules whose classes must be the main entry's own, not a copy bundled into the offline subpath. */
+const SHARED_WITH_MAIN = new Set(
+  ["src/errors", "src/hardware/types"].map((name) => resolve(root, `${name}.ts`)),
+);
+
+function sharedWithMainEntry() {
+  return {
+    name: "shared-with-main-entry",
+    setup(build: { onResolve(options: { filter: RegExp }, callback: (args: { path: string; resolveDir: string }) => unknown): void }) {
+      build.onResolve({ filter: /^\.{1,2}\/.*\.js$/ }, (args) =>
+        SHARED_WITH_MAIN.has(resolve(args.resolveDir, args.path.replace(/\.js$/, ".ts")))
+          ? { path: "@tamga/sdk", external: true }
+          : undefined,
+      );
+    },
+  };
+}
 
 export default defineConfig([
   {
@@ -73,8 +92,45 @@ export default defineConfig([
           build.onResolve({ filter: /^\.\/mlDsaNative\.js$/ }, (args) =>
             resolve(args.resolveDir) === CRYPTO_DIR ? { path: BROWSER_ML_DSA_NATIVE } : undefined,
           );
+        },
+      },
+    ],
+  },
+  // The offline subpath. Everything it shares with the main entry by identity (the error classes,
+  // `SigningKeySet`, `HardwareFingerprint`) is imported from `@tamga/sdk` instead of being bundled a
+  // second time, so `instanceof` and the declarations agree across the two entries.
+  {
+    entry: { offline: "src/offline/index.ts" },
+    format: ["esm", "cjs"],
+    target: "es2022",
+    dts: true,
+    clean: false,
+    sourcemap: true,
+    splitting: false,
+    treeshake: true,
+    external: ["@tamga/sdk"],
+    esbuildPlugins: [sharedWithMainEntry()],
+  },
+  {
+    entry: { "offline.browser": "src/offline/index.ts" },
+    format: ["esm", "cjs"],
+    target: "es2022",
+    dts: false,
+    clean: false,
+    sourcemap: true,
+    splitting: false,
+    treeshake: true,
+    external: ["@tamga/sdk"],
+    esbuildPlugins: [
+      sharedWithMainEntry(),
+      {
+        name: "browser-offline-runtime",
+        setup(build) {
           build.onResolve({ filter: /^\.\/nodeFs\.js$/ }, (args) =>
             resolve(args.resolveDir) === OFFLINE_DIR ? { path: BROWSER_OFFLINE_NODE_FS } : undefined,
+          );
+          build.onResolve({ filter: /^\.\/mlDsaNative\.js$/ }, (args) =>
+            resolve(args.resolveDir) === CRYPTO_DIR ? { path: BROWSER_ML_DSA_NATIVE } : undefined,
           );
         },
       },

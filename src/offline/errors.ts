@@ -8,7 +8,7 @@
  * application already matches.
  */
 
-import { TamgaError } from "../errors.js";
+import { TamgaError } from "@tamga/sdk";
 
 /** Every {@link OfflineError.kind}. */
 export type OfflineErrorKind =

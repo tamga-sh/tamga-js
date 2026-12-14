@@ -15,6 +15,9 @@
     "*": {
       "testing": [
         "./dist/testing.d.ts"
+      ],
+      "offline": [
+        "./dist/offline.d.ts"
       ]
     }
   },
@@ -47,6 +50,26 @@
       "require": {
         "types": "./dist/testing.d.cts",
         "default": "./dist/testing.cjs"
+      }
+    },
+    "./offline": {
+      "browser": {
+        "import": {
+          "types": "./dist/offline.d.ts",
+          "default": "./dist/offline.browser.js"
+        },
+        "require": {
+          "types": "./dist/offline.d.cts",
+          "default": "./dist/offline.browser.cjs"
+        }
+      },
+      "import": {
+        "types": "./dist/offline.d.ts",
+        "default": "./dist/offline.js"
+      },
+      "require": {
+        "types": "./dist/offline.d.cts",
+        "default": "./dist/offline.cjs"
       }
     }
   },
