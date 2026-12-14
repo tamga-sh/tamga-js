@@ -55,3 +55,29 @@ export function deriveLicenseFileKey(licenseKey: string): Uint8Array {
     LICENSE_FILE_KEY_INFO,
   );
 }
+
+/** Fixed HKDF salt for the sealed offline-activation state record. */
+export const OFFLINE_STATE_KEY_SALT = new TextEncoder().encode("tamga:offline-state-v1");
+
+/** The AES-GCM additional authenticated data of the sealed offline-activation state record. */
+export const OFFLINE_STATE_AAD = "tamga-offline-state/v1";
+
+/**
+ * Derives the AES-256-GCM key that seals the offline-activation state of one
+ * (account, product, machine): `salt = "tamga:offline-state-v1"`,
+ * `ikm = licenseKey`, `info = account_id ‖ 0x00 ‖ product_id ‖ 0x00 ‖ fingerprint`.
+ *
+ * The zero byte keeps the three fields apart, so text moved across a boundary
+ * is a different key. Copying the state file to another account, product or
+ * machine therefore fails to open it.
+ */
+export function deriveOfflineStateKey(
+  licenseKey: string,
+  accountId: string,
+  productId: string,
+  fingerprint: string,
+): Uint8Array {
+  const encoder = new TextEncoder();
+  const info = encoder.encode(`${accountId}\u0000${productId}\u0000${fingerprint}`);
+  return deriveHkdfKey(encoder.encode(licenseKey), OFFLINE_STATE_KEY_SALT, info);
+}

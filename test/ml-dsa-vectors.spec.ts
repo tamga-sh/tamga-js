@@ -445,7 +445,7 @@ describe("the context string is checked as FIPS 204 encodes it", () => {
     expect(verifyMlDsa87(message, signature, PUBLIC_KEY, context)).toBe(false);
   });
 
-  it("refuses a context outside the four, including the empty one", () => {
+  it("refuses a context outside the five, including the empty one", () => {
     for (const context of ["", "tamga/license-file/v2", "tamga/license-file/v1\0"]) {
       expect(verifyMlDsa87(message, signature, PUBLIC_KEY, context as SigningContext)).toBe(false);
     }

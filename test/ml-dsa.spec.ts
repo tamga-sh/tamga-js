@@ -55,12 +55,13 @@ describe("constants", () => {
     expect(Buffer.from(ML_DSA_87_SPKI_PREFIX).toString("hex")).toBe("30820a32300b060960864801650304031303820a2100");
   });
 
-  it("names the four context strings, frozen", () => {
+  it("names the five context strings, frozen", () => {
     expect(SIGNING_CONTEXTS).toEqual({
       licenseFile: "tamga/license-file/v1",
       machineFile: "tamga/machine-file/v1",
       offlineProof: "tamga/offline-proof/v3",
       validationResponse: "tamga/validation-response/v1",
+      offlineBundle: "tamga/offline-bundle/v1",
     });
     expect(Object.isFrozen(SIGNING_CONTEXTS)).toBe(true);
   });
@@ -121,6 +122,7 @@ describe.each(verifiers)("%s", (_name, verify) => {
       SIGNING_CONTEXTS.machineFile,
       SIGNING_CONTEXTS.offlineProof,
       SIGNING_CONTEXTS.validationResponse,
+      SIGNING_CONTEXTS.offlineBundle,
     ]) {
       expect(verify(MESSAGE, SIGNATURE, KEY.spki, context)).toBe(false);
     }
@@ -131,7 +133,7 @@ describe.each(verifiers)("%s", (_name, verify) => {
     expect(verify(MESSAGE, empty, KEY.spki, SIGNING_CONTEXTS.licenseFile)).toBe(false);
   });
 
-  it("refuses a context outside the four, even with the matching signature", () => {
+  it("refuses a context outside the five, even with the matching signature", () => {
     const foreign = sign(MESSAGE, KEY.secretKey, new TextEncoder().encode("tamga/other/v1"));
     expect(verify(MESSAGE, foreign, KEY.spki, "tamga/other/v1" as SigningContext)).toBe(false);
     expect(verify(MESSAGE, SIGNATURE, KEY.spki, "" as SigningContext)).toBe(false);
