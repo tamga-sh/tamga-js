@@ -177,7 +177,9 @@ describe("hostile entries at the state path", () => {
   it("maps EISDIR from the open to STATE_TAMPERED and any other open failure to a backend error", () => {
     const failing = (code: string): typeof fs =>
       ({ ...fs, openSync: () => { throw errno(code); } }) as unknown as typeof fs;
+    fs.mkdirSync(path.join(root, STATE_FILE_NAME)); // EISDIR is tampering only because lstat sees a directory (A30b)
     expect(codeOf(() => new FileStore(runtime({ fs: failing("EISDIR") }), root).load())).toBe("STATE_TAMPERED");
+    fs.rmdirSync(path.join(root, STATE_FILE_NAME));
     expect(() => new FileStore(runtime({ fs: failing("EACCES") }), root).load()).toThrow(/could not read/);
   });
 
@@ -857,5 +859,54 @@ describe("lock creation on a platform without O_NOFOLLOW and with a failing fsta
     let now = Date.now();
     const store = new FileStore(runtime({ fs: breaking("unlinkSync", "EPERM") }), root, { now: () => now, sleep: (ms) => { now += ms; return Promise.resolve(); } });
     await failure(store.withLock(async () => 1));
+  });
+});
+
+describe("an open error is tampering only when lstat confirms the entry is not a regular file (A30b)", () => {
+  const openFailing = (code: string): typeof fs =>
+    ({ ...fs, openSync: (target: string, ...rest: unknown[]) => {
+      if (String(target).endsWith(STATE_FILE_NAME)) throw errno(code);
+      return (fs.openSync as (...a: unknown[]) => number)(target, ...rest);
+    } }) as unknown as typeof fs;
+
+  it.each(["ENXIO", "ENODEV", "EOPNOTSUPP", "EIO", "ELOOP", "EISDIR"])("reports %s on a regular state file as a backend error", (code) => {
+    fs.writeFileSync(path.join(root, STATE_FILE_NAME), "sealed-record");
+    let error: unknown;
+    try {
+      new FileStore(runtime({ fs: openFailing(code) }), root).load();
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(OfflineError);
+    expect((error as OfflineError).kind).toBe("backend");
+  });
+
+  it.runIf(posix)("still reports a link (ELOOP) and a directory (EISDIR) as tampering when lstat agrees", () => {
+    fs.symlinkSync(path.join(root, "nowhere"), path.join(root, STATE_FILE_NAME));
+    expect(codeOf(() => new FileStore(runtime(), root).load())).toBe("STATE_TAMPERED");
+    fs.rmSync(path.join(root, STATE_FILE_NAME));
+    fs.mkdirSync(path.join(root, STATE_FILE_NAME));
+    expect(codeOf(() => new FileStore(runtime(), root).load())).toBe("STATE_TAMPERED");
+  });
+
+  it("never lets createRequest('activate') overwrite a record that merely failed to open", async () => {
+    const { OfflineActivator } = await import("../src/offline/activator.js");
+    const { TestSigningKey } = await import("../src/testing/key.js");
+    const { testKeySet } = await import("../src/testing/keySet.js");
+    const { TEST_DEFAULTS } = await import("../src/testing/payloads.js");
+    const file = path.join(root, STATE_FILE_NAME);
+    fs.writeFileSync(file, "the installed bundle and receipts live here");
+    const store = new FileStore(runtime({ fs: openFailing("ENXIO") }), root);
+    const activator = new OfflineActivator({
+      accountId: TEST_DEFAULTS.accountId,
+      productId: TEST_DEFAULTS.productId,
+      licenseKey: "K-1",
+      trustedKeys: testKeySet(TestSigningKey.generate()),
+      fingerprint: "fp-1",
+      state: { load: () => Promise.resolve(store.load()), store: (data) => store.store(data) },
+    });
+    const error = await failure(activator.createRequest("activate"));
+    expect(error.kind).toBe("backend");
+    expect(fs.readFileSync(file, "utf8")).toBe("the installed bundle and receipts live here");
   });
 });

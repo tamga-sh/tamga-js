@@ -96,8 +96,14 @@ export class FileStore {
     } catch (error) {
       const code = errnoCode(error);
       if (code === "ENOENT" || code === "ENOTDIR") return undefined;
-      if (code === "ELOOP") throw OfflineError.stateTampered("the state file is a symbolic link");
-      if (code === "EISDIR") throw OfflineError.stateTampered("the state file is a directory");
+      // An open error alone proves nothing (a flaky FUSE or network mount fails opens at random):
+      // only an lstat that sees a link or a directory makes it tampering, which would trigger the
+      // activate recovery that overwrites the record.
+      if (code === "ELOOP" || code === "EISDIR") {
+        const kind = this.#entryKind();
+        if (kind === "link") throw OfflineError.stateTampered("the state file is a symbolic link");
+        if (kind === "directory") throw OfflineError.stateTampered("the state file is a directory");
+      }
       throw OfflineError.backend("could not read the state file", error);
     }
     this.#hooks.afterOpen?.();
@@ -117,6 +123,15 @@ export class FileStore {
       } catch {
         // A failed close of a read-only handle changes nothing.
       }
+    }
+  }
+
+  #entryKind(): "link" | "directory" | "other" {
+    try {
+      const info = this.#runtime.fs.lstatSync(this.#file);
+      return info.isSymbolicLink() ? "link" : info.isDirectory() ? "directory" : "other";
+    } catch {
+      return "other";
     }
   }
 
