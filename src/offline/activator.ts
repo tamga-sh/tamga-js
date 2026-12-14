@@ -171,6 +171,8 @@ export interface OfflineReceipt {
 /**
  * Structural, not `instanceof`: this subpath may be loaded as a different copy than the one
  * that built the set (ESM and CJS side by side), and the set is only ever used through its methods.
+ * The set is not copied, so build it with `SigningKeySet.fromPublicKeys` (which validates the keys)
+ * and do not hand in a look-alike that changes afterwards.
  */
 function isSigningKeySet(value: unknown): value is SigningKeySet {
   const candidate = value as Partial<Record<keyof SigningKeySet, unknown>> | null;
@@ -181,7 +183,10 @@ function isSigningKeySet(value: unknown): value is SigningKeySet {
     typeof candidate.isLive === "function" &&
     typeof candidate.has === "function" &&
     Array.isArray(candidate.keyIds) &&
-    typeof candidate.size === "number"
+    typeof candidate.size === "number" &&
+    candidate.size === candidate.keyIds.length &&
+    // Every id it lists must resolve to a key, so a hollow stand-in is refused up front.
+    candidate.keyIds.every((id: unknown) => typeof id === "string" && (candidate.find as (id: string) => unknown)(id) instanceof Uint8Array)
   );
 }
 
@@ -498,26 +503,33 @@ export class OfflineActivator {
    * exactly as created. Empty when there is none.
    */
   pendingReceipts(): Promise<OfflineReceipt[]> {
-    return this.#maybeMutate((state) => this.#needsRefresh(state), async () => {
-      const refreshed = await this.#refreshReceipts(await this.#load());
-      return refreshed.receipts.map((r) => ({
+    const list = (state: OfflineStateRecord): OfflineReceipt[] =>
+      state.receipts.map((r) => ({
         request: this.#showAgain("deactivate", r.text),
         jti: r.jti,
         licenseId: r.license_id,
         machineId: r.machine_id,
         createdAt: r.created,
       }));
+    return this.#serial(async () => {
+      const state = await this.#load();
+      if (!this.#needsRefresh(state)) return list({ ...state, receipts: this.#knownReceipts(state) });
+      try {
+        return await this.#locked(async () => list(await this.#refreshReceipts(await this.#load())));
+      } catch (error) {
+        // A lock that cannot be taken must not hide a receipt: show the re-minted one, unsaved.
+        if (!(error instanceof OfflineError) || error.kind !== "backend") throw error;
+        return list(await this.#refreshReceipts(state, false));
+      }
     });
   }
 
-  /**
-   * Re-mints every stored receipt older than 7 days (fresh nonce and `iat`, same
-   * `jti`, licence and machine) and stores the result in one write, so a receipt
-   * is never shown after the server's 30-day freshness window has run down. A
-   * receipt is not touched while the clock reads before its creation.
-   */
   /** The receipts as they should be shown: an unsaved re-mint wins over the stored copy it replaced. */
   #knownReceipts(state: OfflineStateRecord): ReceiptRecord[] {
+    // A receipt that is no longer in the record (cleared, or reset) has nothing left to show again.
+    for (const jti of this.#reminted.keys()) {
+      if (!state.receipts.some((r) => r.jti === jti)) this.#reminted.delete(jti);
+    }
     return state.receipts.map((r) => {
       const unsaved = this.#reminted.get(r.jti);
       return unsaved !== undefined && unsaved.created > r.created ? unsaved : r;
@@ -534,7 +546,7 @@ export class OfflineActivator {
     return this.#knownReceipts(state).some((r) => this.#isStaleReceipt(r, state));
   }
 
-  async #refreshReceipts(state: OfflineStateRecord): Promise<OfflineStateRecord> {
+  async #refreshReceipts(state: OfflineStateRecord, persist = true): Promise<OfflineStateRecord> {
     const trusted = Math.max(this.#now(), state.high_water, this.#memoHighWater);
     // A re-minted receipt that could not be stored is still the one to show, so the window holds one re-mint.
     const known = this.#knownReceipts(state);
@@ -547,6 +559,7 @@ export class OfflineActivator {
     );
     const next = { ...state, receipts };
     try {
+      if (!persist) throw OfflineError.backend("not persisted");
       await this.#save(next, false);
       this.#reminted.clear();
     } catch {

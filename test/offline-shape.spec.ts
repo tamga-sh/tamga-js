@@ -213,3 +213,14 @@ describe("canonical base64 in the envelope (A33)", () => {
     refused(rewrap({ ...envelope, enc: `${envelope.enc}\n` }));
   });
 });
+
+describe("the signed payload is decoded once (R2-JTS-L8)", () => {
+  it("reads the bytes the envelope check already decoded instead of decoding enc again", async () => {
+    const bundle = await buildOfflineBundle({ signingKey: key, payload: payloadOf() });
+    const envelope = verifyBundleEnvelope(bundle, keys, true);
+    expect(envelope.encBytes).toBeInstanceOf(Uint8Array);
+    // `enc` here is not base64 at all: only the carried bytes can explain a successful decode.
+    const decoded = decodeBundlePayload({ ...envelope, enc: "***" });
+    expect(decoded.meta.jti).toBe(ID);
+  });
+});

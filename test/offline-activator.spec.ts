@@ -1143,6 +1143,36 @@ describe("a third-party withLock is held to its contract (JTS-2)", () => {
   });
 });
 
+describe("receipts survive a failing lock and a bad key set (R2-JSEC-2, R2-JSEC-L2, R2-JTS-L7)", () => {
+  it("still lists a re-minted receipt when the lock cannot be taken", async () => {
+    const h = harness();
+    await activate(h);
+    const first = (await h.activator.createDeactivationReceipt()).text;
+    h.clock.now = T0 + 8 * DAY;
+    const inner = h.backend.inner;
+    const state = {
+      load: () => inner.load(),
+      store: (data: Uint8Array) => inner.store(data),
+      withLock: () => Promise.reject(new Error("EACCES: the lock directory is read-only")),
+    };
+    const [shown] = await h.restart({ state: state as never }).pendingReceipts();
+    expect(shown?.request.text).not.toBe(first);
+    expect(shown?.createdAt).toBe(T0 + 8 * DAY);
+  });
+
+  it("refuses a key set whose size disagrees with its key ids", () => {
+    const h = harness();
+    const liar = { find: () => new Uint8Array(1), has: () => true, isLive: () => true, keyIds: ["a1", "b2"], size: 5 };
+    expect(() => h.restart({ trustedKeys: liar as never })).toThrow(OfflineError);
+  });
+
+  it("refuses a key set that lists a key it cannot return", () => {
+    const h = harness();
+    const hollow = { find: () => undefined, has: () => true, isLive: () => true, keyIds: ["a1"], size: 1 };
+    expect(() => h.restart({ trustedKeys: hollow as never })).toThrow(OfflineError);
+  });
+});
+
 describe("the injected clock (JSEC-9)", () => {
   it.each([[-1], [1e300], [Number.NaN], [Infinity]])("refuses %s before any record is written", async (value) => {
     const h = harness();

@@ -33,6 +33,8 @@ export interface OfflineBundleEnvelope {
   readonly enc: string;
   /** The signature's base64 text, as transmitted. */
   readonly sig: string;
+  /** `enc` decoded once by the envelope check, so the payload is not decoded a second time. */
+  readonly encBytes: Uint8Array;
   readonly signature: Uint8Array;
 }
 
@@ -138,14 +140,15 @@ export function verifyBundleEnvelope(text: unknown, keys: SigningKeySet, liveOnl
   if (alg !== OFFLINE_BUNDLE_ALG || typeof enc !== "string" || typeof sig !== "string") return fail();
   // Canonical only: whitespace or spare padding bits would let unsigned bytes ride in a stored bundle.
   const signature = decodeCanonicalBase64(sig);
-  if (signature === undefined || decodeCanonicalBase64(enc) === undefined) return fail();
+  const encBytes = decodeCanonicalBase64(enc);
+  if (signature === undefined || encBytes === undefined) return fail();
   if (signature.length !== ML_DSA_87_SIGNATURE_LENGTH) return fail();
   const message = utf8(enc);
   for (const keyId of keys.keyIds) {
     if (liveOnly && !keys.isLive(keyId)) continue;
     const publicKey = keys.find(keyId);
     if (publicKey !== undefined && verifyMlDsa87(message, signature, publicKey, SIGNING_CONTEXTS.offlineBundle)) {
-      return { enc, sig, signature };
+      return { enc, sig, encBytes, signature };
     }
   }
   return fail();
@@ -168,7 +171,7 @@ function requireString(attributes: Record<string, unknown>, name: string): strin
 export function decodeBundlePayload(envelope: OfflineBundleEnvelope): OfflineBundlePayload {
   let raw: unknown;
   try {
-    raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(base64Decode(envelope.enc)));
+    raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(envelope.encBytes));
   } catch {
     throw OfflineError.bundleMalformed("the signed payload is not base64 of JSON");
   }

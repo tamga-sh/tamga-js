@@ -199,3 +199,23 @@ describe("MemoryStateBackend.withLock", () => {
     expect(order).toEqual(["a-start", "a-end", "c"]);
   });
 });
+
+describe("hostile JSON in a stored record", () => {
+  it("treats a __proto__ member as an unknown key and never pollutes Object.prototype", () => {
+    const text = '{"v":1,"high_water":0,"writes":0,"__proto__":{"polluted":true}}';
+    let code: string | undefined;
+    try {
+      decodeState(new TextEncoder().encode(text));
+    } catch (error) {
+      code = (error as OfflineError).code;
+    }
+    expect(code).toBe("STATE_TAMPERED");
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it("does the same for a __proto__ member of a nested record", () => {
+    const text = '{"v":1,"high_water":0,"writes":0,"receipts":[{"__proto__":{"polluted":true}}]}';
+    expect(() => decodeState(new TextEncoder().encode(text))).toThrow(OfflineError);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+});

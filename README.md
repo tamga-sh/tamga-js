@@ -584,6 +584,15 @@ await activator.importBundle(bundleText);
   the product and the fingerprint) in `FileStateBackend` (default `$XDG_DATA_HOME/tamga/<account>/<product>/`,
   `~/Library/Application Support/tamga/...`, `%LOCALAPPDATA%\tamga\...`), written atomically with mode 0600 under a lock file (`offline-state.lock`) so two processes cannot lose each other's update; a stored bundle is the signed envelope re-armoured, never the raw text.
   Implement `StateBackend` (with `withLock`, if two writers can reach it) to keep it in the operating system's keychain (or a TPM-backed store) instead.
+- **One module system per process.** `@tamga/sdk/offline` shares its error classes with `@tamga/sdk`, so load
+  both through the same format: both `import` or both `require`. Mixing them (the main entry as ESM and the
+  offline subpath as CJS, or the reverse) gives two copies of `OfflineError`'s parent classes, and an
+  `instanceof TamgaError` or `instanceof CheckoutError` taken across the two is `false`. Match on the stable
+  `.code` / `.kind` if you cannot avoid it. A trusted key set is checked by its methods, not by class, so a
+  set built by the other copy still works; build it with `SigningKeySet.fromPublicKeys`, which validates the keys.
+- **Local disk only.** The state directory must be on a local filesystem: the lock's age is a file mtime read
+  against this machine's clock, and a network share with skewed clocks or weak `O_EXCL` semantics can break a
+  live lock or keep a dead one.
 - **Recovery.** A damaged record is `STATE_TAMPERED`, and so is a wrongly set licence key: an AEAD
   failure cannot tell the two apart. `createRequest("activate")` is the only call that starts over
   from a damaged record, exactly as if the file had been deleted: the time mark, the revoked-bundle list and
