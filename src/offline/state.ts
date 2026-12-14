@@ -55,8 +55,15 @@ export interface StateBackend {
    * settles. The activator wraps every read-modify-write of the record in it, so
    * two processes sharing one store cannot lose each other's update. A store
    * that two writers can reach (a file, a keychain item) should implement it; an
-   * in-memory store gets its own mutex. Without it only calls on one activator
-   * are serialised.
+   * in-memory store gets its own mutex.
+   *
+   * Contract: run `task` exactly once, after the lock is held, and return what
+   * it returns (a rejection of `task` must propagate). `load` and `store` are
+   * called from inside `task`, so they must not take this lock again. An error
+   * while releasing, after `task` has finished, does not undo what `task` wrote
+   * and is not reported. A store without this method gets in-process
+   * serialisation only: two processes (or two activators) sharing it can lose
+   * each other's update.
    */
   withLock?<T>(task: () => Promise<T>): Promise<T>;
 }

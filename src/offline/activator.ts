@@ -330,9 +330,32 @@ export class OfflineActivator {
     });
   }
 
-  #locked<T>(task: () => Promise<T>): Promise<T> {
-    const state = this.#state;
-    return state.withLock === undefined ? task() : state.withLock(task);
+  async #locked<T>(task: () => Promise<T>): Promise<T> {
+    const lock = this.#state.withLock;
+    if (lock === undefined) return task();
+    // A third-party lock is held to its contract: the task runs exactly once, and what the task did stands
+    // whatever the lock reports afterwards (a failed release must not turn a committed write into an error).
+    let outcome: { ok: true; value: T } | { ok: false; error: unknown } | undefined;
+    let runs = 0;
+    try {
+      await lock.call(this.#state, async () => {
+        runs += 1;
+        if (runs > 1) throw OfflineError.backend("the state backend's withLock ran the task twice");
+        try {
+          outcome = { ok: true, value: await task() };
+        } catch (error) {
+          outcome = { ok: false, error };
+          throw error;
+        }
+        return outcome.value;
+      });
+    } catch (error) {
+      if (outcome === undefined) throw backendFailure("could not lock the offline state", error);
+    }
+    if (runs > 1) throw OfflineError.backend("the state backend's withLock ran the task twice");
+    if (outcome === undefined) throw OfflineError.backend("the state backend's withLock did not run the task");
+    if (!outcome.ok) throw outcome.error;
+    return outcome.value;
   }
 
   /** One read of the system clock. */

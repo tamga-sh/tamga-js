@@ -1076,6 +1076,57 @@ describe("read-only calls never touch the disk (A35)", () => {
   });
 });
 
+describe("a third-party withLock is held to its contract (JTS-2)", () => {
+  function backendWith(withLock: (task: () => Promise<unknown>) => Promise<unknown>): { activator: OfflineActivator; backend: SpyBackend } {
+    const h = harness();
+    const inner = h.backend.inner;
+    const state = { load: () => inner.load(), store: (data: Uint8Array) => inner.store(data), withLock };
+    return { activator: h.restart({ state: state as never }), backend: h.backend };
+  }
+
+  it("reports a lock that cannot be taken as a backend error", async () => {
+    const { activator } = backendWith(() => Promise.reject(new Error("EACCES")));
+    const error = await caught(activator.createRequest("activate"));
+    expect(error).toBeInstanceOf(OfflineError);
+    expect((error as OfflineError).kind).toBe("backend");
+  });
+
+  it("refuses a lock that returns without running the task", async () => {
+    const { activator } = backendWith(() => Promise.resolve(undefined));
+    expect(((await caught(activator.createRequest("activate"))) as OfflineError).kind).toBe("backend");
+  });
+
+  it("refuses a lock that runs the task twice", async () => {
+    const { activator } = backendWith(async (task) => {
+      await task();
+      return task();
+    });
+    expect(((await caught(activator.createRequest("activate"))) as OfflineError).kind).toBe("backend");
+  });
+
+  it("keeps a committed write when only the release fails", async () => {
+    const { activator, backend } = backendWith(async (task) => {
+      await task();
+      throw new Error("release failed");
+    });
+    const request = await activator.createRequest("activate");
+    expect(request.text.startsWith("tor1.")).toBe(true);
+    expect((await peek({ backend } as unknown as Harness)).pending).toBeDefined();
+  });
+
+  it("reports the task's own error rather than the lock's", async () => {
+    const { activator } = backendWith(async (task) => {
+      try {
+        await task();
+      } finally {
+        throw new Error("release failed too");
+      }
+    });
+    const error = await caught(activator.createRequest("renew"));
+    expect((error as OfflineError).code).toBe("STATE_MISSING");
+  });
+});
+
 describe("the injected clock (JSEC-9)", () => {
   it.each([[-1], [1e300], [Number.NaN], [Infinity]])("refuses %s before any record is written", async (value) => {
     const h = harness();
