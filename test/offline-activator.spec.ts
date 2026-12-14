@@ -8,7 +8,7 @@ import { detectFingerprintSync } from "../src/hardware/detector.js";
 import { OfflineActivator } from "../src/offline/activator.js";
 import { OfflineError } from "../src/offline/errors.js";
 import { base64UrlDecode } from "../src/offline/encoding.js";
-import { PENDING_REQUEST_MAX_AGE_SECS, StateSealer, emptyState, type OfflineStateRecord } from "../src/offline/state.js";
+import { MemoryStateBackend, PENDING_REQUEST_MAX_AGE_SECS, StateSealer, emptyState, type OfflineStateRecord } from "../src/offline/state.js";
 import { buildLicenseFile, buildMachineFile } from "../src/testing/files.js";
 import { TestSigningKey } from "../src/testing/key.js";
 import { wrapOfflineBundle } from "../src/testing/offline.js";
@@ -371,11 +371,18 @@ describe("importing the answer", () => {
 
   it.each([
     ["another fingerprint", { fingerprint: "someone-elses-fingerprint" }, "fingerprint-mismatch"],
-    ["another product", { productId: "01926b3e-0000-7000-8000-0000000000d2" }, "product-mismatch"],
   ])("is refused for a bundle with %s", async (_name, options, kind) => {
     const h = harness();
     const request = await h.activator.createRequest("activate");
     expect(await checkoutKind(h.activator.importBundle(await h.bundle(request, options)))).toBe(kind);
+    expect((await peek(h)).installed).toBeUndefined();
+  });
+
+  it("is refused as OFFLINE_BUNDLE_INVALID for another product (A37)", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const bundle = await h.bundle(request, { productId: "01926b3e-0000-7000-8000-0000000000d2" });
+    expect(await offlineCode(h.activator.importBundle(bundle))).toBe("OFFLINE_BUNDLE_INVALID");
     expect((await peek(h)).installed).toBeUndefined();
   });
 
@@ -956,6 +963,94 @@ describe("receipts dated in the future (A28)", () => {
     const first = (await h.activator.createDeactivationReceipt()).text;
     h.clock.now = T0;
     expect((await h.activator.pendingReceipts())[0]?.request.text).toBe(first);
+  });
+});
+
+describe("the result matches the record that was written (A34)", () => {
+  it("does not report success for a bundle that another process replaced under the lock", async () => {
+    const h = harness();
+    await activate(h);
+    h.clock.now = T0 + 120;
+    h.backend.beforeLock = async () => {
+      const state = await peek(h);
+      await seed(h, { ...state, installed: { ...(state.installed as NonNullable<typeof state.installed>), jti: "01926b3e-0000-7000-8000-0000000000c9" } });
+    };
+    expect(await offlineCode(h.activator.verifyInstalled())).toBe("STATE_MISSING");
+  });
+
+  it("answers OFFLINE_BUNDLE_REVOKED when the swapped-out bundle was tombstoned", async () => {
+    const h = harness();
+    await activate(h);
+    const jti = (await peek(h)).installed?.jti as string;
+    h.clock.now = T0 + 120;
+    h.backend.beforeLock = async () => {
+      await h.restart().createDeactivationReceipt();
+    };
+    expect(await offlineCode(h.activator.verifyInstalled())).toBe("OFFLINE_BUNDLE_REVOKED");
+    expect((await peek(h)).tombstones).toContain(jti);
+  });
+
+  it("never creates a record from nothing when the state vanished meanwhile", async () => {
+    const h = harness();
+    await activate(h);
+    h.clock.now = T0 + 120;
+    h.backend.beforeLock = async () => {
+      h.backend.inner = new MemoryStateBackend();
+    };
+    expect(await offlineCode(h.activator.verifyInstalled())).toBe("STATE_MISSING");
+    expect(await h.backend.inner.load()).toBeUndefined();
+  });
+});
+
+describe("receipts are re-minted on trusted time and never hidden (A36)", () => {
+  const DAYS = 24 * 3600;
+
+  async function withReceipt(h: Harness): Promise<string> {
+    await activate(h);
+    return (await h.activator.createDeactivationReceipt()).text;
+  }
+
+  it("ages a receipt on the trusted time, so a rolled-back system clock cannot keep it", async () => {
+    const h = harness();
+    const first = await withReceipt(h);
+    await seed(h, { ...(await peek(h)), high_water: T0 + 9 * DAYS });
+    h.clock.now = T0 + DAYS; // the system clock was turned back behind the stored mark
+    const tolerant = h.restart({ rollbackTolerance: 3600 });
+    const [shown] = await tolerant.pendingReceipts();
+    expect(shown?.request.text).not.toBe(first);
+    expect(shown?.createdAt).toBe(T0 + 9 * DAYS);
+  });
+
+  it("still returns the re-minted receipt when persisting it fails", async () => {
+    const h = harness();
+    const first = await withReceipt(h);
+    h.clock.now = T0 + 8 * DAYS;
+    h.backend.failStore = new Error("disk full");
+    const [shown] = await h.activator.pendingReceipts();
+    expect(shown?.request.text).not.toBe(first);
+    expect(shown?.createdAt).toBe(T0 + 8 * DAYS);
+    h.backend.failStore = undefined;
+    expect((await peek(h)).receipts[0]?.text).toBe(first); // nothing was stored
+  });
+
+  it("re-mints at most once per window even while persisting keeps failing", async () => {
+    const h = harness();
+    await withReceipt(h);
+    h.clock.now = T0 + 8 * DAYS;
+    h.backend.failStore = new Error("disk full");
+    const a = (await h.activator.pendingReceipts())[0]?.request.text;
+    h.clock.now += 5;
+    const b = (await h.activator.pendingReceipts())[0]?.request.text;
+    expect(b).toBe(a);
+  });
+
+  it("returns the receipt of createDeactivationReceipt with nothing installed although the persist fails", async () => {
+    const h = harness();
+    const first = await withReceipt(h);
+    h.clock.now = T0 + 8 * DAYS;
+    h.backend.failStore = new Error("disk full");
+    const shown = await h.activator.createDeactivationReceipt();
+    expect(shown.text).not.toBe(first);
   });
 });
 

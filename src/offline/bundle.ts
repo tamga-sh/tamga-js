@@ -95,6 +95,16 @@ export function trimBundleText(text: string): string {
   return text.slice(start, end);
 }
 
+/** Standard base64 that is exactly what the encoder would write for its bytes: no whitespace, zero padding bits. */
+function decodeCanonicalBase64(text: string): Uint8Array | undefined {
+  try {
+    const bytes = base64Decode(text);
+    return base64Encode(bytes) === text ? bytes : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Steps 1 and 2 of the import: parse the envelope, require `alg` exactly
  * `base64+ml-dsa-87`, and verify `sig` over the UTF-8 bytes of `enc` under the
@@ -126,12 +136,9 @@ export function verifyBundleEnvelope(text: unknown, keys: SigningKeySet, liveOnl
   if (!isRecord(envelope)) return fail();
   const { enc, sig, alg } = envelope;
   if (alg !== OFFLINE_BUNDLE_ALG || typeof enc !== "string" || typeof sig !== "string") return fail();
-  let signature: Uint8Array;
-  try {
-    signature = base64Decode(sig);
-  } catch {
-    return fail();
-  }
+  // Canonical only: whitespace or spare padding bits would let unsigned bytes ride in a stored bundle.
+  const signature = decodeCanonicalBase64(sig);
+  if (signature === undefined || decodeCanonicalBase64(enc) === undefined) return fail();
   if (signature.length !== ML_DSA_87_SIGNATURE_LENGTH) return fail();
   const message = utf8(enc);
   for (const keyId of keys.keyIds) {

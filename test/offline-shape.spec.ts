@@ -170,3 +170,46 @@ describe("the Node runtime glue", () => {
     expect(dir.endsWith(TEST_DEFAULTS.productId)).toBe(true);
   });
 });
+
+describe("canonical base64 in the envelope (A33)", () => {
+  async function envelopeOf(): Promise<{ enc: string; sig: string; alg: string }> {
+    const bundle = await buildOfflineBundle({ signingKey: key });
+    const body = bundle.split("\n").filter((line) => !line.startsWith("-----")).join("");
+    return JSON.parse(Buffer.from(body, "base64").toString("utf8")) as { enc: string; sig: string; alg: string };
+  }
+  const rewrap = (envelope: object): string =>
+    `-----BEGIN TAMGA OFFLINE BUNDLE-----\n${base64Encode(new TextEncoder().encode(JSON.stringify(envelope)))}\n-----END TAMGA OFFLINE BUNDLE-----\n`;
+  const refused = (text: string): void => {
+    expect(() => verifyBundleEnvelope(text, keys, true)).toThrow(OfflineError);
+  };
+
+  it("accepts the canonical form and returns it unchanged", async () => {
+    const envelope = await envelopeOf();
+    const result = verifyBundleEnvelope(rewrap(envelope), keys, true);
+    expect(result.sig).toBe(envelope.sig);
+    expect(result.enc).toBe(envelope.enc);
+  });
+
+  it("refuses a signature with whitespace around or inside it", async () => {
+    const envelope = await envelopeOf();
+    refused(rewrap({ ...envelope, sig: `${envelope.sig}\n` }));
+    refused(rewrap({ ...envelope, sig: ` ${envelope.sig}` }));
+    refused(rewrap({ ...envelope, sig: `${envelope.sig.slice(0, 40)}\n${envelope.sig.slice(40)}` }));
+  });
+
+  it("refuses a signature whose final character carries non-zero padding bits", async () => {
+    const envelope = await envelopeOf();
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const lastIndex = envelope.sig.length - 3; // a 4627-byte signature ends in two padding characters
+    const last = alphabet.indexOf(envelope.sig[lastIndex] as string);
+    const twisted = alphabet[last ^ 1] as string; // same bytes under a lenient decoder, different text
+    const sig = `${envelope.sig.slice(0, lastIndex)}${twisted}${envelope.sig.slice(lastIndex + 1)}`;
+    expect(Buffer.from(sig, "base64").equals(Buffer.from(envelope.sig, "base64"))).toBe(true);
+    refused(rewrap({ ...envelope, sig }));
+  });
+
+  it("refuses a signed payload text that is not canonical base64", async () => {
+    const envelope = await envelopeOf();
+    refused(rewrap({ ...envelope, enc: `${envelope.enc}\n` }));
+  });
+});

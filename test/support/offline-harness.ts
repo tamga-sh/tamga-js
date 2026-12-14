@@ -14,7 +14,7 @@ export const OTHER_LICENSE_ID = "01926b3e-0000-7000-8000-000000000099";
 
 /** A state backend that counts its calls and can be made to fail. */
 export class SpyBackend implements StateBackend {
-  readonly inner = new MemoryStateBackend();
+  inner = new MemoryStateBackend();
   stores = 0;
   loads = 0;
   failStore: Error | undefined;

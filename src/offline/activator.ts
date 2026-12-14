@@ -49,6 +49,7 @@ import {
   withTombstone,
   type OfflineStateRecord,
   type PendingRecord,
+  type ReceiptRecord,
   type StateBackend,
 } from "./state.js";
 
@@ -196,6 +197,7 @@ export class OfflineActivator {
   readonly #clock: () => number;
   /** The highest time this process has seen or stored, so a write that lowers the mark is not read back. */
   #memoHighWater = 0;
+  readonly #reminted = new Map<string, ReceiptRecord>();
   #queue: Promise<unknown> = Promise.resolve();
 
   /**
@@ -460,18 +462,29 @@ export class OfflineActivator {
    * receipt is not touched while the clock reads before its creation.
    */
   async #refreshReceipts(state: OfflineStateRecord): Promise<OfflineStateRecord> {
-    const now = this.#now();
-    const trusted = Math.max(now, state.high_water, this.#memoHighWater);
+    // Aged on the trusted time: a clock turned back must not keep a receipt past the server's window.
+    const trusted = Math.max(this.#now(), state.high_water, this.#memoHighWater);
+    // A re-minted receipt that could not be stored is still the one to show, so the window holds one re-mint.
+    const known = state.receipts.map((r) => {
+      const unsaved = this.#reminted.get(r.jti);
+      return unsaved !== undefined && unsaved.created > r.created ? unsaved : r;
+    });
     const stale = (r: { created: number }): boolean =>
-      now - r.created > RECEIPT_MAX_AGE_SECS || r.created - trusted > PENDING_FUTURE_SKEW_SECS;
-    if (!state.receipts.some(stale)) return state;
-    const receipts = state.receipts.map((r) =>
+      trusted - r.created > RECEIPT_MAX_AGE_SECS || r.created - trusted > PENDING_FUTURE_SKEW_SECS;
+    if (!known.some(stale)) return { ...state, receipts: known };
+    const receipts = known.map((r) =>
       stale(r)
-        ? { ...r, text: encodeOfflineRequest(this.#fields("deactivate", r.license_id, r.machine_id, undefined, now)).text, created: now }
+        ? { ...r, text: encodeOfflineRequest(this.#fields("deactivate", r.license_id, r.machine_id, undefined, trusted)).text, created: trusted }
         : r,
     );
     const next = { ...state, receipts };
-    await this.#save(next, false);
+    try {
+      await this.#save(next, false);
+      this.#reminted.clear();
+    } catch {
+      // The receipt is the customer's way to free a seat: show it, and try to store it on the next write.
+      for (const r of receipts) this.#reminted.set(r.jti, r);
+    }
     return next;
   }
 
@@ -614,7 +627,7 @@ export class OfflineActivator {
       throw OfflineError.bundleMalformed("the bundle belongs to another account");
     }
     if (!constantTimeEqual(at.product_id, this.#productId)) {
-      throw CheckoutError.productMismatch(this.#productId, at.product_id);
+      throw OfflineError.bundleMalformed("the bundle belongs to another product");
     }
     if (!constantTimeEqual(at.fingerprint, this.#fingerprint)) throw CheckoutError.fingerprintMismatch();
     if (this.#licenseId !== undefined && !constantTimeEqual(at.license_id, this.#licenseId)) {
@@ -801,7 +814,7 @@ export class OfflineActivator {
     return this.#locked(async () => {
       const fresh = await this.#load();
       if (fresh.tombstones.includes(verifiedJti)) throw OfflineError.bundleRevoked();
-      if (fresh.installed === undefined) throw OfflineError.stateMissing("the bundle was removed while it was being verified");
+      if (fresh.installed?.jti !== verifiedJti) throw OfflineError.stateMissing("the installed bundle changed while it was being verified");
       await this.#save({ ...fresh, high_water: Math.max(fresh.high_water, sys) }, false);
     });
   }
