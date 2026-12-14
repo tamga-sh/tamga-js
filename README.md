@@ -94,7 +94,7 @@ method sends whatever `auth` transport was configured.
 | `updateMachine(machineId, attrs)` | `PATCH /machines/{id}` |
 | `pingHeartbeat(machineId)` | `POST /machines/{id}/actions/ping-heartbeat` |
 | `resetHeartbeat(machineId)` | `POST /machines/{id}/actions/reset-heartbeat` |
-| `deleteMachine(machineId)` | `DELETE /machines/{id}` |
+| `deleteMachine(machineId)` | `DELETE /machines/{id}` (a licence-key bearer can get `422 TRANSFER_LIMIT_EXCEEDED`, see below) |
 | `startHeartbeat(machineId, intervalMs)` | convenience scheduler around `pingHeartbeat` |
 | `startHeartbeatFromPolicy(machineId, licenseId, opts?)` | `startHeartbeat`, interval read off the policy |
 | `resolveHeartbeatWindowMs(licenseId)` | the policy's real heartbeat window, in ms |
@@ -572,7 +572,10 @@ await activator.importBundle(bundleText);
   `createDeactivationReceipt()`, which disables the licence locally first and returns a
   receipt the customer carries to the page. Receipts are kept (up to 16) until
   `clearDeactivationReceipt(jti)`; `pendingReceipts()` lists them. A receipt older
-  than 7 days is re-minted when shown again, so it is never shown stale.
+  than 7 days is re-minted when shown again, so it is never shown stale. Importing an
+  activate or renew bundle for a machine removes that machine's pending receipts in the
+  same write: a receipt says "this device has disabled itself", which is no longer true
+  once the device adopts the machine again. Receipts of other machines stay.
 - **Time.** Every start verifies at `max(system clock, highest time ever seen)`. The
   stored mark rises at most once a minute and a failed write fails the call. A clock set back more
   than `rollbackTolerance` (60 to 3600 s, default 300) is `CLOCK_ROLLBACK`. Importing a
@@ -582,7 +585,7 @@ await activator.importBundle(bundleText);
   and at feature boundaries, not in a hot loop.
 - **State.** One sealed record (AES-256-GCM under a key derived from the licence key, the account,
   the product and the fingerprint) in `FileStateBackend` (default `$XDG_DATA_HOME/tamga/<account>/<product>/`,
-  `~/Library/Application Support/tamga/...`, `%LOCALAPPDATA%\tamga\...`), written atomically with mode 0600 under a lock file (`offline-state.lock`) so two processes cannot lose each other's update; a stored bundle is the signed envelope re-armoured, never the raw text.
+  `~/Library/Application Support/tamga/...`, `%LOCALAPPDATA%\tamga\...`), written atomically with mode 0600 as `offline-state-js-v1.bin` (each SDK has its own file name, so two SDKs on one host for the same account and product never open each other's record; an explicit directory is unaffected) under a lock file (`offline-state.lock`) so two processes cannot lose each other's update; a stored bundle is the signed envelope re-armoured, never the raw text.
   Implement `StateBackend` (with `withLock`, if two writers can reach it) to keep it in the operating system's keychain (or a TPM-backed store) instead.
 - **One module system per process.** `@tamga/sdk/offline` shares its error classes with `@tamga/sdk`, so load
   both through the same format: both `import` or both `require`. Mixing them (the main entry as ESM and the
@@ -600,10 +603,26 @@ await activator.importBundle(bundleText);
   licence key before concluding that the file is damaged.
 - **Errors.** `OfflineError` carries `kind` and `code` (`OFFLINE_BUNDLE_INVALID`, `OFFLINE_NO_PENDING_REQUEST`,
   `OFFLINE_NONCE_MISMATCH`, `OFFLINE_BUNDLE_OUTDATED`, `OFFLINE_BUNDLE_REVOKED`, `OFFLINE_ALREADY_INSTALLED`,
-  `OFFLINE_RECEIPT_LIMIT`, `CLOCK_ROLLBACK`, `STATE_TAMPERED`, `STATE_MISSING`, `OFFLINE_REQUEST_TOO_LARGE`).
+  `OFFLINE_RECEIPT_LIMIT`, `CLOCK_ROLLBACK`, `STATE_TAMPERED`, `STATE_MISSING`, `OFFLINE_REQUEST_TOO_LARGE`,
+  `OFFLINE_CONFIG_INVALID`). The last two are SDK-local: `OFFLINE_REQUEST_TOO_LARGE` is a built request over 1536
+  bytes and `OFFLINE_CONFIG_INVALID` a field of the request being built that is not acceptable. Neither is the
+  server's own `OFFLINE_REQUEST_INVALID`, which only a server answer carries and this SDK never reports for a local failure.
   A bundle that fails up to its signature check is always the same opaque `OFFLINE_BUNDLE_INVALID`.
   Failures of the licence and machine files (`FINGERPRINT_MISMATCH`, an expired file, ...) are the
   `CheckoutError`s you already handle. The licence key never appears in an error, `toString`, `inspect` or JSON.
+- **What to do when.**
+
+  | You see | Do this |
+  | --- | --- |
+  | The page or server answers `OFFLINE_REQUEST_EXPIRED` (the request is more than 30 days old) | `discardPending()`, then create a new request. |
+  | The page or server answers `OFFLINE_REPLAY_EXPIRED`, or `importBundle` fails because the bundle has already expired | `discardPending()`, then `createRequest(...)` for a new request and take that one to the page. |
+  | `importBundle` throws `FILE_NOT_YET_VALID` (a `CheckoutError`) | The device clock is more than 60 s behind real time and the bundle is newer than it. Correct the device clock and import the same bundle again; a replay at the page returns the same bundle. |
+  | The page answers a receipt with `404` (the seat is already gone) or with another 4xx that cannot succeed later | `clearDeactivationReceipt(jti)`. An uncleared receipt still counts toward the 16-receipt cap (`OFFLINE_RECEIPT_LIMIT`). |
+- **Online deactivation can be refused.** `deleteMachine` with a licence-key credential can answer
+  `422 TRANSFER_LIMIT_EXCEEDED` once the policy's `max_transfers_per_year` is used up (`0` refuses every
+  licence-key deactivation). It is thrown as an `ApiError` whose `code` is `"TRANSFER_LIMIT_EXCEEDED"`
+  (this SDK has no dedicated class for it); it is never swallowed, so handle it where you deactivate. The
+  rollback `activateMachine` performs after a verdict other than `VALID` is covered by the server's exemption for a machine that was never used and was created minutes ago, so it needs no handling.
 
 **Residual risks (read before relying on it).** The state is sealed with a key the licence holder
 can derive, so the seal stops other users and casual edits, not the holder. Restoring an older copy of the
