@@ -3,8 +3,8 @@
 `offline-request-v1.json` and `offline-bundle-v1.json` are copied byte for byte (`cp`)
 from `tests/fixtures/` of the Tamga API repository, branch
 `feat/offline-activation-contract`, commit
-`c2fa94720af40891e6ac97e314a0f5057f932f56` (the PR-A1 branch tip when this was
-copied; **to be replaced by the merged PR-A1 commit** and re-checked byte for byte
+`c7fb0aeab97ae33968c0bc517ad54e3746cea048` (the PR-A1 branch tip when this was
+copied, after `valid_renew_without_exp` was regenerated; **to be replaced by the merged PR-A1 commit** and re-checked byte for byte
 when the orchestrator announces it). They are built by `generate_ml_dsa_vectors.py`
 with Python `cryptography`, an ML-DSA implementation independent of the server's
 aws-lc-rs and of this SDK, and a published, non-secret vector key. That key must
@@ -22,7 +22,7 @@ SHA-256 of the copies:
 
 ```
 1cb9793433e4b3b94ab0297e28e149255a47914adb8817965d8926829d42ec14  offline-request-v1.json
-20af33785c956817ba631df41f0096caaff156d09175b275692ed83139eb080f  offline-bundle-v1.json
+081d93ee528b37dbcfef91edf20422d23e9e36b64b640211acc18a6fa2643f6e  offline-bundle-v1.json
 57711932ea041e326b8bf06cfc1ac34bf994d3bc47699be51c981af78b8cfa52  server-bundles/manifest.json
 c98d9ecc929458ff32175caf5d992d681c56415efd52591eb59f4d63a7a68d94  server-bundles/activate_valid.req
 6a6cd2add75f0f94d44932517b2cccd9dc08378f841bcd19307e6d3f5105fcd3  server-bundles/activate_valid.tamga

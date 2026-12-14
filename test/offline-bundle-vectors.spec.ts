@@ -34,21 +34,8 @@ const file = JSON.parse(
   fingerprint: string;
 };
 
-/**
- * Vectors whose payload fails a cross-check the importer makes between the
- * signed envelope and the two files inside it, so the whole-bundle verification
- * below refuses them. Each entry is a defect of the vector file, not of this
- * SDK, and the test that pins it FAILS once the vector is fixed upstream: then
- * delete the entry. (Never skip it.)
- */
-const KNOWN_VECTOR_DEFECTS: ReadonlyMap<string, string> = new Map([
-  [
-    "valid_renew_without_exp",
-    "its machine file carries an exp while meta.exp is absent (docs/plans/21 A8 cross-check)",
-  ],
-]);
-
 const valid = file.cases.filter((c) => c.expect === "ok");
+
 /** An empty key set is a configuration error here, so the activator never reaches the bundle. */
 const CONFIG_REFUSED = new Set(["empty_trusted_set"]);
 const invalid = file.cases.filter((c) => c.expect !== "ok" && !CONFIG_REFUSED.has(c.name));
@@ -209,15 +196,7 @@ describe("whole-bundle verification of the valid vectors", () => {
     return activator.verifyInstalled();
   }
 
-  const sound = valid.filter((c) => !KNOWN_VECTOR_DEFECTS.has(c.name));
-
-  it.each(sound.map((c) => [c.name, c] as const))("%s verifies end to end with the vector's licence key and fingerprint", async (_name, c) => {
+  it.each(valid.map((c) => [c.name, c] as const))("%s verifies end to end with the vector's licence key and fingerprint", async (_name, c) => {
     await expect(verifyInstalledFromVector(c)).resolves.toMatchObject({ bundle: { jti: expect.any(String) } });
-  });
-
-  it.each([...KNOWN_VECTOR_DEFECTS])("pins the known defect of %s: still refused (%s)", async (name) => {
-    const c = valid.find((v) => v.name === name) as Case;
-    // Fails when the vector is regenerated correctly: remove its KNOWN_VECTOR_DEFECTS entry then.
-    await expect(verifyInstalledFromVector(c)).rejects.toMatchObject({ code: "OFFLINE_BUNDLE_INVALID", message: expect.stringContaining("expiry is not its machine file") });
   });
 });
