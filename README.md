@@ -533,7 +533,8 @@ browsers pass their own `StateBackend`. The example is
 [`docs/examples/offline-activation.ts`](docs/examples/offline-activation.ts).
 
 ```ts
-import { detectFingerprintSync, OfflineActivator, OfflineError, SigningKeySet } from "@tamga/sdk";
+import { detectFingerprintSync, SigningKeySet } from "@tamga/sdk";
+import { OfflineActivator, OfflineError } from "@tamga/sdk/offline";
 
 const activator = new OfflineActivator({
   accountId, productId,
@@ -548,9 +549,10 @@ let status;
 try {
   status = await activator.status();               // none | pending | installed | tombstoned
 } catch (error) {
-  // STATE_TAMPERED: the record is damaged (or the licence key is wrong: the two look alike).
-  // Starting a new activation is the recovery: it begins from an empty record.
   if (!(error instanceof OfflineError) || error.code !== "STATE_TAMPERED") throw error;
+  // The record is damaged, or the licence key is wrong: the two look the same. Starting over
+  // forgets the time mark, the revoked-bundle list and any outstanding receipt, so ask first.
+  if (!(await askOperator("The activation record cannot be read. Start a new activation?"))) throw error;
   status = { state: "none" as const };
 }
 if (status.state === "installed") {
@@ -558,7 +560,7 @@ if (status.state === "installed") {
 } else {
   const request = status.state === "pending"
     ? await activator.pendingRequest()
-    : await activator.createRequest("activate", { name: "Lab PC" }); // also the recovery from STATE_TAMPERED
+    : await activator.createRequest("activate", { name: "Lab PC" }); // also the (confirmed) recovery from STATE_TAMPERED
   // show request.url, or save request.fileBytes as request.fileName, for the customer
 }
 
