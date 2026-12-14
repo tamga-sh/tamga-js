@@ -43,9 +43,11 @@ import {
   livePending,
   MAX_OUTSTANDING_RECEIPTS,
   PENDING_IAT_SKEW_SECS,
+  RECEIPT_MAX_AGE_SECS,
   StateSealer,
   withTombstone,
   type OfflineStateRecord,
+  type PendingRecord,
   type StateBackend,
 } from "./state.js";
 
@@ -162,6 +164,8 @@ export interface OfflineReceipt {
   readonly jti: string;
   readonly licenseId: string;
   readonly machineId: string;
+  /** When the receipt was made (its `iat`), Unix seconds. A receipt older than 7 days is re-minted when shown again. */
+  readonly createdAt: number;
 }
 
 function wallClock(): number {
@@ -292,6 +296,16 @@ export class OfflineActivator {
     return run;
   }
 
+  /**
+   * The waiting request, if it is live at `sys`: not past the server's 30 days
+   * and not made more than 300 s after the later of `sys` and the stored mark.
+   * Unlike `#trustedNow` this never throws, so a status call still answers while
+   * the clock is behind.
+   */
+  #live(state: OfflineStateRecord, sys: number): PendingRecord | undefined {
+    return livePending(state, sys, Math.max(sys, state.high_water, this.#memoHighWater));
+  }
+
   /** One read of the system clock. */
   #now(): number {
     const value = this.#clock();
@@ -357,7 +371,7 @@ export class OfflineActivator {
   status(): Promise<OfflineStatus> {
     return this.#serial(async () => {
       const state = await this.#load();
-      const pending = livePending(state, this.#now());
+      const pending = this.#live(state, this.#now());
       const receiptOutstanding = state.receipts.length > 0;
       const stateName: OfflineStateName =
         state.installed !== undefined
@@ -390,7 +404,8 @@ export class OfflineActivator {
    */
   pendingRequest(): Promise<OfflineRequest> {
     return this.#serial(async () => {
-      const pending = livePending(await this.#load(), this.#now());
+      const state = await this.#load();
+      const pending = this.#live(state, this.#now());
       if (pending === undefined) throw OfflineError.noPendingRequest();
       return this.#showAgain(pending.kind, pending.text);
     });
@@ -411,14 +426,35 @@ export class OfflineActivator {
    * exactly as created. Empty when there is none.
    */
   pendingReceipts(): Promise<OfflineReceipt[]> {
-    return this.#serial(async () =>
-      (await this.#load()).receipts.map((r) => ({
+    return this.#serial(async () => {
+      const refreshed = await this.#refreshReceipts(await this.#load());
+      return refreshed.receipts.map((r) => ({
         request: this.#showAgain("deactivate", r.text),
         jti: r.jti,
         licenseId: r.license_id,
         machineId: r.machine_id,
-      })),
+        createdAt: r.created,
+      }));
+    });
+  }
+
+  /**
+   * Re-mints every stored receipt older than 7 days (fresh nonce and `iat`, same
+   * `jti`, licence and machine) and stores the result in one write, so a receipt
+   * is never shown after the server's 30-day freshness window has run down. A
+   * receipt is not touched while the clock reads before its creation.
+   */
+  async #refreshReceipts(state: OfflineStateRecord): Promise<OfflineStateRecord> {
+    const now = this.#now();
+    if (!state.receipts.some((r) => now - r.created > RECEIPT_MAX_AGE_SECS)) return state;
+    const receipts = state.receipts.map((r) =>
+      now - r.created > RECEIPT_MAX_AGE_SECS
+        ? { ...r, text: encodeOfflineRequest(this.#fields("deactivate", r.license_id, r.machine_id, undefined, now)).text, created: now }
+        : r,
     );
+    const next = { ...state, receipts };
+    await this.#save(next, false);
+    return next;
   }
 
   /**
@@ -495,7 +531,7 @@ export class OfflineActivator {
       }
       if (kind === "activate" && state.installed !== undefined) throw OfflineError.alreadyInstalled();
       const now = this.#now();
-      const waiting = livePending(state, now);
+      const waiting = this.#live(state, now);
       if (waiting !== undefined && waiting.kind === kind) return this.#showAgain(kind, waiting.text);
       let licenseId: string | null = this.#licenseId ?? null;
       let machineId: string | null = null;
@@ -528,7 +564,8 @@ export class OfflineActivator {
    */
   createDeactivationReceipt(): Promise<OfflineRequest> {
     return this.#serial(async () => {
-      const state = await this.#load();
+      const loaded = await this.#load();
+      const state = loaded.installed === undefined ? await this.#refreshReceipts(loaded) : loaded;
       const installed = state.installed;
       if (installed === undefined) {
         const last = state.receipts.at(-1);
@@ -651,7 +688,7 @@ export class OfflineActivator {
       // Revoked first: a deactivated bundle replayed later must say so, not "no request pending".
       if (state.tombstones.some((jti) => constantTimeEqual(jti, payload.meta.jti))) throw OfflineError.bundleRevoked();
       const sys = this.#now();
-      const pending = livePending(state, sys);
+      const pending = this.#live(state, sys);
       if (pending === undefined) throw OfflineError.noPendingRequest();
       if (
         pending.kind !== at.kind ||

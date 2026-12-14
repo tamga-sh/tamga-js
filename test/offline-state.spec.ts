@@ -150,6 +150,18 @@ describe("record helpers", () => {
     expect(livePending(state, 100 + PENDING_REQUEST_MAX_AGE_SECS + 1)).toBeUndefined();
     expect(livePending(emptyState(), 0)).toBeUndefined();
   });
+
+  it("drops a pending request created more than 300 s after the trusted time, and keeps one at exactly 300 s", () => {
+    const state = full();
+    expect(livePending(state, 100 - 300)).toBeDefined();
+    expect(livePending(state, 100 - 301)).toBeUndefined();
+  });
+
+  it("measures age on the system time and 'ahead' on the trusted time", () => {
+    const state = full();
+    expect(livePending(state, 100 - 1000, 100)).toBeDefined();
+    expect(livePending(state, 100 + PENDING_REQUEST_MAX_AGE_SECS + 1, 10 ** 9)).toBeUndefined();
+  });
 });
 
 describe("MemoryStateBackend", () => {

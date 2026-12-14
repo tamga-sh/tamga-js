@@ -113,10 +113,25 @@ export function emptyState(): OfflineStateRecord {
   return { v: RECORD_VERSION, receipts: [], tombstones: [], high_water: 0, writes: 0 };
 }
 
-/** The pending request unless it has waited longer than the server accepts one for. */
-export function livePending(state: OfflineStateRecord, now: number): PendingRecord | undefined {
+/** How far after the trusted time a pending request may have been created and still count. */
+export const PENDING_FUTURE_SKEW_SECS = 300;
+/** A stored deactivation receipt older than this is re-minted when it is shown again. */
+export const RECEIPT_MAX_AGE_SECS = 7 * 24 * 3600;
+
+/**
+ * The pending request, unless it has waited longer than the server accepts one
+ * for, or was created more than 300 s after `now` (made while the clock ran
+ * ahead: it would otherwise block every later import with a nonce mismatch).
+ * Age is measured on the system clock `now`; "ahead" on `trusted`, the later of
+ * the system clock and the stored time mark (so a clock that was set back, whose
+ * requests are still made at its own time, does not age them out).
+ */
+export function livePending(state: OfflineStateRecord, now: number, trusted: number = now): PendingRecord | undefined {
   const pending = state.pending;
-  return pending === undefined || now - pending.created > PENDING_REQUEST_MAX_AGE_SECS ? undefined : pending;
+  if (pending === undefined) return undefined;
+  if (now - pending.created > PENDING_REQUEST_MAX_AGE_SECS) return undefined;
+  if (pending.created - trusted > PENDING_FUTURE_SKEW_SECS) return undefined;
+  return pending;
 }
 
 /** The state with `jti` appended to the revoked list (only the last {@link MAX_TOMBSTONES} are kept). */

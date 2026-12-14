@@ -226,6 +226,30 @@ describe("requests", () => {
     expect(await offlineCode(h.activator.pendingRequest())).toBe("OFFLINE_NO_PENDING_REQUEST");
   });
 
+  it("does not treat a request made while the clock ran ahead as live (A23)", async () => {
+    const h = harness();
+    h.clock.now = T0 + 1000;
+    const early = await h.activator.createRequest("activate");
+    const earlyBundle = await h.bundle(early);
+    h.clock.now = T0;
+    expect(await h.activator.status()).toEqual({ state: "none", receiptOutstanding: false });
+    expect(await offlineCode(h.activator.pendingRequest())).toBe("OFFLINE_NO_PENDING_REQUEST");
+    expect(await offlineCode(h.activator.importBundle(earlyBundle))).toBe("OFFLINE_NO_PENDING_REQUEST");
+    const replacement = await h.activator.createRequest("activate");
+    expect(replacement.text).not.toBe(early.text);
+    await expect(h.activator.importBundle(await h.bundle(replacement))).resolves.toBeDefined();
+  });
+
+  it("keeps a request that is at most 300 seconds ahead of the trusted time (A23)", async () => {
+    const h = harness();
+    h.clock.now = T0 + 300;
+    const request = await h.activator.createRequest("activate");
+    h.clock.now = T0;
+    expect((await h.activator.pendingRequest()).text).toBe(request.text);
+    h.clock.now = T0 - 1;
+    expect(await offlineCode(h.activator.pendingRequest())).toBe("OFFLINE_NO_PENDING_REQUEST");
+  });
+
   it("refuses to build a deactivate request through createRequest", async () => {
     const h = harness();
     const error = await caught(h.activator.createRequest("deactivate" as never));
@@ -721,6 +745,83 @@ describe("deactivation", () => {
     await seed(h, { ...(await peek(h)), pending });
     await h.restart().createDeactivationReceipt();
     expect((await peek(h)).pending?.kind).toBe("activate");
+  });
+
+  describe("a receipt that waits (A21)", () => {
+    const WEEK = 7 * DAY;
+
+    async function deactivated(): Promise<{ h: Harness; first: string; jti: string }> {
+      const h = harness();
+      await activate(h);
+      const first = (await h.activator.createDeactivationReceipt()).text;
+      return { h, first, jti: (await peek(h)).receipts[0]?.jti as string };
+    }
+
+    it("exposes when each receipt was made", async () => {
+      const { h } = await deactivated();
+      expect((await h.activator.pendingReceipts())[0]?.createdAt).toBe(T0);
+    });
+
+    it("is shown as it was for a week, then re-minted: new nonce and iat, same jti, licence and machine", async () => {
+      const { h, first, jti } = await deactivated();
+      h.clock.now = T0 + WEEK;
+      expect((await h.activator.pendingReceipts())[0]?.request.text).toBe(first);
+      const writes = h.backend.stores;
+      h.clock.now = T0 + WEEK + 1;
+      const [fresh] = await h.activator.pendingReceipts();
+      expect(fresh?.request.text).not.toBe(first);
+      expect(fresh).toMatchObject({ jti, licenseId: TEST_DEFAULTS.licenseId, machineId: TEST_DEFAULTS.machineId, createdAt: T0 + WEEK + 1 });
+      const payload = JSON.parse(Buffer.from((fresh?.request.text as string).slice(5), "base64url").toString()) as Record<string, unknown>;
+      const old = JSON.parse(Buffer.from(first.slice(5), "base64url").toString()) as Record<string, unknown>;
+      expect(payload).toMatchObject({ kind: "deactivate", license_id: TEST_DEFAULTS.licenseId, machine_id: TEST_DEFAULTS.machineId, iat: T0 + WEEK + 1 });
+      expect(payload.nonce).not.toBe(old.nonce);
+      expect(h.backend.stores).toBe(writes + 1);
+      const stored = (await peek(h)).receipts;
+      expect(stored).toHaveLength(1);
+      expect(stored[0]).toMatchObject({ jti, text: fresh?.request.text, created: T0 + WEEK + 1 });
+      // The fresh receipt is then shown as it is, without another write.
+      expect((await h.restart().pendingReceipts())[0]?.request.text).toBe(fresh?.request.text);
+      expect(h.backend.stores).toBe(writes + 1);
+    });
+
+    it("is re-minted when createDeactivationReceipt shows it again with nothing installed", async () => {
+      const { h, first } = await deactivated();
+      h.clock.now = T0 + WEEK + 5;
+      const again = await h.activator.createDeactivationReceipt();
+      expect(again.text).not.toBe(first);
+      expect((await peek(h)).receipts[0]?.text).toBe(again.text);
+    });
+
+    it("re-mints every stale receipt in one write and leaves a young one alone", async () => {
+      const { h } = await deactivated();
+      h.clock.now = T0 + 5 * DAY;
+      await activate(h, { claims: { iat: h.clock.now } });
+      const young = (await h.activator.createDeactivationReceipt()).text;
+      const before = (await peek(h)).receipts;
+      h.clock.now = T0 + WEEK + 10;
+      const writes = h.backend.stores;
+      const shown = await h.activator.pendingReceipts();
+      expect(shown[0]?.request.text).not.toBe(before[0]?.text);
+      expect(shown[1]?.request.text).toBe(young);
+      expect(h.backend.stores).toBe(writes + 1);
+      h.clock.now = T0 + 5 * DAY + WEEK + 1;
+      const later = await h.activator.pendingReceipts();
+      expect(later[1]?.request.text).not.toBe(young);
+      expect(later.map((r) => r.jti)).toEqual(before.map((r) => r.jti));
+    });
+
+    it("does not re-mint when the clock is behind the receipt", async () => {
+      const { h, first } = await deactivated();
+      h.clock.now = T0 - 10 * DAY;
+      expect((await h.activator.pendingReceipts())[0]?.request.text).toBe(first);
+    });
+
+    it("does not re-mint a waiting activation or renewal (a bundle for its nonce may be in flight)", async () => {
+      const h = harness();
+      const request = await h.activator.createRequest("activate");
+      h.clock.now = T0 + 20 * DAY;
+      expect((await h.activator.pendingRequest()).text).toBe(request.text);
+    });
   });
 
   it("refuses the 17th receipt and leaves the installed bundle untouched (A3b)", async () => {

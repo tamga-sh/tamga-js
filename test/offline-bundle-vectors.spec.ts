@@ -119,7 +119,26 @@ describe("bundle vectors", () => {
         messages.add((error as Error).message);
       }
     }
-    expect([...messages]).toHaveLength(1);
+    expect([...messages]).toEqual([OfflineError.bundleInvalid().message]);
+  });
+
+  it("gives every vector that fails at or before the signature the bare OFFLINE_BUNDLE_INVALID, with no detail and no cause (A24)", () => {
+    const early = invalid.filter((v) => !SIGNED_SHAPE_FAULTS.has(v.name));
+    for (const name of ["signed_with_empty_context", "signed_by_a_key_not_in_the_set"]) {
+      expect(early.map((v) => v.name), name).toContain(name);
+    }
+    for (const c of early) {
+      let error: unknown;
+      try {
+        open(c);
+      } catch (thrown) {
+        error = thrown;
+      }
+      expect(error, c.name).toBeInstanceOf(OfflineError);
+      expect((error as OfflineError).message, c.name).toBe(OfflineError.bundleInvalid().message);
+      expect((error as OfflineError).kind, c.name).toBe("bundle-invalid");
+      expect((error as OfflineError).cause, c.name).toBeUndefined();
+    }
   });
 
   it("gives a signed-but-malformed payload the same code with a message that quotes no value", () => {
