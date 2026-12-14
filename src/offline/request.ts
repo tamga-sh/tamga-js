@@ -272,7 +272,9 @@ export function normalizePageBaseUrl(raw: string): string {
   ) {
     throw OfflineError.config("pageBaseUrl must be an http(s) URL without credentials, query or fragment");
   }
-  return raw.replace(/\/+$/, "");
+  let end = raw.length;
+  while (end > 0 && raw.charCodeAt(end - 1) === 0x2f) end -= 1;
+  return raw.slice(0, end);
 }
 
 /**

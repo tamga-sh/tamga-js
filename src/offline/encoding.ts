@@ -28,7 +28,10 @@ export function sha256Hex(text: string): string {
 
 /** base64url (RFC 4648 §5) without padding. */
 export function base64UrlEncode(bytes: Uint8Array): string {
-  return base64Encode(bytes).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  const text = base64Encode(bytes).replaceAll("+", "-").replaceAll("/", "_");
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 0x3d) end -= 1;
+  return text.slice(0, end);
 }
 
 const BASE64URL_NO_PAD = /^[A-Za-z0-9_-]*$/;

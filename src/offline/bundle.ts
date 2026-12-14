@@ -66,7 +66,7 @@ export interface OfflineBundlePayload {
 }
 
 const ASCII_WHITESPACE = /[ \t\r\n\f]/g;
-const ARMOUR_TRIM = /^[ \t\r\n\f]+|[ \t\r\n\f]+$/g;
+const isAsciiWhitespace = (code: number): boolean => code === 0x20 || (code >= 0x09 && code <= 0x0d);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -74,7 +74,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** The text with ASCII whitespace stripped from both ends. Never alters the inside. */
 export function trimBundleText(text: string): string {
-  return text.replace(ARMOUR_TRIM, "");
+  let start = 0;
+  let end = text.length;
+  while (start < end && isAsciiWhitespace(text.charCodeAt(start))) start += 1;
+  while (end > start && isAsciiWhitespace(text.charCodeAt(end - 1))) end -= 1;
+  return text.slice(start, end);
 }
 
 /**
