@@ -276,6 +276,14 @@ describe("requests", () => {
     expect(h.backend.stores).toBe(0);
   });
 
+  it("names a field failure OFFLINE_CONFIG_INVALID and never reports the wire code OFFLINE_REQUEST_INVALID (A47)", async () => {
+    const h = harness();
+    const error = (await caught(h.activator.createRequest("activate", { name: "bad\u0007name" }))) as OfflineError;
+    expect(error.kind).toBe("invalid-request");
+    expect(error.code).toBe("OFFLINE_CONFIG_INVALID");
+    expect(error.message).not.toContain("OFFLINE_REQUEST_INVALID");
+  });
+
   it("reports a request over 1536 bytes as OFFLINE_REQUEST_TOO_LARGE", async () => {
     const h = harness({ fingerprint: "f".repeat(255) });
     const big = { name: "n".repeat(255), hostname: "h".repeat(255), platform: "p".repeat(255) };

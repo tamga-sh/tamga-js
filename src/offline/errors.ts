@@ -39,7 +39,8 @@ export type OfflineErrorCode =
   | "CLOCK_ROLLBACK"
   | "STATE_TAMPERED"
   | "STATE_MISSING"
-  | "OFFLINE_REQUEST_TOO_LARGE";
+  | "OFFLINE_REQUEST_TOO_LARGE"
+  | "OFFLINE_CONFIG_INVALID";
 
 const CODES: Partial<Record<OfflineErrorKind, OfflineErrorCode>> = {
   "bundle-invalid": "OFFLINE_BUNDLE_INVALID",
@@ -53,15 +54,20 @@ const CODES: Partial<Record<OfflineErrorKind, OfflineErrorCode>> = {
   "state-tampered": "STATE_TAMPERED",
   "state-missing": "STATE_MISSING",
   "request-too-large": "OFFLINE_REQUEST_TOO_LARGE",
+  "invalid-request": "OFFLINE_CONFIG_INVALID",
 };
 
 /**
  * An offline-activation step failed. Match on {@link OfflineError.kind} or
  * {@link OfflineError.code}, never on the message.
  *
- * `invalid-request`, `config` and `backend` have no cross-SDK code: the first
- * two are the caller's bug found before any I/O, the third is a state backend
- * that could not read or write (its own error is the `cause`).
+ * `invalid-request` (a field of the request being built is not acceptable) is
+ * the SDK-local `OFFLINE_CONFIG_INVALID`, and a request over 1536 bytes is
+ * `OFFLINE_REQUEST_TOO_LARGE`: neither is ever the server's own wire code
+ * `OFFLINE_REQUEST_INVALID`, which only a server answer carries. `config` and
+ * `backend` have no code: the first is the caller's bug found before any I/O,
+ * the second a state backend that could not read or write (its own error is the
+ * `cause`).
  *
  * Messages name the problem, never a value: the licence key and the request's
  * contents are not in any error.
@@ -77,7 +83,7 @@ export class OfflineError extends TamgaError {
     if (options?.cause !== undefined) this.cause = options.cause;
   }
 
-  /** The cross-SDK error code, or `undefined` for `invalid-request`, `config` and `backend`. */
+  /** The cross-SDK error code, or `undefined` for `config` and `backend`. */
   get code(): OfflineErrorCode | undefined {
     return CODES[this.kind];
   }
