@@ -19,7 +19,8 @@ const root = dirname(fileURLToPath(import.meta.url));
  * There are two bundles. The Node bundle (`index.*`) holds the hardware readers
  * and the native ML-DSA-87 lookup. The browser bundle (`index.browser.*`) is the
  * same code with `src/hardware/runtime.ts` swapped for `runtime.browser.ts` and
- * `src/crypto/mlDsaNative.ts` for `mlDsaNative.browser.ts`, so it contains no
+ * `src/crypto/mlDsaNative.ts` for `mlDsaNative.browser.ts` and `src/offline/nodeFs.ts` for
+ * `nodeFs.browser.ts`, so it contains no
  * `node:fs`, no `node:module`, no `getBuiltinModule` and no `koffi`; the `browser` condition in
  * package.json's `exports` selects it, and `scripts/bundle-check.mjs` proves
  * the result. Both share one set of declaration files, because the public types
@@ -37,6 +38,8 @@ const HARDWARE_DIR = resolve(root, "src/hardware");
 const BROWSER_RUNTIME = resolve(root, "src/hardware/runtime.browser.ts");
 const CRYPTO_DIR = resolve(root, "src/crypto");
 const BROWSER_ML_DSA_NATIVE = resolve(root, "src/crypto/mlDsaNative.browser.ts");
+const OFFLINE_DIR = resolve(root, "src/offline");
+const BROWSER_OFFLINE_NODE_FS = resolve(root, "src/offline/nodeFs.browser.ts");
 
 export default defineConfig([
   {
@@ -69,6 +72,9 @@ export default defineConfig([
           );
           build.onResolve({ filter: /^\.\/mlDsaNative\.js$/ }, (args) =>
             resolve(args.resolveDir) === CRYPTO_DIR ? { path: BROWSER_ML_DSA_NATIVE } : undefined,
+          );
+          build.onResolve({ filter: /^\.\/nodeFs\.js$/ }, (args) =>
+            resolve(args.resolveDir) === OFFLINE_DIR ? { path: BROWSER_OFFLINE_NODE_FS } : undefined,
           );
         },
       },

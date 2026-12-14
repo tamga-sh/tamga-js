@@ -1,0 +1,341 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { OfflineError } from "../src/offline/errors.js";
+import { defaultOfflineStateDirFor, FileStateBackend } from "../src/offline/fileBackend.js";
+import {
+  FileStore,
+  MAX_STATE_FILE_BYTES,
+  RENAME_ATTEMPTS,
+  RENAME_RETRY_DELAY_MS,
+  STATE_FILE_NAME,
+} from "../src/offline/fileStore.js";
+import type { OfflineNodeRuntime } from "../src/offline/nodeFs.js";
+
+const posix = process.platform !== "win32";
+const ACCOUNT = "01936f3e-0000-7000-8000-00000000a001";
+const PRODUCT = "01936f3e-0000-7000-8000-00000000d001";
+
+let root: string;
+
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "tamga-offline-"));
+});
+
+afterEach(() => {
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+function runtime(overrides: Partial<OfflineNodeRuntime> = {}): OfflineNodeRuntime {
+  return { fs, path, os, platform: process.platform, env: process.env, ...overrides };
+}
+
+function errno(code: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(code), { code });
+}
+
+async function failure(promise: Promise<unknown>): Promise<OfflineError> {
+  try {
+    await promise;
+  } catch (error) {
+    expect(error).toBeInstanceOf(OfflineError);
+    return error as OfflineError;
+  }
+  throw new Error("expected a rejection");
+}
+
+function codeOf(action: () => unknown): string | undefined {
+  try {
+    action();
+  } catch (error) {
+    return (error as OfflineError).code;
+  }
+  return "no error";
+}
+
+describe("FileStateBackend", () => {
+  it("loads nothing before the first store and creates nothing on construction", async () => {
+    const dir = path.join(root, "state");
+    const backend = new FileStateBackend(dir);
+    expect(await backend.load()).toBeUndefined();
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  it("stores and loads bytes, replacing the previous record", async () => {
+    const backend = new FileStateBackend(path.join(root, "a", "b"));
+    await backend.store(Uint8Array.from([1, 2, 3]));
+    await backend.store(Uint8Array.from([4, 5]));
+    expect(await backend.load()).toEqual(Uint8Array.from([4, 5]));
+  });
+
+  it("keeps an empty record apart from a missing one", async () => {
+    const backend = new FileStateBackend(root);
+    await backend.store(new Uint8Array(0));
+    expect(await backend.load()).toEqual(new Uint8Array(0));
+  });
+
+  it("refuses an empty directory", () => {
+    expect(() => new FileStateBackend("")).toThrow(OfflineError);
+  });
+
+  it.runIf(posix)("creates the directory 0700 and the file 0600", async () => {
+    const dir = path.join(root, "x", "y");
+    await new FileStateBackend(dir).store(Uint8Array.from([1]));
+    expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+    expect(fs.statSync(path.join(dir, STATE_FILE_NAME)).mode & 0o777).toBe(0o600);
+  });
+
+  it.runIf(posix)("does not re-chmod a directory that already exists", async () => {
+    fs.chmodSync(root, 0o750);
+    await new FileStateBackend(root).store(Uint8Array.from([1]));
+    expect(fs.statSync(root).mode & 0o777).toBe(0o750);
+  });
+
+  it("leaves no temporary file behind after a write", async () => {
+    await new FileStateBackend(root).store(Uint8Array.from([1]));
+    expect(fs.readdirSync(root)).toEqual([STATE_FILE_NAME]);
+  });
+});
+
+describe("hostile entries at the state path", () => {
+  it.runIf(posix)("reports a symbolic link as STATE_TAMPERED and never follows it", async () => {
+    const secret = path.join(root, "secret");
+    fs.writeFileSync(secret, "do not read");
+    fs.symlinkSync(secret, path.join(root, STATE_FILE_NAME));
+    expect((await failure(new FileStateBackend(root).load())).code).toBe("STATE_TAMPERED");
+    expect(fs.readFileSync(secret, "utf8")).toBe("do not read");
+  });
+
+  it.runIf(posix)("reports a dangling symbolic link as STATE_TAMPERED", async () => {
+    fs.symlinkSync(path.join(root, "nowhere"), path.join(root, STATE_FILE_NAME));
+    expect((await failure(new FileStateBackend(root).load())).code).toBe("STATE_TAMPERED");
+  });
+
+  it("reports a directory as STATE_TAMPERED on load", async () => {
+    fs.mkdirSync(path.join(root, STATE_FILE_NAME));
+    expect((await failure(new FileStateBackend(root).load())).code).toBe("STATE_TAMPERED");
+  });
+
+  it("fails a store over a directory, names the path, asks for its removal and never deletes it", async () => {
+    const entry = path.join(root, STATE_FILE_NAME);
+    fs.mkdirSync(entry);
+    fs.writeFileSync(path.join(entry, "keep"), "x");
+    const error = await failure(new FileStateBackend(root).store(Uint8Array.from([1])));
+    expect(error.code).not.toBe("STATE_TAMPERED");
+    expect(error.message).toContain(entry);
+    expect(error.message).toMatch(/remove/i);
+    expect(fs.readFileSync(path.join(entry, "keep"), "utf8")).toBe("x");
+  });
+
+  it("reports an oversize file as STATE_TAMPERED without reading it into memory", async () => {
+    fs.writeFileSync(path.join(root, STATE_FILE_NAME), Buffer.alloc(MAX_STATE_FILE_BYTES + 1));
+    expect((await failure(new FileStateBackend(root).load())).code).toBe("STATE_TAMPERED");
+  });
+
+  it("accepts a file of exactly the cap", async () => {
+    fs.writeFileSync(path.join(root, STATE_FILE_NAME), Buffer.alloc(MAX_STATE_FILE_BYTES, 7));
+    expect((await new FileStateBackend(root).load())?.length).toBe(MAX_STATE_FILE_BYTES);
+  });
+
+  it.runIf(posix)("detects a swap between the check and the open", () => {
+    const file = path.join(root, STATE_FILE_NAME);
+    fs.writeFileSync(file, "genuine");
+    const elsewhere = path.join(root, "other");
+    fs.writeFileSync(elsewhere, "swapped");
+    const store = new FileStore(runtime(), root, {
+      afterLstat: () => {
+        fs.rmSync(file);
+        fs.renameSync(elsewhere, file);
+      },
+    });
+    expect(codeOf(() => store.load())).toBe("STATE_TAMPERED");
+  });
+
+  it("reports a parent that is a file as missing, not as damage", () => {
+    const blocker = path.join(root, "file");
+    fs.writeFileSync(blocker, "x");
+    expect(new FileStore(runtime(), path.join(blocker, "sub")).load()).toBeUndefined();
+  });
+});
+
+describe("temporary files", () => {
+  const stale = (name: string, ageSeconds: number): string => {
+    const file = path.join(root, name);
+    fs.writeFileSync(file, "leftover");
+    const when = new Date(Date.now() - ageSeconds * 1000);
+    fs.utimesSync(file, when, when);
+    return file;
+  };
+
+  it("sweeps this backend's own temp files older than 60 s, and only those", async () => {
+    const old = stale(".state-deadbeef.tmp", 120);
+    const young = stale(".state-cafe0000.tmp", 5);
+    const foreign = stale("unrelated.tmp", 3600);
+    const other = stale(".state-notours.bak", 3600);
+    await new FileStateBackend(root).store(Uint8Array.from([1]));
+    expect(fs.existsSync(old)).toBe(false);
+    expect(fs.existsSync(young)).toBe(true);
+    expect(fs.existsSync(foreign)).toBe(true);
+    expect(fs.existsSync(other)).toBe(true);
+  });
+
+  it.runIf(posix)("never deletes a directory that looks like a temp file", async () => {
+    const dir = path.join(root, ".state-aaaa.tmp");
+    fs.mkdirSync(dir);
+    const when = new Date(Date.now() - 3600_000);
+    fs.utimesSync(dir, when, when);
+    await new FileStateBackend(root).store(Uint8Array.from([1]));
+    expect(fs.existsSync(dir)).toBe(true);
+  });
+
+  it("removes its own temp file when the rename fails, and reports a backend error", async () => {
+    const failing = { ...fs, renameSync: () => { throw errno("EXDEV"); } } as unknown as typeof fs;
+    const store = new FileStore(runtime({ fs: failing }), root);
+    const error = await failure(store.store(Uint8Array.from([1])));
+    expect(error.code).not.toBe("STATE_TAMPERED");
+    expect(fs.readdirSync(root)).toEqual([]);
+  });
+});
+
+describe("the rename on Windows", () => {
+  function flaky(failures: number, code: string): { runtime: OfflineNodeRuntime; calls: () => number } {
+    let calls = 0;
+    const wrapped = {
+      ...fs,
+      renameSync: (from: string, to: string) => {
+        calls += 1;
+        if (calls <= failures) throw errno(code);
+        fs.renameSync(from, to);
+      },
+    } as unknown as typeof fs;
+    return { runtime: runtime({ fs: wrapped, platform: "win32" }), calls: () => calls };
+  }
+
+  it.each(["EPERM", "EBUSY", "EACCES"])("retries %s and lands the write", async (code) => {
+    const { runtime: rt, calls } = flaky(RENAME_ATTEMPTS - 1, code);
+    const sleep = vi.fn(() => Promise.resolve());
+    await new FileStore(rt, root, { sleep }).store(Uint8Array.from([9]));
+    expect(calls()).toBe(RENAME_ATTEMPTS);
+    expect(sleep).toHaveBeenCalledTimes(RENAME_ATTEMPTS - 1);
+    expect(sleep).toHaveBeenCalledWith(RENAME_RETRY_DELAY_MS);
+    expect(fs.readFileSync(path.join(root, STATE_FILE_NAME))).toEqual(Buffer.from([9]));
+  });
+
+  it("gives up after 5 attempts and removes the temp file", async () => {
+    const { runtime: rt, calls } = flaky(100, "EPERM");
+    const error = await failure(new FileStore(rt, root, { sleep: () => Promise.resolve() }).store(Uint8Array.from([9])));
+    expect(calls()).toBe(RENAME_ATTEMPTS);
+    expect(error.message).toMatch(/replace the state file/);
+    expect(fs.readdirSync(root)).toEqual([]);
+  });
+
+  it("does not retry other errors", async () => {
+    const { runtime: rt, calls } = flaky(100, "ENOSPC");
+    await failure(new FileStore(rt, root, { sleep: () => Promise.resolve() }).store(Uint8Array.from([9])));
+    expect(calls()).toBe(1);
+  });
+
+  it("does not retry on another platform", async () => {
+    const { runtime: rt, calls } = flaky(100, "EPERM");
+    await failure(new FileStore({ ...rt, platform: "linux" }, root, { sleep: () => Promise.resolve() }).store(Uint8Array.from([9])));
+    expect(calls()).toBe(1);
+  });
+});
+
+describe("the directory fsync", () => {
+  it("never turns a landed write into an error", async () => {
+    const wrapped = {
+      ...fs,
+      openSync: (target: string, flags: number, mode?: number) => {
+        if (target === root && flags === fs.constants.O_RDONLY) throw errno("EACCES");
+        return fs.openSync(target, flags, mode);
+      },
+    } as unknown as typeof fs;
+    await new FileStore(runtime({ fs: wrapped }), root).store(Uint8Array.from([3]));
+    expect(fs.readFileSync(path.join(root, STATE_FILE_NAME))).toEqual(Buffer.from([3]));
+  });
+
+  it("is skipped on Windows", async () => {
+    const opened: string[] = [];
+    const wrapped = {
+      ...fs,
+      openSync: (target: string, flags: number, mode?: number) => {
+        opened.push(target);
+        return fs.openSync(target, flags, mode);
+      },
+    } as unknown as typeof fs;
+    await new FileStore(runtime({ fs: wrapped, platform: "win32" }), root, { sleep: () => Promise.resolve() }).store(Uint8Array.from([3]));
+    expect(opened).not.toContain(root);
+  });
+});
+
+describe("a write that fails halfway", () => {
+  it("leaves the previous record intact and no temp file", async () => {
+    const store = new FileStore(runtime(), root);
+    await store.store(Uint8Array.from([1, 1, 1]));
+    const wrapped = {
+      ...fs,
+      fsyncSync: () => {
+        throw errno("EIO");
+      },
+    } as unknown as typeof fs;
+    const broken = new FileStore(runtime({ fs: wrapped }), root);
+    expect((await failure(broken.store(Uint8Array.from([2, 2])))).message).toMatch(/write the state file/);
+    expect(store.load()).toEqual(Uint8Array.from([1, 1, 1]));
+    expect(fs.readdirSync(root)).toEqual([STATE_FILE_NAME]);
+  });
+});
+
+describe("the default state directory", () => {
+  const host = (platform: string, env: Record<string, string>, home = "/home/u"): Parameters<typeof defaultOfflineStateDirFor>[0] => ({
+    platform,
+    env,
+    homedir: () => home,
+    path: platform === "win32" ? path.win32 : path.posix,
+  });
+
+  it("is $XDG_DATA_HOME/tamga/<account>/<product> on Linux", () => {
+    expect(defaultOfflineStateDirFor(host("linux", { XDG_DATA_HOME: "/data" }), ACCOUNT, PRODUCT)).toBe(`/data/tamga/${ACCOUNT}/${PRODUCT}`);
+  });
+
+  it("falls back to ~/.local/share on Linux, also for a relative XDG_DATA_HOME", () => {
+    expect(defaultOfflineStateDirFor(host("linux", {}), ACCOUNT, PRODUCT)).toBe(`/home/u/.local/share/tamga/${ACCOUNT}/${PRODUCT}`);
+    expect(defaultOfflineStateDirFor(host("linux", { XDG_DATA_HOME: "relative" }), ACCOUNT, PRODUCT)).toBe(
+      `/home/u/.local/share/tamga/${ACCOUNT}/${PRODUCT}`,
+    );
+  });
+
+  it("is ~/Library/Application Support/tamga/... on macOS, whatever XDG says", () => {
+    expect(defaultOfflineStateDirFor(host("darwin", { XDG_DATA_HOME: "/data" }), ACCOUNT, PRODUCT)).toBe(
+      `/home/u/Library/Application Support/tamga/${ACCOUNT}/${PRODUCT}`,
+    );
+  });
+
+  it("is %LOCALAPPDATA%\\tamga\\... on Windows and needs LOCALAPPDATA", () => {
+    expect(defaultOfflineStateDirFor(host("win32", { LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local" }), ACCOUNT, PRODUCT)).toBe(
+      `C:\\Users\\u\\AppData\\Local\\tamga\\${ACCOUNT}\\${PRODUCT}`,
+    );
+    expect(() => defaultOfflineStateDirFor(host("win32", {}), ACCOUNT, PRODUCT)).toThrow(OfflineError);
+  });
+
+  it.each(["ios", "android"])("has none on %s", (platform) => {
+    expect(() => defaultOfflineStateDirFor(host(platform, {}), ACCOUNT, PRODUCT)).toThrow(/pass a StateBackend/);
+  });
+
+  it("needs a home directory", () => {
+    expect(() => defaultOfflineStateDirFor(host("linux", {}, ""), ACCOUNT, PRODUCT)).toThrow(OfflineError);
+    expect(() =>
+      defaultOfflineStateDirFor({ ...host("linux", {}), homedir: () => { throw new Error("no home"); } }, ACCOUNT, PRODUCT),
+    ).toThrow(OfflineError);
+  });
+
+  it.each([["../x", PRODUCT], [ACCOUNT, "x/../y"], [ACCOUNT.toUpperCase(), PRODUCT]])(
+    "refuses ids that are not lower-case UUIDs, so they cannot climb out of the directory (%s, %s)",
+    (account, product) => {
+      expect(() => defaultOfflineStateDirFor(host("linux", {}), account, product)).toThrow(OfflineError);
+    },
+  );
+});
