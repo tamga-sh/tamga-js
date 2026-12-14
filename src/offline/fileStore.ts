@@ -23,8 +23,6 @@
  *   the path and asks for its removal.
  */
 
-import type { Stats } from "node:fs";
-
 import { OfflineError } from "./errors.js";
 import type { OfflineNodeRuntime } from "./nodeFs.js";
 
