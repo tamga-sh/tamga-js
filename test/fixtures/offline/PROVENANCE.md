@@ -1,11 +1,11 @@
 # Offline-activation conformance vectors (module 21)
 
 `offline-request-v1.json` and `offline-bundle-v1.json` are copied byte for byte (`cp`)
-from `tests/fixtures/` of the Tamga API repository, branch
-`feat/offline-activation-contract`, commit
-`c7fb0aeab97ae33968c0bc517ad54e3746cea048` (the PR-A1 branch tip when this was
-copied, after `valid_renew_without_exp` was regenerated; **to be replaced by the merged PR-A1 commit** and re-checked byte for byte
-when the orchestrator announces it). They are built by `generate_ml_dsa_vectors.py`
+from `tests/fixtures/` of the Tamga API repository, `main` at the merged PR-A1
+commit `75d878416fa127e7bcaafadb7d57d39adb5365db`. They were re-checked against that
+commit with `cmp` and are identical to the copies taken earlier from the PR-A1 branch
+(`c7fb0aeab97ae33968c0bc517ad54e3746cea048`, after `valid_renew_without_exp` was regenerated).
+They are built by `generate_ml_dsa_vectors.py`
 with Python `cryptography`, an ML-DSA implementation independent of the server's
 aws-lc-rs and of this SDK, and a published, non-secret vector key. That key must
 never appear in a production key set.
