@@ -23,6 +23,7 @@
  *   the path and asks for its removal.
  */
 
+import type { Stats } from "node:fs";
 import { OfflineError } from "./errors.js";
 import type { OfflineNodeRuntime } from "./nodeFs.js";
 
@@ -191,8 +192,14 @@ export class FileStore {
     const started = now();
     for (;;) {
       try {
-        const fd = fs.openSync(lock, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+        // O_EXCL already refuses a link at the path; O_NOFOLLOW says so for the platforms that have it.
+        const fd = fs.openSync(
+          lock,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0),
+          0o600,
+        );
         try {
+          if (!fs.fstatSync(fd).isFile()) throw OfflineError.backend(`${lock} is not a regular file; remove it and try again`);
           fs.writeSync(fd, token);
         } finally {
           fs.closeSync(fd);
@@ -200,20 +207,21 @@ export class FileStore {
         break;
       } catch (error) {
         const code = errnoCode(error);
+        if (error instanceof OfflineError) throw error;
         const busy = code === "EEXIST" || (platform === "win32" && TRANSIENT_WINDOWS_CODES.has(code ?? ""));
         if (!busy) throw OfflineError.backend("could not lock the state", error);
       }
-      let age: number;
+      let seen: Stats;
       try {
-        const info = fs.lstatSync(lock);
-        if (!info.isFile()) throw OfflineError.backend(`${lock} is not a regular file; remove it and try again`);
-        age = now() - info.mtimeMs;
+        seen = fs.lstatSync(lock);
+        if (!seen.isFile()) throw OfflineError.backend(`${lock} is not a regular file; remove it and try again`);
       } catch (error) {
         if (error instanceof OfflineError) throw error;
         continue; // released between the open and the stat
       }
-      if (age > LOCK_STALE_MS) {
-        this.#removeQuietly(lock);
+      if (now() - seen.mtimeMs > LOCK_STALE_MS) {
+        // Only the very file that was judged stale: another waiter may have broken it and taken a fresh one since.
+        this.#removeIfUnchanged(lock, seen);
         continue;
       }
       if (now() - started >= LOCK_TIMEOUT_MS) {
@@ -224,11 +232,37 @@ export class FileStore {
     try {
       return await task();
     } finally {
+      this.#releaseLock(lock, token);
+    }
+  }
+
+  /** Removes the lock only if it is still the regular file this call created, read without following a link. */
+  #releaseLock(lock: string, token: string): void {
+    const { fs } = this.#runtime;
+    try {
+      const fd = fs.openSync(lock, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+      let mine = false;
       try {
-        if (fs.readFileSync(lock, "utf8") === token) fs.unlinkSync(lock);
-      } catch {
-        // A lock that cannot be removed is broken as stale by the next holder; the work already landed.
+        if (fs.fstatSync(fd).isFile()) {
+          const buffer = new Uint8Array(token.length + 1);
+          const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+          mine = new TextDecoder().decode(buffer.subarray(0, read)) === token;
+        }
+      } finally {
+        fs.closeSync(fd);
       }
+      if (mine) fs.unlinkSync(lock);
+    } catch {
+      // A lock that cannot be removed is broken as stale by the next holder; the work already landed.
+    }
+  }
+
+  #removeIfUnchanged(file: string, seen: Stats): void {
+    try {
+      const now = this.#runtime.fs.lstatSync(file);
+      if (now.ino === seen.ino && now.mtimeMs === seen.mtimeMs && now.isFile()) this.#runtime.fs.unlinkSync(file);
+    } catch {
+      // Gone already, or not ours to remove.
     }
   }
 

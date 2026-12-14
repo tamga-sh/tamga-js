@@ -317,6 +317,19 @@ export class OfflineActivator {
     return this.#serial(() => this.#locked(task));
   }
 
+  /**
+   * Looks at the record without the lock, and only when `needsWrite` says a write
+   * may follow takes the lock and runs `task`. A call that changes nothing then
+   * never creates the state directory or a lock file. `task` runs the same
+   * reads again under the lock, so a stale first look costs nothing.
+   */
+  #maybeMutate<T>(needsWrite: (state: OfflineStateRecord) => boolean, task: () => Promise<T>): Promise<T> {
+    return this.#serial(async () => {
+      if (!needsWrite(await this.#load())) return task();
+      return this.#locked(task);
+    });
+  }
+
   #locked<T>(task: () => Promise<T>): Promise<T> {
     const state = this.#state;
     return state.withLock === undefined ? task() : state.withLock(task);
@@ -430,7 +443,7 @@ export class OfflineActivator {
 
   /** Drops the waiting activation or renewal request, so the next `createRequest` makes a new one. Does nothing when none is waiting. */
   discardPending(): Promise<void> {
-    return this.#mutate(async () => {
+    return this.#maybeMutate((state) => state.pending !== undefined, async () => {
       const state = await this.#load();
       if (state.pending === undefined) return;
       const { pending: _dropped, ...rest } = state;
@@ -443,7 +456,7 @@ export class OfflineActivator {
    * exactly as created. Empty when there is none.
    */
   pendingReceipts(): Promise<OfflineReceipt[]> {
-    return this.#mutate(async () => {
+    return this.#maybeMutate((state) => this.#needsRefresh(state), async () => {
       const refreshed = await this.#refreshReceipts(await this.#load());
       return refreshed.receipts.map((r) => ({
         request: this.#showAgain("deactivate", r.text),
@@ -461,16 +474,29 @@ export class OfflineActivator {
    * is never shown after the server's 30-day freshness window has run down. A
    * receipt is not touched while the clock reads before its creation.
    */
-  async #refreshReceipts(state: OfflineStateRecord): Promise<OfflineStateRecord> {
-    // Aged on the trusted time: a clock turned back must not keep a receipt past the server's window.
-    const trusted = Math.max(this.#now(), state.high_water, this.#memoHighWater);
-    // A re-minted receipt that could not be stored is still the one to show, so the window holds one re-mint.
-    const known = state.receipts.map((r) => {
+  /** The receipts as they should be shown: an unsaved re-mint wins over the stored copy it replaced. */
+  #knownReceipts(state: OfflineStateRecord): ReceiptRecord[] {
+    return state.receipts.map((r) => {
       const unsaved = this.#reminted.get(r.jti);
       return unsaved !== undefined && unsaved.created > r.created ? unsaved : r;
     });
-    const stale = (r: { created: number }): boolean =>
-      trusted - r.created > RECEIPT_MAX_AGE_SECS || r.created - trusted > PENDING_FUTURE_SKEW_SECS;
+  }
+
+  /** Aged on the trusted time: a clock turned back must not keep a receipt past the server's window. */
+  #isStaleReceipt(r: { created: number }, state: OfflineStateRecord): boolean {
+    const trusted = Math.max(this.#now(), state.high_water, this.#memoHighWater);
+    return trusted - r.created > RECEIPT_MAX_AGE_SECS || r.created - trusted > PENDING_FUTURE_SKEW_SECS;
+  }
+
+  #needsRefresh(state: OfflineStateRecord): boolean {
+    return this.#knownReceipts(state).some((r) => this.#isStaleReceipt(r, state));
+  }
+
+  async #refreshReceipts(state: OfflineStateRecord): Promise<OfflineStateRecord> {
+    const trusted = Math.max(this.#now(), state.high_water, this.#memoHighWater);
+    // A re-minted receipt that could not be stored is still the one to show, so the window holds one re-mint.
+    const known = this.#knownReceipts(state);
+    const stale = (r: { created: number }): boolean => this.#isStaleReceipt(r, state);
     if (!known.some(stale)) return { ...state, receipts: known };
     const receipts = known.map((r) =>
       stale(r)
@@ -494,7 +520,7 @@ export class OfflineActivator {
    * when there is no such receipt.
    */
   clearDeactivationReceipt(jti: string): Promise<void> {
-    return this.#mutate(async () => {
+    return this.#maybeMutate((state) => state.receipts.some((r) => r.jti === jti), async () => {
       const state = await this.#load();
       const receipts = state.receipts.filter((r) => r.jti !== jti);
       if (receipts.length === state.receipts.length) return;

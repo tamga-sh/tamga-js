@@ -623,3 +623,66 @@ describe("faults without an errno code", () => {
     expect(fs.readFileSync(path.join(root, STATE_FILE_NAME))).toEqual(Buffer.from([2]));
   });
 });
+
+describe("lock file safety (A35)", () => {
+  const lockPath = (): string => path.join(root, LOCK_FILE_NAME);
+
+  it.runIf(posix)("creates the lock without following a link, mode 0600", async () => {
+    const flags: number[] = [];
+    const spy = {
+      ...fs,
+      openSync: (target: string, flag: number, m?: number) => {
+        if (String(target).endsWith(LOCK_FILE_NAME)) flags.push(flag);
+        return fs.openSync(target, flag, m);
+      },
+    } as unknown as typeof fs;
+    let held = 0;
+    await new FileStore(runtime({ fs: spy }), root).withLock(async () => {
+      held = fs.statSync(lockPath()).mode & 0o777;
+    });
+    expect(flags[0]! & fs.constants.O_NOFOLLOW).toBe(fs.constants.O_NOFOLLOW);
+    expect(flags[0]! & fs.constants.O_EXCL).toBe(fs.constants.O_EXCL);
+    expect(held).toBe(0o600);
+  });
+
+  it.runIf(posix)("does not follow a link planted at the lock path when it releases", async () => {
+    const elsewhere = path.join(root, "elsewhere");
+    await new FileStore(runtime(), root).withLock(async () => {
+      fs.writeFileSync(elsewhere, fs.readFileSync(lockPath()));
+      fs.rmSync(lockPath());
+      fs.symlinkSync(elsewhere, lockPath());
+    });
+    expect(fs.lstatSync(lockPath()).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(elsewhere)).toBe(true);
+  });
+
+  it.runIf(posix)("refuses a link at the lock path and leaves it alone", async () => {
+    fs.symlinkSync(path.join(root, "nowhere"), lockPath());
+    const error = await failure(new FileStore(runtime(), root).withLock(async () => 1));
+    expect(error.message).toContain(lockPath());
+    expect(fs.lstatSync(lockPath()).isSymbolicLink()).toBe(true);
+  });
+
+  it("does not break a stale lock that was replaced by a live one after it was inspected", async () => {
+    fs.writeFileSync(lockPath(), "stale");
+    const old = new Date(Date.now() - LOCK_STALE_MS - 5000);
+    fs.utimesSync(lockPath(), old, old);
+    let replaced = false;
+    const racing = {
+      ...fs,
+      lstatSync: (target: string, ...rest: unknown[]) => {
+        const info = (fs.lstatSync as (...a: unknown[]) => fs.Stats)(target, ...rest);
+        if (!replaced && String(target).endsWith(LOCK_FILE_NAME)) {
+          replaced = true;
+          fs.rmSync(lockPath());
+          fs.writeFileSync(lockPath(), "the-live-holder");
+        }
+        return info;
+      },
+    } as unknown as typeof fs;
+    let now = Date.now();
+    const store = new FileStore(runtime({ fs: racing }), root, { now: () => now, sleep: (ms) => { now += ms; return Promise.resolve(); } });
+    await failure(store.withLock(async () => 1));
+    expect(fs.readFileSync(lockPath(), "utf8")).toBe("the-live-holder");
+  });
+});

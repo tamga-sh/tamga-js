@@ -1,3 +1,6 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { inspect } from "node:util";
 
 import { describe, expect, it } from "vitest";
@@ -7,6 +10,7 @@ import { CheckoutError } from "../src/errors.js";
 import { detectFingerprintSync } from "../src/hardware/detector.js";
 import { OfflineActivator } from "../src/offline/activator.js";
 import { OfflineError } from "../src/offline/errors.js";
+import { FileStateBackend } from "../src/offline/fileBackend.js";
 import { base64UrlDecode } from "../src/offline/encoding.js";
 import { MemoryStateBackend, PENDING_REQUEST_MAX_AGE_SECS, StateSealer, emptyState, type OfflineStateRecord } from "../src/offline/state.js";
 import { buildLicenseFile, buildMachineFile } from "../src/testing/files.js";
@@ -1051,6 +1055,24 @@ describe("receipts are re-minted on trusted time and never hidden (A36)", () => 
     h.backend.failStore = new Error("disk full");
     const shown = await h.activator.createDeactivationReceipt();
     expect(shown.text).not.toBe(first);
+  });
+});
+
+describe("read-only calls never touch the disk (A35)", () => {
+  it("creates neither the state directory nor a lock for calls that change nothing", async () => {
+    const dir = path.join(os.tmpdir(), `tamga-ro-${process.pid}-${Date.now()}`, "state");
+    const h = harness({ state: new FileStateBackend(dir) });
+    try {
+      expect(await h.activator.pendingReceipts()).toEqual([]);
+      await h.activator.discardPending();
+      await h.activator.clearDeactivationReceipt("01926b3e-0000-7000-8000-0000000000aa");
+      expect((await h.activator.status()).state).toBe("none");
+      expect(await offlineCode(h.activator.verifyInstalled())).toBe("STATE_MISSING");
+      expect(await offlineCode(h.activator.pendingRequest())).toBe("OFFLINE_NO_PENDING_REQUEST");
+      expect(fs.existsSync(path.dirname(dir))).toBe(false);
+    } finally {
+      fs.rmSync(path.dirname(dir), { recursive: true, force: true });
+    }
   });
 });
 
