@@ -79,3 +79,15 @@ describe("buildOfflineBundle", () => {
     expect(SigningKeySet.fromPublicKeys([key.publicKeyBase64]).size).toBe(1);
   });
 });
+
+describe("buildOfflineBundle policy and armour edge cases", () => {
+  it("passes a policy id to both inner files", async () => {
+    const policyId = "01926b3e-0000-7000-8000-0000000000e1";
+    const bundle = await buildOfflineBundle({ signingKey: key, request: request.text, policyId });
+    expect(decodeBundlePayload(verifyBundleEnvelope(bundle, keys, true)).data.attributes.kind).toBe("renew");
+  });
+
+  it("wraps an empty envelope without a body line", () => {
+    expect(wrapOfflineBundle("", "")).toContain("-----BEGIN TAMGA OFFLINE BUNDLE-----\n");
+  });
+});

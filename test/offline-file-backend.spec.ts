@@ -499,3 +499,127 @@ describe("the default state directory", () => {
     },
   );
 });
+
+/** An fs whose named method throws `code` on every call, or on the n-th call only when `onlyCall` is set. */
+function breaking(method: string, code: string | unknown, onlyCall?: number): typeof fs {
+  let calls = 0;
+  const original = (fs as unknown as Record<string, (...args: unknown[]) => unknown>)[method] as (...args: unknown[]) => unknown;
+  return {
+    ...fs,
+    [method]: (...args: unknown[]) => {
+      calls += 1;
+      if (onlyCall === undefined || calls === onlyCall) throw typeof code === "string" ? errno(code) : code;
+      return original(...args);
+    },
+  } as unknown as typeof fs;
+}
+
+describe("read and write faults", () => {
+  it("reports a failing fstat as a backend error and closes the handle", () => {
+    fs.writeFileSync(path.join(root, STATE_FILE_NAME), "x");
+    expect(() => new FileStore(runtime({ fs: breaking("fstatSync", "EIO") }), root).load()).toThrow(/could not read the state file/);
+  });
+
+  it("reports a file that grows past the cap while it is read as tampering", () => {
+    fs.writeFileSync(path.join(root, STATE_FILE_NAME), "x");
+    const growing = {
+      ...fs,
+      readSync: (_fd: number, buffer: Uint8Array, offset: number, length: number) => {
+        buffer.fill(1, offset, offset + length);
+        return length;
+      },
+    } as unknown as typeof fs;
+    expect(codeOf(() => new FileStore(runtime({ fs: growing }), root).load())).toBe("STATE_TAMPERED");
+  });
+
+  it("reads where the platform has neither O_NOFOLLOW nor O_NONBLOCK", () => {
+    fs.writeFileSync(path.join(root, STATE_FILE_NAME), "abc");
+    const bare = { ...fs, constants: { ...fs.constants, O_NOFOLLOW: undefined, O_NONBLOCK: undefined } } as unknown as typeof fs;
+    expect(new FileStore(runtime({ fs: bare }), root).load()).toEqual(Uint8Array.from([97, 98, 99]));
+  });
+
+  it("names a directory that cannot be created, on store and on lock", async () => {
+    const rt = runtime({ fs: breaking("mkdirSync", "EACCES") });
+    expect((await failure(new FileStore(rt, root).store(Uint8Array.from([1])))).message).toContain("state directory");
+    expect((await failure(new FileStore(rt, root).withLock(async () => 1))).message).toContain("state directory");
+  });
+
+  it("reports a state file that cannot be inspected, and one that is not an Error", async () => {
+    const error = await failure(new FileStore(runtime({ fs: breaking("lstatSync", "EACCES") }), root).store(Uint8Array.from([1])));
+    expect(error.message).toContain("could not inspect");
+    // A thrown non-object has no errno code, so it is not ENOENT either.
+    await failure(new FileStore(runtime({ fs: breaking("lstatSync", 42) }), root).store(Uint8Array.from([1])));
+  });
+
+  it("reports a temporary file that cannot be created", async () => {
+    const wrapped = breaking("openSync", "EMFILE");
+    expect((await failure(new FileStore(runtime({ fs: wrapped }), root).store(Uint8Array.from([1])))).message).toContain("temporary");
+  });
+
+  it("removes the temporary file when the write fails, even if closing it fails too", async () => {
+    const wrapped = { ...breaking("writeSync", "ENOSPC"), closeSync: () => { throw errno("EIO"); } } as unknown as typeof fs;
+    const error = await failure(new FileStore(runtime({ fs: wrapped }), root).store(Uint8Array.from([1, 2])));
+    expect(error.message).toContain("could not write");
+    expect(fs.readdirSync(root).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("removes the temporary file when the final close fails", async () => {
+    const wrapped = breaking("closeSync", "EIO", 1);
+    const error = await failure(new FileStore(runtime({ fs: wrapped }), root).store(Uint8Array.from([1])));
+    expect(error.message).toContain("could not write");
+    expect(fs.readdirSync(root).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("waits with the real timer between rename retries on Windows", async () => {
+    const wrapped = breaking("renameSync", "EPERM", 1);
+    await new FileStore(runtime({ fs: wrapped, platform: "win32" }), root).store(Uint8Array.from([5]));
+    expect(fs.readFileSync(path.join(root, STATE_FILE_NAME))).toEqual(Buffer.from([5]));
+  });
+});
+
+describe("lock faults", () => {
+  it("reports a lock file that cannot be created for another reason than a busy one", async () => {
+    const wrapped = breaking("openSync", "EACCES");
+    expect((await failure(new FileStore(runtime({ fs: wrapped }), root).withLock(async () => 1))).message).toContain("could not lock");
+  });
+
+  it("treats a transient Windows error as a busy lock and retries", async () => {
+    const wrapped = breaking("openSync", "EPERM", 1);
+    await expect(new FileStore(runtime({ fs: wrapped, platform: "win32" }), root, { sleep: () => Promise.resolve() }).withLock(async () => 7)).resolves.toBe(7);
+  });
+
+  it("starts over when the lock vanishes between the failed create and the stat", async () => {
+    let first = true;
+    const wrapped = {
+      ...fs,
+      openSync: (target: string, flags: number, mode?: number) => {
+        if (first && String(target).endsWith(LOCK_FILE_NAME)) {
+          first = false;
+          throw errno("EEXIST");
+        }
+        return fs.openSync(target, flags, mode);
+      },
+    } as unknown as typeof fs;
+    await expect(new FileStore(runtime({ fs: wrapped }), root).withLock(async () => "ok")).resolves.toBe("ok");
+  });
+
+  it("waits with the real timer, not only the injected one", async () => {
+    fs.writeFileSync(path.join(root, LOCK_FILE_NAME), "held");
+    setTimeout(() => fs.rmSync(path.join(root, LOCK_FILE_NAME)), 60);
+    await expect(new FileStore(runtime(), root).withLock(async () => "got it")).resolves.toBe("got it");
+  });
+});
+
+describe("faults without an errno code", () => {
+  it("does not treat a code-less error as a busy lock or a transient rename on Windows", async () => {
+    const lock = breaking("openSync", new Error("no code"));
+    await failure(new FileStore(runtime({ fs: lock, platform: "win32" }), root).withLock(async () => 1));
+    const rename = breaking("renameSync", new Error("no code"));
+    await expect(new FileStore(runtime({ fs: rename, platform: "win32" }), root).store(Uint8Array.from([1]))).rejects.toThrow("could not replace the state file");
+  });
+
+  it("stores even when the directory cannot be listed for stale temporary files", async () => {
+    await new FileStore(runtime({ fs: breaking("readdirSync", "EACCES") }), root).store(Uint8Array.from([2]));
+    expect(fs.readFileSync(path.join(root, STATE_FILE_NAME))).toEqual(Buffer.from([2]));
+  });
+});

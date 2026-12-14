@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import { SigningKeySet } from "../src/checkout/keySet.js";
 import { CheckoutError } from "../src/errors.js";
+import { detectFingerprintSync } from "../src/hardware/detector.js";
 import { OfflineActivator } from "../src/offline/activator.js";
 import { OfflineError } from "../src/offline/errors.js";
 import { base64UrlDecode } from "../src/offline/encoding.js";
@@ -50,6 +51,11 @@ async function activate(h: Harness, options: Parameters<Harness["bundle"]>[1] = 
 async function seed(h: Harness, state: OfflineStateRecord): Promise<void> {
   const sealer = new StateSealer(LICENSE_KEY, TEST_DEFAULTS.accountId, TEST_DEFAULTS.productId, FINGERPRINT);
   await h.backend.inner.store(await sealer.seal(state));
+}
+
+function withoutInstalled(state: OfflineStateRecord): OfflineStateRecord {
+  const { installed: _installed, ...rest } = state;
+  return rest;
 }
 
 async function peek(h: Harness): Promise<OfflineStateRecord> {
@@ -983,6 +989,99 @@ describe("trusted keys through the public constructor", () => {
     expect(await offlineCode(h.restart({ trustedKeys: retiredSet }).importBundle(bundle))).toBe("OFFLINE_BUNDLE_INVALID");
     await h.activator.importBundle(bundle);
     await expect(h.restart({ trustedKeys: retiredSet }).verifyInstalled()).resolves.toBeDefined();
+  });
+});
+
+describe("less common configurations and branches", () => {
+  it("uses the wall clock when none is injected", async () => {
+    const h = harness();
+    const live = new OfflineActivator({
+      accountId: TEST_DEFAULTS.accountId,
+      productId: TEST_DEFAULTS.productId,
+      licenseKey: LICENSE_KEY,
+      trustedKeys: h.keys,
+      fingerprint: FINGERPRINT,
+      state: new SpyBackend(),
+    });
+    const now = Math.floor(Date.now() / 1000);
+    expect(Math.abs((await live.trustedNow()) - now)).toBeLessThan(5);
+  });
+
+  it("passes an OfflineError from a backend through unchanged", async () => {
+    const h = harness();
+    h.backend.failLoad = OfflineError.stateTampered("by the backend") as unknown as Error;
+    expect(await offlineCode(h.activator.status())).toBe("STATE_TAMPERED");
+  });
+
+  it("accepts the optional verification rules", async () => {
+    const h = harness({ verifyOptions: { requiredEntitlements: [], enforceLicenseState: true, requireExpiry: false } });
+    const request = await h.activator.createRequest("activate");
+    await expect(h.activator.importBundle(await h.bundle(request))).resolves.toBeDefined();
+  });
+
+  it("accepts a detected hardware fingerprint", async () => {
+    const detected = detectFingerprintSync(TEST_DEFAULTS.accountId);
+    const h = harness({ fingerprint: detected });
+    const request = await h.activator.createRequest("activate");
+    await expect(h.activator.importBundle(await h.bundle(request, { fingerprint: detected.value }))).resolves.toBeDefined();
+  });
+
+  it("renders as redacted text for both inspectors", () => {
+    const h = harness();
+    expect(inspect(h.activator)).not.toContain(LICENSE_KEY);
+    const deno = (h.activator as unknown as Record<symbol, () => string>)[Symbol.for("Deno.customInspect")];
+    expect(deno?.call(h.activator)).not.toContain(LICENSE_KEY);
+  });
+
+  it("works with a state backend that has no lock of its own", async () => {
+    const h = harness();
+    const inner = h.backend.inner;
+    const lockless = { load: () => inner.load(), store: (data: Uint8Array) => inner.store(data) };
+    const activator = h.restart({ state: lockless });
+    const request = await activator.createRequest("activate");
+    await activator.importBundle(await h.bundle(request));
+    await expect(activator.verifyInstalled()).resolves.toBeDefined();
+  });
+
+  it("refuses a licence file whose id differs from the configured licence even when the payload names the configured one", async () => {
+    const h = harness({ licenseId: TEST_DEFAULTS.licenseId });
+    const request = await h.activator.createRequest("activate");
+    const claims = { iat: T0, exp: T0 + 365 * DAY };
+    const licenseFile = await buildLicenseFile({ signingKey: h.key, encrypt: true, licenseKey: LICENSE_KEY, id: OTHER_LICENSE_ID, claims });
+    const machineFile = await buildMachineFile({
+      signingKey: h.key,
+      encrypt: true,
+      licenseKey: LICENSE_KEY,
+      fingerprint: FINGERPRINT,
+      id: TEST_DEFAULTS.machineId,
+      licenseId: OTHER_LICENSE_ID,
+      claims,
+    });
+    const error = await caught(h.activator.importBundle(await h.bundle(request, { licenseFile, machineFile, claims })));
+    expect(error).toBeInstanceOf(CheckoutError);
+    expect((error as CheckoutError).kind).toBe("license-mismatch");
+  });
+
+  it("answers a renewal with STATE_MISSING when the record has a renewal pending and nothing installed", async () => {
+    const h = harness();
+    const pendingActivate = await h.activator.createRequest("activate");
+    await activate(h);
+    const renewal = await h.activator.createRequest("renew");
+    const renewBundle = await h.bundle(renewal, { kind: "renew" });
+    const state = await peek(h);
+    await seed(h, withoutInstalled(state));
+    expect(pendingActivate.text).not.toBe(renewal.text);
+    expect(await offlineCode(h.restart().importBundle(renewBundle))).toBe("STATE_MISSING");
+  });
+
+  it("fails the time-mark write when the bundle vanished without a tombstone while verifying", async () => {
+    const h = harness();
+    await activate(h);
+    h.clock.now = T0 + 120;
+    h.backend.beforeLock = async () => {
+      await seed(h, withoutInstalled(await peek(h)));
+    };
+    expect(await offlineCode(h.activator.verifyInstalled())).toBe("STATE_MISSING");
   });
 });
 

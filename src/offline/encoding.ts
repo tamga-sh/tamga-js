@@ -44,12 +44,8 @@ const BASE64URL_NO_PAD = /^[A-Za-z0-9_-]*$/;
 export function base64UrlDecode(text: string): Uint8Array | undefined {
   if (!BASE64URL_NO_PAD.test(text) || text.length % 4 === 1) return undefined;
   const padded = text.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - (text.length % 4)) % 4);
-  let bytes: Uint8Array;
-  try {
-    bytes = base64Decode(padded);
-  } catch {
-    return undefined;
-  }
+  // The alphabet and length were checked above, so this cannot throw.
+  const bytes = base64Decode(padded);
   return base64UrlEncode(bytes) === text ? bytes : undefined;
 }
 

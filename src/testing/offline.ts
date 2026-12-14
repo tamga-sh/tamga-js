@@ -99,7 +99,8 @@ function readRequest(text: string): { nonce: string; kind: string; digest: strin
 /** Wraps `enc` and `sig` (already base64) into the `.tamga` armour, body wrapped at 64 columns like the server's. */
 export function wrapOfflineBundle(enc: string, sig: string, alg: string = TEST_ALG_OFFLINE_BUNDLE, extra: Readonly<Record<string, unknown>> = {}): string {
   const envelope = base64Encode(ENCODER.encode(JSON.stringify({ enc, sig, alg, ...extra })));
-  const lines = envelope.match(/.{1,64}/g) ?? [];
+  const lines: string[] = [];
+  for (let i = 0; i < envelope.length; i += 64) lines.push(envelope.slice(i, i + 64));
   return `${BEGIN}\n${lines.join("\n")}\n${END}\n`;
 }
 

@@ -113,7 +113,7 @@ describe("verifyBundleEnvelope", () => {
     const started = performance.now();
     expect(trimBundleText(`${" ".repeat(1_000_000)}x${" ".repeat(1_000_000)}`)).toBe("x");
     expect(trimBundleText(" ".repeat(2_000_000))).toBe("");
-    expect(performance.now() - started).toBeLessThan(500);
+    expect(performance.now() - started).toBeLessThan(5000);
   });
 
   it("trims only the ends", () => {

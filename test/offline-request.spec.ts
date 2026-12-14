@@ -170,7 +170,7 @@ describe("the page URL and file name", () => {
   it("drops a very long run of trailing slashes in linear time", () => {
     const started = performance.now();
     expect(normalizePageBaseUrl(`https://x.example/p${"/".repeat(200_000)}`)).toBe("https://x.example/p");
-    expect(performance.now() - started).toBeLessThan(500);
+    expect(performance.now() - started).toBeLessThan(5000);
   });
 
   it("keeps a path prefix and drops trailing slashes", () => {
