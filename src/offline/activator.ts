@@ -788,6 +788,10 @@ export class OfflineActivator {
    * Only a live (non-retired) key of `trustedKeys` may have signed the bundle; a
    * bundle already installed is later accepted from any key of the set.
    *
+   * The same write removes every pending deactivation receipt of the bundle's
+   * `machine_id`: it said this device had disabled itself, which stops being true
+   * here. Receipts of other machines stay.
+   *
    * The time used is `max(system clock, bundle iat)` and the stored time mark is
    * set to it, even when that lowers it: importing a renewal is how a device
    * recovers from a clock that was once set far forward (`CLOCK_ROLLBACK` on
@@ -834,6 +838,9 @@ export class OfflineActivator {
       await this.#save(
         {
           ...rest,
+          // "This device has disabled itself" is false once it adopts the machine again (A40): such a
+          // receipt must not be submittable, so it goes in the same write that installs the bundle.
+          receipts: state.receipts.filter((r) => r.machine_id !== at.machine_id),
           installed: {
             bundle: canonical,
             jti: payload.meta.jti,

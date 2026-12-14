@@ -21,6 +21,8 @@ import { TEST_DEFAULTS } from "../src/testing/payloads.js";
 import { FINGERPRINT, harness, LICENSE_KEY, OTHER_LICENSE_ID, SpyBackend, T0, type Harness } from "./support/offline-harness.js";
 
 const DAY = 24 * 3600;
+/** A second seat: re-activating the same machine would void its outstanding receipt (A40). */
+const SECOND_MACHINE = "01926b3e-0000-7000-8000-0000000000bb";
 
 async function caught(promise: Promise<unknown>): Promise<unknown> {
   try {
@@ -713,11 +715,12 @@ describe("deactivation", () => {
     await activate(h);
     const first = await h.activator.createDeactivationReceipt();
     h.clock.now = T0 + DAY;
-    await activate(h, { claims: { iat: h.clock.now } });
+    await activate(h, { claims: { iat: h.clock.now }, machineId: SECOND_MACHINE });
     const second = await h.activator.createDeactivationReceipt();
     const receipts = await h.restart().pendingReceipts();
     expect(receipts.map((r) => r.request.text)).toEqual([first.text, second.text]);
-    expect(receipts.every((r) => r.licenseId === TEST_DEFAULTS.licenseId && r.machineId === TEST_DEFAULTS.machineId)).toBe(true);
+    expect(receipts.map((r) => r.machineId)).toEqual([TEST_DEFAULTS.machineId, SECOND_MACHINE]);
+    expect(receipts.every((r) => r.licenseId === TEST_DEFAULTS.licenseId)).toBe(true);
     expect(receipts[0]?.request.kind).toBe("deactivate");
     await h.activator.clearDeactivationReceipt(receipts[0]?.jti as string);
     expect((await h.activator.pendingReceipts()).map((r) => r.request.text)).toEqual([second.text]);
@@ -743,8 +746,78 @@ describe("deactivation", () => {
     await activate(h);
     await h.activator.createDeactivationReceipt();
     h.clock.now = T0 + DAY;
-    await activate(h, { claims: { iat: h.clock.now } });
+    await activate(h, { claims: { iat: h.clock.now }, machineId: SECOND_MACHINE });
     expect(await h.activator.status()).toMatchObject({ state: "installed", receiptOutstanding: true });
+  });
+
+  describe("importing an activate or renew bundle voids that machine's receipts (A40)", () => {
+    const OTHER_MACHINE = "01926b3e-0000-7000-8000-0000000000aa";
+
+    /** Seeds a receipt for another machine next to the real one, so a filter that drops everything is caught. */
+    async function withForeignReceipt(h: Harness): Promise<void> {
+      const state = await peek(h);
+      await seed(h, {
+        ...state,
+        receipts: [
+          ...state.receipts,
+          { jti: "foreign-jti", text: "tor1.x", license_id: TEST_DEFAULTS.licenseId, machine_id: OTHER_MACHINE, created: T0 },
+        ],
+      });
+    }
+
+    it("removes the pending receipt of the machine an activate bundle adopts, and keeps other machines' receipts", async () => {
+      const h = harness();
+      await activate(h);
+      await h.activator.createDeactivationReceipt();
+      await withForeignReceipt(h);
+      expect((await h.activator.pendingReceipts()).map((r) => r.machineId)).toEqual([TEST_DEFAULTS.machineId, OTHER_MACHINE]);
+      h.clock.now = T0 + DAY;
+      await activate(h, { claims: { iat: h.clock.now } });
+      expect((await h.activator.pendingReceipts()).map((r) => r.machineId)).toEqual([OTHER_MACHINE]);
+      expect((await peek(h)).receipts.map((r) => r.jti)).toEqual(["foreign-jti"]);
+    });
+
+    it("removes it in the same write that installs the bundle", async () => {
+      const h = harness();
+      await activate(h);
+      await h.activator.createDeactivationReceipt();
+      h.clock.now = T0 + DAY;
+      const request = await h.activator.createRequest("activate");
+      const bundle = await h.bundle(request, { claims: { iat: h.clock.now } });
+      const stores = h.backend.stores;
+      await h.activator.importBundle(bundle);
+      expect(h.backend.stores).toBe(stores + 1);
+      const state = await peek(h);
+      expect(state.installed).toBeDefined();
+      expect(state.receipts).toEqual([]);
+    });
+
+    it("removes it when the import is a renewal", async () => {
+      const h = harness();
+      await activate(h);
+      await withForeignReceipt(h);
+      const state = await peek(h);
+      await seed(h, {
+        ...state,
+        receipts: [
+          ...state.receipts,
+          { jti: "late-jti", text: "tor1.x", license_id: TEST_DEFAULTS.licenseId, machine_id: TEST_DEFAULTS.machineId, created: T0 },
+        ],
+      });
+      h.clock.now = T0 + 2 * DAY;
+      const request = await h.restart().createRequest("renew");
+      await h.restart().importBundle(await h.bundle(request, { claims: { iat: h.clock.now } }));
+      expect((await peek(h)).receipts.map((r) => r.jti)).toEqual(["foreign-jti"]);
+    });
+
+    it("keeps every receipt when the import is refused", async () => {
+      const h = harness();
+      const bundle = await activate(h);
+      await h.activator.createDeactivationReceipt();
+      await h.activator.createRequest("activate");
+      expect(await offlineCode(h.activator.importBundle(bundle))).toBe("OFFLINE_BUNDLE_REVOKED");
+      expect((await peek(h)).receipts).toHaveLength(1);
+    });
   });
 
   it("drops a pending renewal", async () => {
@@ -813,7 +886,7 @@ describe("deactivation", () => {
     it("re-mints every stale receipt in one write and leaves a young one alone", async () => {
       const { h } = await deactivated();
       h.clock.now = T0 + 5 * DAY;
-      await activate(h, { claims: { iat: h.clock.now } });
+      await activate(h, { claims: { iat: h.clock.now }, machineId: SECOND_MACHINE });
       const young = (await h.activator.createDeactivationReceipt()).text;
       const before = (await peek(h)).receipts;
       h.clock.now = T0 + WEEK + 10;
@@ -1192,7 +1265,7 @@ describe("no re-entrant locking (A36c)", () => {
     const h = harness();
     await activate(h);
     const staleText = (await h.activator.createDeactivationReceipt()).text;
-    await activate(h, { claims: { iat: T0, jti: "01926b3e-0000-7000-8000-0000000000d7" } });
+    await activate(h, { claims: { iat: T0, jti: "01926b3e-0000-7000-8000-0000000000d7" }, machineId: SECOND_MACHINE });
     h.clock.now = T0 + 8 * DAY;
     h.backend.beforeLock = async () => {
       await within2s(h.restart().createDeactivationReceipt());
