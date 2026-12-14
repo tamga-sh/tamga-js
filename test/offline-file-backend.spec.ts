@@ -762,3 +762,32 @@ describe("the lock loop never spins (JSEC-1, JSEC-3, JSEC-8)", () => {
     expect(fs.lstatSync(lockPath()).isFIFO()).toBe(true);
   });
 });
+
+describe("lock creation on a platform without O_NOFOLLOW and with a failing fstat", () => {
+  it("works without O_NOFOLLOW and O_NONBLOCK", async () => {
+    const bare = { ...fs, constants: { ...fs.constants, O_NOFOLLOW: undefined, O_NONBLOCK: undefined } } as unknown as typeof fs;
+    await expect(new FileStore(runtime({ fs: bare }), root).withLock(async () => "ok")).resolves.toBe("ok");
+    expect(fs.existsSync(path.join(root, LOCK_FILE_NAME))).toBe(false);
+  });
+
+  it("reports a lock file that turns out not to be a regular file, and leaves nothing behind", async () => {
+    const odd = { ...fs, fstatSync: () => ({ isFile: () => false }) } as unknown as typeof fs;
+    const error = await failure(new FileStore(runtime({ fs: odd }), root).withLock(async () => 1));
+    expect(error.message).toContain("not a regular file");
+    expect(fs.existsSync(path.join(root, LOCK_FILE_NAME))).toBe(false);
+  });
+
+  it("wraps an fstat failure on the new lock", async () => {
+    const error = await failure(new FileStore(runtime({ fs: breaking("fstatSync", "EIO") }), root).withLock(async () => 1));
+    expect(error.message).toContain("could not lock");
+  });
+
+  it("gives up on a stale lock it cannot rename away, instead of spinning", async () => {
+    fs.writeFileSync(path.join(root, LOCK_FILE_NAME), "crashed");
+    const old = new Date(Date.now() - LOCK_STALE_MS - 5000);
+    fs.utimesSync(path.join(root, LOCK_FILE_NAME), old, old);
+    let now = Date.now();
+    const store = new FileStore(runtime({ fs: breaking("renameSync", "EPERM") }), root, { now: () => now, sleep: (ms) => { now += ms; return Promise.resolve(); } });
+    await failure(store.withLock(async () => 1));
+  });
+});

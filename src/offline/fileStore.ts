@@ -107,7 +107,7 @@ export class FileStore {
       const opened = fs.fstatSync(fd);
       if (!opened.isFile()) throw OfflineError.stateTampered("the state file is not a regular file");
       if (opened.size > MAX_STATE_FILE_BYTES) throw OfflineError.stateTampered("the state file is too large");
-      return this.#readAll(fd);
+      return this.#readAll(fd, opened.size);
     } catch (error) {
       if (error instanceof OfflineError) throw error;
       throw OfflineError.backend("could not read the state file", error);
@@ -128,16 +128,17 @@ export class FileStore {
     }
   }
 
-  #readAll(fd: number): Uint8Array {
+  /** Reads the `size` bytes fstat reported, plus one to notice a file that grew; never more than the cap. */
+  #readAll(fd: number, size: number): Uint8Array {
     const { fs } = this.#runtime;
-    const buffer = new Uint8Array(MAX_STATE_FILE_BYTES + 1);
+    const buffer = new Uint8Array(Math.min(size, MAX_STATE_FILE_BYTES) + 1);
     let length = 0;
     while (length < buffer.length) {
       const read = fs.readSync(fd, buffer, length, buffer.length - length, null);
       if (read === 0) break;
       length += read;
     }
-    if (length > MAX_STATE_FILE_BYTES) throw OfflineError.stateTampered("the state file is too large");
+    if (length > MAX_STATE_FILE_BYTES || length > size) throw OfflineError.stateTampered("the state file is too large");
     return buffer.slice(0, length);
   }
 
