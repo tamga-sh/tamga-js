@@ -339,7 +339,10 @@ export class OfflineActivator {
   #now(): number {
     const value = this.#clock();
     if (typeof value !== "number" || !Number.isFinite(value)) throw OfflineError.config("clock must return a finite number of seconds");
-    return Math.floor(value);
+    const seconds = Math.floor(value);
+    // The sealed record stores whole seconds as safe non-negative integers; a clock outside that would write a record it cannot read back.
+    if (!Number.isSafeInteger(seconds) || seconds < 0) throw OfflineError.config("clock must return Unix seconds that are not negative");
+    return seconds;
   }
 
   async #load(): Promise<OfflineStateRecord> {

@@ -1076,6 +1076,37 @@ describe("read-only calls never touch the disk (A35)", () => {
   });
 });
 
+describe("the injected clock (JSEC-9)", () => {
+  it.each([[-1], [1e300], [Number.NaN], [Infinity]])("refuses %s before any record is written", async (value) => {
+    const h = harness();
+    h.clock.now = value;
+    const error = await caught(h.activator.createRequest("activate"));
+    expect(error).toBeInstanceOf(OfflineError);
+    expect((error as OfflineError).kind).toBe("config");
+    expect(h.backend.stores).toBe(0);
+  });
+
+  it("rounds a fractional clock down", async () => {
+    const h = harness();
+    h.clock.now = T0 + 0.9;
+    expect(await h.activator.trustedNow()).toBe(T0);
+  });
+});
+
+describe("hostile keys in stored and signed JSON (JSEC-12)", () => {
+  it("ignores a __proto__ member in a signed bundle payload without touching Object.prototype", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const good = JSON.parse(Buffer.from((await h.bundle(request)).split("\n").filter((l) => !l.startsWith("-----")).join(""), "base64").toString()) as { enc: string };
+    const payload = JSON.parse(Buffer.from(good.enc, "base64").toString()) as Record<string, unknown>;
+    const text = JSON.stringify(payload).replace('"data":', '"__proto__":{"polluted":true},"data":');
+    const bundle = await h.bundle(request, { payload: text });
+    await h.activator.importBundle(bundle);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect((await peek(h)).installed).toBeDefined();
+  });
+});
+
 describe("canonical storage (A29)", () => {
   it("stores the signed enc and sig re-armoured, never the raw text", async () => {
     const h = harness();

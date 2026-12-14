@@ -127,7 +127,8 @@ const HAS_NON_WHITESPACE = /[^\p{White_Space}]/u;
 function checkFreeText(name: string, value: unknown, maxBytes: number): asserts value is string {
   if (typeof value !== "string") throw OfflineError.invalidRequest(`${name} must be a string`);
   if (hasLoneSurrogate(value)) throw OfflineError.invalidRequest(`${name} must be valid Unicode text`);
-  const bytes = byteLength(value);
+  // A UTF-16 unit is at least one byte: refuse an oversized text before encoding all of it.
+  const bytes = value.length > maxBytes ? Infinity : byteLength(value);
   if (bytes < 1 || bytes > maxBytes) {
     throw OfflineError.invalidRequest(`${name} must be 1 to ${maxBytes} bytes of UTF-8`);
   }

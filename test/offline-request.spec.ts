@@ -173,6 +173,13 @@ describe("the page URL and file name", () => {
     expect(performance.now() - started).toBeLessThan(5000);
   });
 
+  it("is also linear when the slashes do not end the text (the input a backtracking pattern chokes on)", () => {
+    const started = performance.now();
+    const input = `https://x.example/${"/".repeat(100_000)}p`;
+    expect(normalizePageBaseUrl(input)).toBe(input);
+    expect(performance.now() - started).toBeLessThan(5000);
+  });
+
   it("keeps a path prefix and drops trailing slashes", () => {
     expect(normalizePageBaseUrl("https://x.example/console//")).toBe("https://x.example/console");
   });
