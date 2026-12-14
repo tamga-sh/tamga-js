@@ -686,3 +686,79 @@ describe("lock file safety (A35)", () => {
     expect(fs.readFileSync(lockPath(), "utf8")).toBe("the-live-holder");
   });
 });
+
+describe("the lock loop never spins (JSEC-1, JSEC-3, JSEC-8)", () => {
+  const lockPath = (): string => path.join(root, LOCK_FILE_NAME);
+
+  it("gives up after the timeout when a Windows directory is not writable and the lock never shows", async () => {
+    const wrapped = breaking("openSync", "EPERM"); // EPERM means busy on Windows, and the lock file does not exist
+    let now = 1_000_000;
+    let sleeps = 0;
+    const store = new FileStore(runtime({ fs: wrapped, platform: "win32" }), root, {
+      now: () => now,
+      sleep: (ms) => {
+        sleeps += 1;
+        now += ms;
+        if (sleeps > 10_000) throw new Error("the loop is spinning");
+        return Promise.resolve();
+      },
+    });
+    const error = await failure(store.withLock(async () => 1));
+    expect(error.message).toContain("could not lock");
+    expect(sleeps).toBeGreaterThan(0);
+  });
+
+  it("lets only one of two waiters break the same stale lock", async () => {
+    fs.writeFileSync(lockPath(), "crashed");
+    const old = new Date(Date.now() - LOCK_STALE_MS - 5000);
+    fs.utimesSync(lockPath(), old, old);
+    let inside = 0;
+    let overlap = false;
+    const task = async (): Promise<void> => {
+      inside += 1;
+      if (inside > 1) overlap = true;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      inside -= 1;
+    };
+    const stores = [1, 2, 3, 4].map(() => new FileStore(runtime(), root));
+    await Promise.all(stores.map((store) => store.withLock(task)));
+    expect(overlap).toBe(false);
+    expect(fs.existsSync(lockPath())).toBe(false);
+    expect(fs.readdirSync(root).filter((name) => name.includes(".stale-"))).toEqual([]);
+  });
+
+  it("puts a live lock back when the one it renamed away was not the stale file it had judged", async () => {
+    fs.writeFileSync(lockPath(), "stale");
+    const old = new Date(Date.now() - LOCK_STALE_MS - 5000);
+    fs.utimesSync(lockPath(), old, old);
+    let swapped = false;
+    const racing = {
+      ...fs,
+      renameSync: (from: string, to: string) => {
+        if (!swapped && String(from).endsWith(LOCK_FILE_NAME)) {
+          swapped = true;
+          fs.rmSync(lockPath());
+          fs.writeFileSync(lockPath(), "the-live-holder"); // a new holder took the lock after the stale one was judged
+        }
+        return fs.renameSync(from, to);
+      },
+    } as unknown as typeof fs;
+    let now = Date.now();
+    const store = new FileStore(runtime({ fs: racing }), root, { now: () => now, sleep: (ms) => { now += ms; return Promise.resolve(); } });
+    await failure(store.withLock(async () => 1));
+    expect(fs.readFileSync(lockPath(), "utf8")).toBe("the-live-holder");
+  });
+
+  it("removes the lock again when writing its token fails", async () => {
+    const wrapped = breaking("writeSync", "ENOSPC");
+    await failure(new FileStore(runtime({ fs: wrapped }), root).withLock(async () => 1));
+    expect(fs.existsSync(lockPath())).toBe(false);
+  });
+
+  it.runIf(posix)("refuses a FIFO at the lock path without blocking on it", async () => {
+    expect(spawnSync("mkfifo", [lockPath()]).status).toBe(0);
+    const error = await failure(new FileStore(runtime(), root).withLock(async () => 1));
+    expect(error.message).toContain(lockPath());
+    expect(fs.lstatSync(lockPath()).isFIFO()).toBe(true);
+  });
+});

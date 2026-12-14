@@ -180,7 +180,9 @@ export class FileStore {
    */
   async withLock<T>(task: () => Promise<T>): Promise<T> {
     const { fs, path, platform } = this.#runtime;
-    const now = this.#hooks.now ?? Date.now;
+    // The wait is timed on a monotonic clock; only a lock's age is read off the wall clock (it is a file mtime).
+    const wall = this.#hooks.now ?? Date.now;
+    const monotonic = this.#hooks.now ?? (() => performance.now());
     const sleep = this.#hooks.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     try {
       fs.mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
@@ -189,44 +191,29 @@ export class FileStore {
     }
     const lock = path.join(this.#dir, LOCK_FILE_NAME);
     const token = this.#randomSuffix();
-    const started = now();
+    const started = monotonic();
     for (;;) {
       try {
-        // O_EXCL already refuses a link at the path; O_NOFOLLOW says so for the platforms that have it.
-        const fd = fs.openSync(
-          lock,
-          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0),
-          0o600,
-        );
-        try {
-          if (!fs.fstatSync(fd).isFile()) throw OfflineError.backend(`${lock} is not a regular file; remove it and try again`);
-          fs.writeSync(fd, token);
-        } finally {
-          fs.closeSync(fd);
-        }
+        this.#createLock(lock, token);
         break;
       } catch (error) {
-        const code = errnoCode(error);
         if (error instanceof OfflineError) throw error;
+        const code = errnoCode(error);
         const busy = code === "EEXIST" || (platform === "win32" && TRANSIENT_WINDOWS_CODES.has(code ?? ""));
         if (!busy) throw OfflineError.backend("could not lock the state", error);
       }
-      let seen: Stats;
-      try {
-        seen = fs.lstatSync(lock);
-        if (!seen.isFile()) throw OfflineError.backend(`${lock} is not a regular file; remove it and try again`);
-      } catch (error) {
-        if (error instanceof OfflineError) throw error;
-        continue; // released between the open and the stat
-      }
-      if (now() - seen.mtimeMs > LOCK_STALE_MS) {
-        // Only the very file that was judged stale: another waiter may have broken it and taken a fresh one since.
-        this.#removeIfUnchanged(lock, seen);
-        continue;
-      }
-      if (now() - started >= LOCK_TIMEOUT_MS) {
+      // Checked on every pass, whatever happens below, so no path can loop without a deadline.
+      if (monotonic() - started >= LOCK_TIMEOUT_MS) {
         throw OfflineError.backend(`could not lock the state: ${lock} is held by another process; remove it if none is running`);
       }
+      let seen: Stats | undefined;
+      try {
+        seen = fs.lstatSync(lock);
+      } catch {
+        seen = undefined; // released (or never visible, as on a directory that refuses us): wait, then try again
+      }
+      if (seen !== undefined && !seen.isFile()) throw OfflineError.backend(`${lock} is not a regular file; remove it and try again`);
+      if (seen !== undefined && wall() - seen.mtimeMs > LOCK_STALE_MS && this.#breakStaleLock(lock, seen, token)) continue;
       await sleep(LOCK_POLL_MS);
     }
     try {
@@ -257,12 +244,59 @@ export class FileStore {
     }
   }
 
-  #removeIfUnchanged(file: string, seen: Stats): void {
+  /** Creates the lock file holding `token`; a failed write leaves nothing behind. Throws what the open throws. */
+  #createLock(lock: string, token: string): void {
+    const { fs } = this.#runtime;
+    // O_EXCL already refuses a link at the path; O_NOFOLLOW says so for the platforms that have it.
+    const fd = fs.openSync(lock, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
     try {
-      const now = this.#runtime.fs.lstatSync(file);
-      if (now.ino === seen.ino && now.mtimeMs === seen.mtimeMs && now.isFile()) this.#runtime.fs.unlinkSync(file);
+      if (!fs.fstatSync(fd).isFile()) throw OfflineError.backend(`${lock} is not a regular file; remove it and try again`);
+      fs.writeSync(fd, token);
+    } catch (error) {
+      this.#closeQuietly(fd);
+      this.#removeQuietly(lock);
+      throw error instanceof OfflineError ? error : OfflineError.backend("could not lock the state", error);
+    }
+    fs.closeSync(fd);
+  }
+
+  /**
+   * Breaks the lock `seen` that was judged stale. The file is renamed to a name of
+   * its own first (one waiter's rename wins, the others find nothing) and judged
+   * again there: if it is not the file that was seen, a live holder was caught,
+   * and it is linked back. True when the stale lock is gone.
+   */
+  #breakStaleLock(lock: string, seen: Stats, token: string): boolean {
+    const { fs } = this.#runtime;
+    const aside = `${lock}.stale-${token}`;
+    try {
+      fs.renameSync(lock, aside);
     } catch {
-      // Gone already, or not ours to remove.
+      return false;
+    }
+    let same = false;
+    try {
+      const moved = fs.lstatSync(aside);
+      same = moved.isFile() && moved.ino === seen.ino && moved.mtimeMs === seen.mtimeMs;
+      if (!same) {
+        try {
+          fs.linkSync(aside, lock);
+        } catch {
+          // Someone else already took the lock again; nothing to put back.
+        }
+      }
+    } catch {
+      // Unreadable: treat it as not ours and let the loop try again.
+    }
+    this.#removeQuietly(aside);
+    return same;
+  }
+
+  #closeQuietly(fd: number): void {
+    try {
+      this.#runtime.fs.closeSync(fd);
+    } catch {
+      // The earlier error is the one to report.
     }
   }
 
