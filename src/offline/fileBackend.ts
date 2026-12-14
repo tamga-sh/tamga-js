@@ -10,7 +10,7 @@ import { isCanonicalUuid } from "./encoding.js";
 import type { StateBackend } from "./state.js";
 
 /**
- * Keeps the sealed record in one file (`offline-state.bin`) in `dir`.
+ * Keeps the sealed record in one file (`offline-state-js-v1.bin`) in `dir`.
  *
  * A write goes to a temporary file in the same directory, is fsynced and
  * renamed over the record, so an interrupted write leaves the previous record

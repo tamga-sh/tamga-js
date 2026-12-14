@@ -103,6 +103,17 @@ describe("FileStateBackend", () => {
     await new FileStateBackend(root).store(Uint8Array.from([1]));
     expect(fs.readdirSync(root)).toEqual([STATE_FILE_NAME]);
   });
+
+  it("names its file for this SDK, so two SDKs in one directory never read each other's record (A43)", async () => {
+    expect(STATE_FILE_NAME).toBe("offline-state-js-v1.bin");
+    await new FileStateBackend(root).store(Uint8Array.from([1]));
+    expect(fs.readdirSync(root)).toEqual(["offline-state-js-v1.bin"]);
+  });
+
+  it("does not read another SDK's record that lies in the same directory (A43)", async () => {
+    fs.writeFileSync(path.join(root, "offline-state-rust-v1.bin"), Buffer.from([7, 7, 7]));
+    expect(await new FileStateBackend(root).load()).toBeUndefined();
+  });
 });
 
 describe("hostile entries at the state path", () => {

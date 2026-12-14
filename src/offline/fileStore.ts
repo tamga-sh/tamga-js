@@ -27,8 +27,12 @@ import type { Stats } from "node:fs";
 import { OfflineError } from "./errors.js";
 import type { OfflineNodeRuntime } from "./nodeFs.js";
 
-/** The one file of the backend. */
-export const STATE_FILE_NAME = "offline-state.bin";
+/**
+ * The one file of the backend. Each SDK names its own, because the sealed
+ * layout is that SDK's own: two SDKs sharing a directory would otherwise open
+ * each other's record and report it as tampered.
+ */
+export const STATE_FILE_NAME = "offline-state-js-v1.bin";
 /** Reads are capped here: a sealed record is a few KB, so more is not one. */
 export const MAX_STATE_FILE_BYTES = 2 * 1024 * 1024;
 /** A leftover temp file must be at least this old (seconds) to be swept. */
