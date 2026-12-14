@@ -10,6 +10,7 @@ import { base64UrlDecode } from "../src/offline/encoding.js";
 import { PENDING_REQUEST_MAX_AGE_SECS, StateSealer, emptyState, type OfflineStateRecord } from "../src/offline/state.js";
 import { buildLicenseFile, buildMachineFile } from "../src/testing/files.js";
 import { TestSigningKey } from "../src/testing/key.js";
+import { wrapOfflineBundle } from "../src/testing/offline.js";
 import { testKeySet } from "../src/testing/keySet.js";
 import { TEST_DEFAULTS } from "../src/testing/payloads.js";
 import { FINGERPRINT, harness, LICENSE_KEY, OTHER_LICENSE_ID, SpyBackend, T0, type Harness } from "./support/offline-harness.js";
@@ -862,6 +863,126 @@ describe("nothing installed, no state (A25)", () => {
     expect(await offlineCode(h.activator.importBundle(renewBundle))).toBe("OFFLINE_NONCE_MISMATCH");
     expect(await offlineCode(h.activator.createRequest("renew"))).toBe("STATE_MISSING");
     expect(await offlineCode(h.activator.verifyInstalled())).toBe("STATE_MISSING");
+  });
+});
+
+describe("tombstones on every read (A26)", () => {
+  it("refuses an installed bundle whose jti was revoked, in verifyInstalled and in status", async () => {
+    const h = harness();
+    await activate(h);
+    const state = await peek(h);
+    await seed(h, { ...state, tombstones: [state.installed?.jti as string] });
+    expect(await offlineCode(h.restart().verifyInstalled())).toBe("OFFLINE_BUNDLE_REVOKED");
+    expect(await offlineCode(h.restart().status())).toBe("OFFLINE_BUNDLE_REVOKED");
+  });
+});
+
+describe("no lost updates (A27)", () => {
+  it("takes the backend's lock around every write and no lock for a plain read", async () => {
+    const h = harness();
+    await h.activator.status();
+    await h.activator.pendingReceipts().catch(() => undefined);
+    const readsOnly = h.backend.locks;
+    await activate(h);
+    expect(h.backend.locks).toBeGreaterThan(readsOnly);
+    const afterActivation = h.backend.locks;
+    await h.activator.status();
+    await h.activator.trustedNow();
+    expect(h.backend.locks).toBe(afterActivation);
+  });
+
+  it("keeps a deactivation that lands between verifyInstalled's check and its time-mark write", async () => {
+    const h = harness();
+    await activate(h);
+    const other = h.restart();
+    h.clock.now = T0 + 120; // far enough past the stored mark that verifyInstalled wants to write
+    h.backend.beforeLock = async () => {
+      await other.createDeactivationReceipt();
+    };
+    // The verification itself was fine when it ran; the stale record is not written back.
+    const outcome = await caught(h.activator.verifyInstalled());
+    expect(outcome).toBeInstanceOf(OfflineError);
+    const state = await peek(h);
+    expect(state.installed).toBeUndefined();
+    expect(state.tombstones).toHaveLength(1);
+    expect(state.receipts).toHaveLength(1);
+    expect(state.high_water).toBeLessThanOrEqual(T0 + 120);
+  });
+
+  it("raises the mark on the fresh record when nothing else changed", async () => {
+    const h = harness();
+    await activate(h);
+    const other = h.restart();
+    h.clock.now = T0 + 120;
+    h.backend.beforeLock = async () => {
+      await other.createRequest("renew");
+    };
+    await h.activator.verifyInstalled();
+    const state = await peek(h);
+    expect(state.pending?.kind).toBe("renew");
+    expect(state.high_water).toBe(T0 + 120);
+  });
+
+  it("serialises two activators' writes through the backend lock", async () => {
+    const h = harness();
+    const other = h.restart();
+    const [a, b] = await Promise.all([h.activator.createRequest("activate"), other.createRequest("activate")]);
+    expect(b.text).toBe(a.text);
+  });
+});
+
+describe("receipts dated in the future (A28)", () => {
+  it("are re-minted when more than 300 s ahead of the trusted time", async () => {
+    const h = harness();
+    await activate(h);
+    h.clock.now = T0 + 1000; // the clock ran ahead while the receipt was made
+    const first = (await h.activator.createDeactivationReceipt()).text;
+    h.clock.now = T0;
+    const [shown] = await h.activator.pendingReceipts();
+    expect(shown?.request.text).not.toBe(first);
+    expect(shown?.createdAt).toBe(T0);
+  });
+
+  it("are left alone at exactly 300 s ahead", async () => {
+    const h = harness();
+    await activate(h);
+    h.clock.now = T0 + 300;
+    const first = (await h.activator.createDeactivationReceipt()).text;
+    h.clock.now = T0;
+    expect((await h.activator.pendingReceipts())[0]?.request.text).toBe(first);
+  });
+});
+
+describe("canonical storage (A29)", () => {
+  it("stores the signed enc and sig re-armoured, never the raw text", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const bundle = await h.bundle(request, { envelope: { future: "x".repeat(50_000) } });
+    const padded = `\n\n${bundle.replaceAll("\n", " \t\r\n")}${" ".repeat(100_000)}\n`;
+    await h.activator.importBundle(padded);
+    const stored = (await peek(h)).installed?.bundle as string;
+    const body = bundle.split("\n").filter((line) => !line.startsWith("-----")).join("");
+    const { enc, sig } = JSON.parse(Buffer.from(body, "base64").toString("utf8")) as { enc: string; sig: string };
+    expect(stored).toBe(wrapOfflineBundle(enc, sig));
+    expect(stored.length).toBeLessThan(bundle.length);
+    expect(stored).not.toContain("future");
+    expect(stored.startsWith("-----BEGIN TAMGA OFFLINE BUNDLE-----\n")).toBe(true);
+    expect(stored.split("\n").every((line) => line.length <= 64)).toBe(true);
+    await expect(h.restart().verifyInstalled()).resolves.toBeDefined();
+  });
+});
+
+describe("trusted keys through the public constructor", () => {
+  it("refuses a retired key at import and accepts it at verify", async () => {
+    const { SigningKeySet: PublicKeySet } = await import("../src/index.js");
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const bundle = await h.bundle(request);
+    const newer = TestSigningKey.generate();
+    const retiredSet = PublicKeySet.fromPublicKeys([newer.publicKeyBase64], { retired: [h.key.publicKeyBase64] });
+    expect(await offlineCode(h.restart({ trustedKeys: retiredSet }).importBundle(bundle))).toBe("OFFLINE_BUNDLE_INVALID");
+    await h.activator.importBundle(bundle);
+    await expect(h.restart({ trustedKeys: retiredSet }).verifyInstalled()).resolves.toBeDefined();
   });
 });
 

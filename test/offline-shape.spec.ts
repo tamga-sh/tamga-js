@@ -109,6 +109,13 @@ describe("verifyBundleEnvelope", () => {
     expect(() => verifyBundleEnvelope(text, keys, true)).toThrow(/OFFLINE_BUNDLE_INVALID/);
   });
 
+  it("trims a megabyte of whitespace in linear time", () => {
+    const started = performance.now();
+    expect(trimBundleText(`${" ".repeat(1_000_000)}x${" ".repeat(1_000_000)}`)).toBe("x");
+    expect(trimBundleText(" ".repeat(2_000_000))).toBe("");
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+
   it("trims only the ends", () => {
     expect(trimBundleText(" \n\tabc d\r\n")).toBe("abc d");
   });

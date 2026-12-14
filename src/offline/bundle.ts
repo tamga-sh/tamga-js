@@ -11,7 +11,7 @@
 import { constantTimeEqual } from "../checkout/claims.js";
 import type { SigningKeySet } from "../checkout/keySet.js";
 import { ML_DSA_87_SIGNATURE_LENGTH, SIGNING_CONTEXTS, verifyMlDsa87 } from "../crypto/mlDsa.js";
-import { base64Decode } from "../internal/base64.js";
+import { base64Decode, base64Encode } from "../internal/base64.js";
 import { isCanonicalNonce } from "./request.js";
 import { isCanonicalUuid, utf8 } from "./encoding.js";
 import { OfflineError } from "./errors.js";
@@ -31,7 +31,21 @@ const BUNDLE_TYPE = "offline-bundles";
 export interface OfflineBundleEnvelope {
   /** The signed base64 text, exactly as transmitted. */
   readonly enc: string;
+  /** The signature's base64 text, as transmitted. */
+  readonly sig: string;
   readonly signature: Uint8Array;
+}
+
+/**
+ * The canonical text of a bundle: the signed `enc` and `sig` re-armoured at 64
+ * columns, with every unknown member and all unsigned whitespace dropped. This is
+ * what is stored, so padding in an imported text cannot grow the state record.
+ */
+export function armourBundle(enc: string, sig: string): string {
+  const body = base64Encode(utf8(JSON.stringify({ enc, sig, alg: OFFLINE_BUNDLE_ALG })));
+  const lines: string[] = [];
+  for (let i = 0; i < body.length; i += 64) lines.push(body.slice(i, i + 64));
+  return `${OFFLINE_BUNDLE_BEGIN}\n${lines.join("\n")}\n${OFFLINE_BUNDLE_END}\n`;
 }
 
 /** What a bundle answers. */
@@ -124,7 +138,7 @@ export function verifyBundleEnvelope(text: unknown, keys: SigningKeySet, liveOnl
     if (liveOnly && !keys.isLive(keyId)) continue;
     const publicKey = keys.find(keyId);
     if (publicKey !== undefined && verifyMlDsa87(message, signature, publicKey, SIGNING_CONTEXTS.offlineBundle)) {
-      return { enc, signature };
+      return { enc, sig, signature };
     }
   }
   return fail();

@@ -19,6 +19,16 @@ export class SpyBackend implements StateBackend {
   loads = 0;
   failStore: Error | undefined;
   failLoad: Error | undefined;
+  /** Runs just before the lock is taken, where a test lets another activator slip in. */
+  beforeLock: (() => Promise<void>) | undefined;
+  locks = 0;
+  async withLock<T>(task: () => Promise<T>): Promise<T> {
+    const hook = this.beforeLock;
+    this.beforeLock = undefined;
+    if (hook !== undefined) await hook();
+    this.locks += 1;
+    return this.inner.withLock(task);
+  }
   async load(): Promise<Uint8Array | undefined> {
     this.loads += 1;
     if (this.failLoad !== undefined) throw this.failLoad;

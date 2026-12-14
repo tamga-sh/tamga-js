@@ -20,7 +20,10 @@ import type { StateBackend } from "./state.js";
  * mode is yours. A directory or other non-regular entry at the state path is
  * damage (`STATE_TAMPERED` on read) that the backend never deletes: a write
  * fails naming the path and asking for its removal. Reads refuse a symbolic
- * link, anything that is not a regular file, and anything over 2 MiB.
+ * link, anything that is not a regular file, and anything over 2 MiB. A symbolic
+ * link at the path is replaced by a write (the link itself, never its target), which
+ * is how a recovery from one succeeds. Writers coordinate through the lock file
+ * `offline-state.lock` beside the record (`withLock`).
  *
  * Only Node.js has this backend. On Deno, Bun and in browsers pass your own
  * {@link StateBackend}. A plain file does not stop someone who can restore an
@@ -48,6 +51,10 @@ export class FileStateBackend implements StateBackend {
 
   store(data: Uint8Array): Promise<void> {
     return this.#store.store(data);
+  }
+
+  withLock<T>(task: () => Promise<T>): Promise<T> {
+    return this.#store.withLock(task);
   }
 }
 

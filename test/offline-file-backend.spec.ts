@@ -9,6 +9,10 @@ import { OfflineError } from "../src/offline/errors.js";
 import { defaultOfflineStateDirFor, FileStateBackend } from "../src/offline/fileBackend.js";
 import {
   FileStore,
+  LOCK_FILE_NAME,
+  LOCK_POLL_MS,
+  LOCK_STALE_MS,
+  LOCK_TIMEOUT_MS,
   MAX_STATE_FILE_BYTES,
   RENAME_ATTEMPTS,
   RENAME_RETRY_DELAY_MS,
@@ -181,6 +185,139 @@ describe("hostile entries at the state path", () => {
     const blocker = path.join(root, "file");
     fs.writeFileSync(blocker, "x");
     expect(new FileStore(runtime(), path.join(blocker, "sub")).load()).toBeUndefined();
+  });
+});
+
+describe("a symbolic link or special file at the state path on store (A30)", () => {
+  it.runIf(posix)("replaces a symbolic link itself, never following it, so recovery works", async () => {
+    const target = path.join(root, "target");
+    fs.writeFileSync(target, "precious");
+    const entry = path.join(root, STATE_FILE_NAME);
+    fs.symlinkSync(target, entry);
+    const backend = new FileStateBackend(root);
+    expect((await failure(backend.load())).code).toBe("STATE_TAMPERED");
+    await backend.store(Uint8Array.from([7, 7]));
+    expect(fs.lstatSync(entry).isFile()).toBe(true);
+    expect(fs.readFileSync(target, "utf8")).toBe("precious");
+    expect(await backend.load()).toEqual(Uint8Array.from([7, 7]));
+  });
+
+  it.runIf(posix)("replaces a dangling link as well", async () => {
+    fs.symlinkSync(path.join(root, "nowhere"), path.join(root, STATE_FILE_NAME));
+    await new FileStateBackend(root).store(Uint8Array.from([1]));
+    expect(fs.existsSync(path.join(root, "nowhere"))).toBe(false);
+    expect(fs.lstatSync(path.join(root, STATE_FILE_NAME)).isFile()).toBe(true);
+  });
+
+  it.runIf(posix)("refuses a FIFO, names its path and never deletes it", async () => {
+    const fifo = path.join(root, STATE_FILE_NAME);
+    expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+    const error = await failure(new FileStateBackend(root).store(Uint8Array.from([1])));
+    expect(error.message).toContain(fifo);
+    expect(fs.lstatSync(fifo).isFIFO()).toBe(true);
+  });
+});
+
+describe("the state directory is absolute (A32)", () => {
+  it("resolves a relative directory when the backend is built", () => {
+    const store = new FileStore(runtime(), path.join("relative", "dir"));
+    expect(path.isAbsolute(store.path)).toBe(true);
+    expect(store.path).toBe(path.resolve("relative", "dir", STATE_FILE_NAME));
+  });
+});
+
+describe("the advisory lock (A27)", () => {
+  const lockPath = (): string => path.join(root, LOCK_FILE_NAME);
+
+  it("is held for the task and gone afterwards, also when the task fails", async () => {
+    const store = new FileStore(runtime(), root);
+    await store.withLock(async () => {
+      expect(fs.statSync(lockPath()).isFile()).toBe(true);
+    });
+    expect(fs.existsSync(lockPath())).toBe(false);
+    await expect(store.withLock(() => Promise.reject(new Error("boom")))).rejects.toThrow("boom");
+    expect(fs.existsSync(lockPath())).toBe(false);
+  });
+
+  it("creates the directory 0700 when it is the first thing to be asked", async () => {
+    const dir = path.join(root, "fresh");
+    await new FileStore(runtime(), dir).withLock(async () => undefined);
+    expect(fs.statSync(dir).isDirectory()).toBe(true);
+  });
+
+  it("excludes a second holder: two stores never run their tasks at the same time", async () => {
+    const a = new FileStore(runtime(), root);
+    const b = new FileStore(runtime(), root);
+    let inside = 0;
+    let overlap = false;
+    const task = async (): Promise<void> => {
+      inside += 1;
+      if (inside > 1) overlap = true;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      inside -= 1;
+    };
+    await Promise.all([a.withLock(task), b.withLock(task), a.withLock(task), b.withLock(task)]);
+    expect(overlap).toBe(false);
+  });
+
+  it("waits for a foreign lock, polling, and gives up with a backend error that names the file", async () => {
+    fs.writeFileSync(lockPath(), "someone-else");
+    let now = Date.now();
+    const sleeps: number[] = [];
+    const store = new FileStore(runtime(), root, {
+      now: () => now,
+      sleep: (ms) => {
+        sleeps.push(ms);
+        now += ms;
+        return Promise.resolve();
+      },
+    });
+    const error = await failure(store.withLock(async () => undefined));
+    expect(error.message).toContain(lockPath());
+    expect(sleeps.every((ms) => ms === LOCK_POLL_MS)).toBe(true);
+    expect(sleeps.length * LOCK_POLL_MS).toBeGreaterThanOrEqual(LOCK_TIMEOUT_MS - LOCK_POLL_MS);
+    expect(fs.readFileSync(lockPath(), "utf8")).toBe("someone-else");
+  });
+
+  it("takes over a lock that is older than the stale limit", async () => {
+    fs.writeFileSync(lockPath(), "crashed");
+    const old = new Date(Date.now() - LOCK_STALE_MS - 1000);
+    fs.utimesSync(lockPath(), old, old);
+    let ran = false;
+    await new FileStore(runtime(), root).withLock(async () => {
+      ran = true;
+    });
+    expect(ran).toBe(true);
+    expect(fs.existsSync(lockPath())).toBe(false);
+  });
+
+  it("does not remove a lock that another holder took after ours was broken", async () => {
+    const store = new FileStore(runtime(), root);
+    await store.withLock(async () => {
+      fs.rmSync(lockPath());
+      fs.writeFileSync(lockPath(), "the-new-holder");
+    });
+    expect(fs.readFileSync(lockPath(), "utf8")).toBe("the-new-holder");
+  });
+
+  it("refuses a lock path that is a directory, and never deletes it", async () => {
+    fs.mkdirSync(lockPath());
+    const error = await failure(new FileStore(runtime(), root).withLock(async () => undefined));
+    expect(error.message).toContain(lockPath());
+    expect(fs.statSync(lockPath()).isDirectory()).toBe(true);
+  });
+
+  it("is exposed by FileStateBackend", async () => {
+    let ran = false;
+    await new FileStateBackend(root).withLock(async () => {
+      ran = true;
+    });
+    expect(ran).toBe(true);
+  });
+
+  it("never turns a failed unlock into an error", async () => {
+    const wrapped = { ...fs, unlinkSync: () => { throw errno("EBUSY"); } } as unknown as typeof fs;
+    await expect(new FileStore(runtime({ fs: wrapped }), root).withLock(async () => 5)).resolves.toBe(5);
   });
 });
 

@@ -19,7 +19,7 @@ import { resolveFingerprintInput } from "../hardware/metadata.js";
 import {
   decodeBundlePayload,
   verifyBundleEnvelope,
-  trimBundleText,
+  armourBundle,
   type OfflineBundleKind,
   type OfflineBundlePayload,
 } from "./bundle.js";
@@ -42,6 +42,7 @@ import {
   emptyState,
   livePending,
   MAX_OUTSTANDING_RECEIPTS,
+  PENDING_FUTURE_SKEW_SECS,
   PENDING_IAT_SKEW_SECS,
   RECEIPT_MAX_AGE_SECS,
   StateSealer,
@@ -306,6 +307,19 @@ export class OfflineActivator {
     return livePending(state, sys, Math.max(sys, state.high_water, this.#memoHighWater));
   }
 
+  /**
+   * As {@link #serial}, and holding the backend's lock for the whole task, so a
+   * read-modify-write cannot lose an update another process makes in between.
+   */
+  #mutate<T>(task: () => Promise<T>): Promise<T> {
+    return this.#serial(() => this.#locked(task));
+  }
+
+  #locked<T>(task: () => Promise<T>): Promise<T> {
+    const state = this.#state;
+    return state.withLock === undefined ? task() : state.withLock(task);
+  }
+
   /** One read of the system clock. */
   #now(): number {
     const value = this.#clock();
@@ -371,6 +385,7 @@ export class OfflineActivator {
   status(): Promise<OfflineStatus> {
     return this.#serial(async () => {
       const state = await this.#load();
+      if (state.installed !== undefined && state.tombstones.includes(state.installed.jti)) throw OfflineError.bundleRevoked();
       const pending = this.#live(state, this.#now());
       const receiptOutstanding = state.receipts.length > 0;
       const stateName: OfflineStateName =
@@ -413,7 +428,7 @@ export class OfflineActivator {
 
   /** Drops the waiting activation or renewal request, so the next `createRequest` makes a new one. Does nothing when none is waiting. */
   discardPending(): Promise<void> {
-    return this.#serial(async () => {
+    return this.#mutate(async () => {
       const state = await this.#load();
       if (state.pending === undefined) return;
       const { pending: _dropped, ...rest } = state;
@@ -426,7 +441,7 @@ export class OfflineActivator {
    * exactly as created. Empty when there is none.
    */
   pendingReceipts(): Promise<OfflineReceipt[]> {
-    return this.#serial(async () => {
+    return this.#mutate(async () => {
       const refreshed = await this.#refreshReceipts(await this.#load());
       return refreshed.receipts.map((r) => ({
         request: this.#showAgain("deactivate", r.text),
@@ -446,9 +461,12 @@ export class OfflineActivator {
    */
   async #refreshReceipts(state: OfflineStateRecord): Promise<OfflineStateRecord> {
     const now = this.#now();
-    if (!state.receipts.some((r) => now - r.created > RECEIPT_MAX_AGE_SECS)) return state;
+    const trusted = Math.max(now, state.high_water, this.#memoHighWater);
+    const stale = (r: { created: number }): boolean =>
+      now - r.created > RECEIPT_MAX_AGE_SECS || r.created - trusted > PENDING_FUTURE_SKEW_SECS;
+    if (!state.receipts.some(stale)) return state;
     const receipts = state.receipts.map((r) =>
-      now - r.created > RECEIPT_MAX_AGE_SECS
+      stale(r)
         ? { ...r, text: encodeOfflineRequest(this.#fields("deactivate", r.license_id, r.machine_id, undefined, now)).text, created: now }
         : r,
     );
@@ -463,7 +481,7 @@ export class OfflineActivator {
    * when there is no such receipt.
    */
   clearDeactivationReceipt(jti: string): Promise<void> {
-    return this.#serial(async () => {
+    return this.#mutate(async () => {
       const state = await this.#load();
       const receipts = state.receipts.filter((r) => r.jti !== jti);
       if (receipts.length === state.receipts.length) return;
@@ -517,7 +535,7 @@ export class OfflineActivator {
    * resets a damaged record by itself.
    */
   createRequest(kind: "activate" | "renew", machine?: OfflineMachineInfo): Promise<OfflineRequest> {
-    return this.#serial(async () => {
+    return this.#mutate(async () => {
       if (kind !== "activate" && kind !== "renew") {
         throw OfflineError.config("createRequest builds activate and renew requests; use createDeactivationReceipt for deactivate");
       }
@@ -563,7 +581,7 @@ export class OfflineActivator {
    * dropped, since nothing is left to renew.
    */
   createDeactivationReceipt(): Promise<OfflineRequest> {
-    return this.#serial(async () => {
+    return this.#mutate(async () => {
       const loaded = await this.#load();
       const state = loaded.installed === undefined ? await this.#refreshReceipts(loaded) : loaded;
       const installed = state.installed;
@@ -605,10 +623,11 @@ export class OfflineActivator {
   }
 
   /** Steps 1 to 3 on a bundle text; `liveOnly` is true for an import. */
-  #open(text: string, liveOnly: boolean): OfflineBundlePayload {
-    const payload = decodeBundlePayload(verifyBundleEnvelope(text, this.#keys, liveOnly));
+  #open(text: string, liveOnly: boolean): { payload: OfflineBundlePayload; canonical: string } {
+    const envelope = verifyBundleEnvelope(text, this.#keys, liveOnly);
+    const payload = decodeBundlePayload(envelope);
     this.#checkAgainstConfig(payload);
-    return payload;
+    return { payload, canonical: armourBundle(envelope.enc, envelope.sig) };
   }
 
   /** Step 7, plus the consistency checks between the signed envelope and the two files it carries. */
@@ -681,8 +700,8 @@ export class OfflineActivator {
    * every start).
    */
   importBundle(bundleText: string): Promise<VerifiedOffline> {
-    return this.#serial(async () => {
-      const payload = this.#open(bundleText, true);
+    return this.#mutate(async () => {
+      const { payload, canonical } = this.#open(bundleText, true);
       const at = payload.data.attributes;
       const state = await this.#load();
       // Revoked first: a deactivated bundle replayed later must say so, not "no request pending".
@@ -722,7 +741,7 @@ export class OfflineActivator {
         {
           ...rest,
           installed: {
-            bundle: trimBundleText(bundleText),
+            bundle: canonical,
             jti: payload.meta.jti,
             iat: payload.meta.iat,
             exp: verified.bundle.expiresAt ?? 0,
@@ -755,18 +774,35 @@ export class OfflineActivator {
   verifyInstalled(): Promise<VerifiedOffline> {
     return this.#serial(async () => {
       const state = await this.#load();
-      if (state.installed === undefined) throw OfflineError.stateMissing("no bundle is installed");
-      const payload = this.#open(state.installed.bundle, false);
+      const installed = state.installed;
+      if (installed === undefined) throw OfflineError.stateMissing("no bundle is installed");
+      if (state.tombstones.includes(installed.jti)) throw OfflineError.bundleRevoked();
+      const { payload } = this.#open(installed.bundle, false);
       const sys = this.#now(); // the one clock read of this call
       const now = this.#trustedNow(state, sys);
       if (payload.meta.iat > now + BUNDLE_ISSUED_SKEW_SECS) throw CheckoutError.fileNotYetValid(payload.meta.iat);
       const verified = await this.#verifyPair(payload, now);
       if (sys - state.high_water >= HIGH_WATER_PERSIST_SECS) {
-        await this.#save({ ...state, high_water: sys }, false);
+        await this.#raiseMark(installed.jti, sys);
       } else {
         this.#memoHighWater = Math.max(this.#memoHighWater, sys);
       }
       return verified;
+    });
+  }
+
+  /**
+   * Raises the stored time mark to `sys`. The record verified a moment ago may
+   * have changed since (a deactivation in another process), so under the lock it
+   * is read again and only its mark is raised: writing the stale copy back would
+   * resurrect a revoked bundle and lose a receipt.
+   */
+  #raiseMark(verifiedJti: string, sys: number): Promise<void> {
+    return this.#locked(async () => {
+      const fresh = await this.#load();
+      if (fresh.tombstones.includes(verifiedJti)) throw OfflineError.bundleRevoked();
+      if (fresh.installed === undefined) throw OfflineError.stateMissing("the bundle was removed while it was being verified");
+      await this.#save({ ...fresh, high_water: Math.max(fresh.high_water, sys) }, false);
     });
   }
 }

@@ -533,7 +533,7 @@ browsers pass their own `StateBackend`. The example is
 [`docs/examples/offline-activation.ts`](docs/examples/offline-activation.ts).
 
 ```ts
-import { detectFingerprintSync, OfflineActivator, SigningKeySet } from "@tamga/sdk";
+import { detectFingerprintSync, OfflineActivator, OfflineError, SigningKeySet } from "@tamga/sdk";
 
 const activator = new OfflineActivator({
   accountId, productId,
@@ -544,13 +544,21 @@ const activator = new OfflineActivator({
 });
 
 // At start-up: look before you create. A request already waiting is shown again.
-const status = await activator.status();         // none | pending | installed | tombstoned
+let status;
+try {
+  status = await activator.status();               // none | pending | installed | tombstoned
+} catch (error) {
+  // STATE_TAMPERED: the record is damaged (or the licence key is wrong: the two look alike).
+  // Starting a new activation is the recovery: it begins from an empty record.
+  if (!(error instanceof OfflineError) || error.code !== "STATE_TAMPERED") throw error;
+  status = { state: "none" as const };
+}
 if (status.state === "installed") {
-  await activator.verifyInstalled();              // throws on expiry, CLOCK_ROLLBACK, damage
+  await activator.verifyInstalled();              // throws on expiry, CLOCK_ROLLBACK, damage (STATE_TAMPERED: same recovery)
 } else {
   const request = status.state === "pending"
     ? await activator.pendingRequest()
-    : await activator.createRequest("activate", { name: "Lab PC" });
+    : await activator.createRequest("activate", { name: "Lab PC" }); // also the recovery from STATE_TAMPERED
   // show request.url, or save request.fileBytes as request.fileName, for the customer
 }
 
@@ -572,8 +580,8 @@ await activator.importBundle(bundleText);
   and at feature boundaries, not in a hot loop.
 - **State.** One sealed record (AES-256-GCM under a key derived from the licence key, the account,
   the product and the fingerprint) in `FileStateBackend` (default `$XDG_DATA_HOME/tamga/<account>/<product>/`,
-  `~/Library/Application Support/tamga/...`, `%LOCALAPPDATA%\tamga\...`), written atomically with mode 0600.
-  Implement `StateBackend` to keep it in the operating system's keychain (or a TPM-backed store) instead.
+  `~/Library/Application Support/tamga/...`, `%LOCALAPPDATA%\tamga\...`), written atomically with mode 0600 under a lock file (`offline-state.lock`) so two processes cannot lose each other's update; a stored bundle is the signed envelope re-armoured, never the raw text.
+  Implement `StateBackend` (with `withLock`, if two writers can reach it) to keep it in the operating system's keychain (or a TPM-backed store) instead.
 - **Recovery.** A damaged record is `STATE_TAMPERED`, and so is a wrongly set licence key: an AEAD
   failure cannot tell the two apart. `createRequest("activate")` is the only call that starts over
   from a damaged record, exactly as if the file had been deleted: the time mark, the revoked-bundle list and

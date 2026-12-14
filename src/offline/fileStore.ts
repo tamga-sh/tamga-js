@@ -35,6 +35,12 @@ export const STALE_TEMP_AGE_SECS = 60;
 /** How often, and how long apart, a transient rename failure is retried. */
 export const RENAME_ATTEMPTS = 5;
 export const RENAME_RETRY_DELAY_MS = 50;
+/** The advisory lock file next to the record, and how it is waited for and broken. */
+export const LOCK_FILE_NAME = "offline-state.lock";
+export const LOCK_TIMEOUT_MS = 10_000;
+export const LOCK_POLL_MS = 25;
+/** A lock this old belongs to a process that died holding it. Holders keep it for milliseconds. */
+export const LOCK_STALE_MS = 30_000;
 
 const TEMP_PREFIX = ".state-";
 const TEMP_SUFFIX = ".tmp";
@@ -62,8 +68,9 @@ export class FileStore {
   constructor(runtime: OfflineNodeRuntime, dir: string, hooks: FileStoreHooks = {}) {
     if (typeof dir !== "string" || dir.length === 0) throw OfflineError.config("the state directory is empty");
     this.#runtime = runtime;
-    this.#dir = dir;
-    this.#file = runtime.path.join(dir, STATE_FILE_NAME);
+    // Absolute from here on, so a later chdir cannot move the record.
+    this.#dir = runtime.path.resolve(dir);
+    this.#file = runtime.path.join(this.#dir, STATE_FILE_NAME);
     this.#hooks = hooks;
   }
 
@@ -142,7 +149,8 @@ export class FileStore {
     }
     try {
       const existing = fs.lstatSync(this.#file);
-      if (!existing.isFile()) {
+      // A link is replaced by the rename, never followed; anything else is not ours to replace.
+      if (!existing.isFile() && !existing.isSymbolicLink()) {
         throw OfflineError.backend(`${this.#file} is not a regular file; remove it and try again`);
       }
     } catch (error) {
@@ -160,6 +168,68 @@ export class FileStore {
       throw OfflineError.backend("could not replace the state file", error);
     }
     this.#syncDirectoryBestEffort();
+  }
+
+  /**
+   * Runs `task` while holding the exclusive lock file `offline-state.lock`
+   * beside the record: created with `O_EXCL`, holding a random token, polled
+   * every 25 ms for up to 10 s, taken over when it is older than 30 s (its
+   * holder died), and removed afterwards only if it still holds our token. A
+   * lock path that is not a regular file is never touched.
+   */
+  async withLock<T>(task: () => Promise<T>): Promise<T> {
+    const { fs, path, platform } = this.#runtime;
+    const now = this.#hooks.now ?? Date.now;
+    const sleep = this.#hooks.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    try {
+      fs.mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
+    } catch (error) {
+      throw OfflineError.backend("could not create the state directory", error);
+    }
+    const lock = path.join(this.#dir, LOCK_FILE_NAME);
+    const token = this.#randomSuffix();
+    const started = now();
+    for (;;) {
+      try {
+        const fd = fs.openSync(lock, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+        try {
+          fs.writeSync(fd, token);
+        } finally {
+          fs.closeSync(fd);
+        }
+        break;
+      } catch (error) {
+        const code = errnoCode(error);
+        const busy = code === "EEXIST" || (platform === "win32" && TRANSIENT_WINDOWS_CODES.has(code ?? ""));
+        if (!busy) throw OfflineError.backend("could not lock the state", error);
+      }
+      let age: number;
+      try {
+        const info = fs.lstatSync(lock);
+        if (!info.isFile()) throw OfflineError.backend(`${lock} is not a regular file; remove it and try again`);
+        age = now() - info.mtimeMs;
+      } catch (error) {
+        if (error instanceof OfflineError) throw error;
+        continue; // released between the open and the stat
+      }
+      if (age > LOCK_STALE_MS) {
+        this.#removeQuietly(lock);
+        continue;
+      }
+      if (now() - started >= LOCK_TIMEOUT_MS) {
+        throw OfflineError.backend(`could not lock the state: ${lock} is held by another process; remove it if none is running`);
+      }
+      await sleep(LOCK_POLL_MS);
+    }
+    try {
+      return await task();
+    } finally {
+      try {
+        if (fs.readFileSync(lock, "utf8") === token) fs.unlinkSync(lock);
+      } catch {
+        // A lock that cannot be removed is broken as stale by the next holder; the work already landed.
+      }
+    }
   }
 
   #randomSuffix(): string {

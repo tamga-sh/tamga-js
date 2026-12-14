@@ -49,6 +49,16 @@ export interface StateBackend {
    * the old record or the new one, never a mixture.
    */
   store(data: Uint8Array): Promise<void>;
+  /**
+   * Optional: runs `task` while holding an exclusive lock that every writer of
+   * this store (this process or another) takes, and releases it when `task`
+   * settles. The activator wraps every read-modify-write of the record in it, so
+   * two processes sharing one store cannot lose each other's update. A store
+   * that two writers can reach (a file, a keychain item) should implement it; an
+   * in-memory store gets its own mutex. Without it only calls on one activator
+   * are serialised.
+   */
+  withLock?<T>(task: () => Promise<T>): Promise<T>;
 }
 
 /**
@@ -57,6 +67,7 @@ export interface StateBackend {
  */
 export class MemoryStateBackend implements StateBackend {
   #data: Uint8Array | undefined;
+  #tail: Promise<unknown> = Promise.resolve();
 
   load(): Promise<Uint8Array | undefined> {
     return Promise.resolve(this.#data === undefined ? undefined : new Uint8Array(this.#data));
@@ -65,6 +76,12 @@ export class MemoryStateBackend implements StateBackend {
   store(data: Uint8Array): Promise<void> {
     this.#data = new Uint8Array(data);
     return Promise.resolve();
+  }
+
+  withLock<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.#tail.then(task, task);
+    this.#tail = run.catch(() => undefined);
+    return run;
   }
 }
 

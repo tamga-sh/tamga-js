@@ -177,3 +177,25 @@ describe("MemoryStateBackend", () => {
     expect(await backend.load()).toEqual(Uint8Array.from([1, 2, 3]));
   });
 });
+
+describe("MemoryStateBackend.withLock", () => {
+  it("runs tasks one at a time in order and survives a failing task", async () => {
+    const backend = new MemoryStateBackend();
+    const order: string[] = [];
+    const slow = backend.withLock(async () => {
+      order.push("a-start");
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      order.push("a-end");
+      return 1;
+    });
+    const failing = backend.withLock(() => Promise.reject(new Error("boom")));
+    const last = backend.withLock(async () => {
+      order.push("c");
+      return 3;
+    });
+    await expect(failing).rejects.toThrow("boom");
+    expect(await slow).toBe(1);
+    expect(await last).toBe(3);
+    expect(order).toEqual(["a-start", "a-end", "c"]);
+  });
+});

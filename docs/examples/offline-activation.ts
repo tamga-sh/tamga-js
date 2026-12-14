@@ -38,7 +38,12 @@ const [command, file] = process.argv.slice(2);
 try {
   if (command === "request") {
     // Call status() at start-up first: a request that is already waiting is shown again, not remade.
-    const status = await activator.status();
+    // STATE_TAMPERED means the record is damaged (or the licence key is wrong, which looks the same):
+    // creating a new activation request is the recovery, it starts from an empty record.
+    const status = await activator.status().catch((error: unknown) => {
+      if (error instanceof OfflineError && error.code === "STATE_TAMPERED") return { state: "none" as const };
+      throw error;
+    });
     const request = status.state === "pending" ? await activator.pendingRequest() : await activator.createRequest("activate");
     writeFileSync(request.fileName, request.fileBytes);
     console.log(`Wrote ${request.fileName}. Or open: ${request.url ?? "(set pageBaseUrl to get a URL)"}`);
@@ -46,6 +51,7 @@ try {
     const verified = await activator.importBundle(readFileSync(file, "utf8"));
     console.log(`Installed ${verified.bundle.kind} bundle ${verified.bundle.jti}, expires ${verified.bundle.expiresAt ?? "never"}`);
   } else if (command === "verify") {
+    // STATE_TAMPERED here is recovered the same way: run `request` again.
     const verified = await activator.verifyInstalled();
     console.log(`License ${verified.license.license.id} is valid on this machine.`);
   } else {
