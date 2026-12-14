@@ -50,9 +50,6 @@ export function base64UrlDecode(text: string): Uint8Array | undefined {
   return base64UrlEncode(bytes) === text ? bytes : undefined;
 }
 
-/** Constant-time equality of two strings, compared as UTF-8 bytes. */
-export { constantTimeEqual } from "../checkout/claims.js";
-
 /** Whether `text` is a lower-case canonical hyphenated UUID (8-4-4-4-12). */
 export function isCanonicalUuid(text: unknown): text is string {
   return typeof text === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(text);
