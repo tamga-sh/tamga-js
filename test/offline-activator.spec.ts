@@ -1,0 +1,811 @@
+import { inspect } from "node:util";
+
+import { describe, expect, it } from "vitest";
+
+import { SigningKeySet } from "../src/checkout/keySet.js";
+import { CheckoutError } from "../src/errors.js";
+import { OfflineActivator } from "../src/offline/activator.js";
+import { OfflineError } from "../src/offline/errors.js";
+import { base64UrlDecode } from "../src/offline/encoding.js";
+import { PENDING_REQUEST_MAX_AGE_SECS, StateSealer, emptyState, type OfflineStateRecord } from "../src/offline/state.js";
+import { buildLicenseFile, buildMachineFile } from "../src/testing/files.js";
+import { TestSigningKey } from "../src/testing/key.js";
+import { testKeySet } from "../src/testing/keySet.js";
+import { TEST_DEFAULTS } from "../src/testing/payloads.js";
+import { FINGERPRINT, harness, LICENSE_KEY, OTHER_LICENSE_ID, SpyBackend, T0, type Harness } from "./support/offline-harness.js";
+
+const DAY = 24 * 3600;
+
+async function caught(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  throw new Error("expected a rejection");
+}
+
+async function offlineCode(promise: Promise<unknown>): Promise<string | undefined> {
+  const error = await caught(promise);
+  expect(error).toBeInstanceOf(OfflineError);
+  return (error as OfflineError).code;
+}
+
+async function checkoutKind(promise: Promise<unknown>): Promise<string> {
+  const error = await caught(promise);
+  expect(error).toBeInstanceOf(CheckoutError);
+  return (error as CheckoutError).kind;
+}
+
+/** Activates `h` (request, bundle, import) and returns the bundle text. */
+async function activate(h: Harness, options: Parameters<Harness["bundle"]>[1] = {}): Promise<string> {
+  const request = await h.activator.createRequest("activate");
+  const bundle = await h.bundle(request, options);
+  await h.activator.importBundle(bundle);
+  return bundle;
+}
+
+/** Writes `state` into the harness backend, sealed as the activator would. */
+async function seed(h: Harness, state: OfflineStateRecord): Promise<void> {
+  const sealer = new StateSealer(LICENSE_KEY, TEST_DEFAULTS.accountId, TEST_DEFAULTS.productId, FINGERPRINT);
+  await h.backend.inner.store(await sealer.seal(state));
+}
+
+async function peek(h: Harness): Promise<OfflineStateRecord> {
+  const sealer = new StateSealer(LICENSE_KEY, TEST_DEFAULTS.accountId, TEST_DEFAULTS.productId, FINGERPRINT);
+  return sealer.open((await h.backend.inner.load()) as Uint8Array);
+}
+
+describe("configuration", () => {
+  const base = (): Parameters<typeof harness>[0] => ({});
+  const keys = testKeySet(TestSigningKey.generate());
+  const config = (extra: Record<string, unknown>): OfflineActivator =>
+    new OfflineActivator({
+      accountId: TEST_DEFAULTS.accountId,
+      productId: TEST_DEFAULTS.productId,
+      licenseKey: LICENSE_KEY,
+      trustedKeys: keys,
+      fingerprint: FINGERPRINT,
+      state: new SpyBackend(),
+      ...base(),
+      ...extra,
+    });
+
+  it.each([
+    ["an upper-case account id", { accountId: TEST_DEFAULTS.accountId.toUpperCase() }],
+    ["a malformed product id", { productId: "nope" }],
+    ["a malformed licence id", { licenseId: "nope" }],
+    ["an empty licence key", { licenseKey: "" }],
+    ["no trusted keys", { trustedKeys: SigningKeySet.fromPublicKeys([]) }],
+    ["trusted keys that are not a key set", { trustedKeys: {} }],
+    ["a tolerance under a minute", { rollbackTolerance: 59 }],
+    ["a tolerance over an hour", { rollbackTolerance: 3601 }],
+    ["a fractional tolerance", { rollbackTolerance: 300.5 }],
+    ["a product in the verify options that differs from the config", { verifyOptions: { expectedProductId: TEST_DEFAULTS.licenseId } }],
+    ["a malformed policy id", { policyIds: ["x"] }],
+    ["a missing fingerprint", { fingerprint: undefined }],
+    ["an empty fingerprint", { fingerprint: "" }],
+    ["a fingerprint with U+0000", { fingerprint: "a\u0000b" }],
+    ["a fingerprint over 255 bytes", { fingerprint: "f".repeat(256) }],
+    ["a fingerprint of the wrong type", { fingerprint: 5 }],
+    ["a page base URL that is not a URL", { pageBaseUrl: "console" }],
+  ])("refuses %s before any I/O", (_name, extra) => {
+    const state = new SpyBackend();
+    expect(() => config({ ...extra, state })).toThrow(OfflineError);
+    expect(state.loads + state.stores).toBe(0);
+  });
+
+  it("accepts the same product in the verify options and the tolerance limits", () => {
+    expect(() => config({ verifyOptions: { expectedProductId: TEST_DEFAULTS.productId }, rollbackTolerance: 60 })).not.toThrow();
+    expect(() => config({ rollbackTolerance: 3600 })).not.toThrow();
+  });
+
+  it("rejects a clock that is not a number when it is read", async () => {
+    const activator = config({ clock: () => Number.NaN });
+    const error = await caught(activator.status());
+    expect(error).toBeInstanceOf(OfflineError);
+    expect((error as OfflineError).kind).toBe("config");
+  });
+
+  it("needs a StateBackend where there is no file system", () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, "process");
+    Object.defineProperty(globalThis, "process", { value: undefined, configurable: true });
+    try {
+      const attempt = (): unknown =>
+        new OfflineActivator({
+          accountId: TEST_DEFAULTS.accountId,
+          productId: TEST_DEFAULTS.productId,
+          licenseKey: LICENSE_KEY,
+          trustedKeys: keys,
+          fingerprint: FINGERPRINT,
+        });
+      expect(attempt).toThrow(/StateBackend/);
+    } finally {
+      if (original !== undefined) Object.defineProperty(globalThis, "process", original);
+    }
+  });
+});
+
+describe("the licence key stays secret (A11)", () => {
+  it("is in no string, inspection, JSON or error of the activator", async () => {
+    const h = harness();
+    const shown = [String(h.activator), inspect(h.activator, { depth: 5, showHidden: true }), JSON.stringify(h.activator)].join("\n");
+    expect(shown).not.toContain(LICENSE_KEY);
+    expect(Object.keys(h.activator)).toEqual([]);
+    const failures = [
+      await caught(h.activator.importBundle("garbage")),
+      await caught(h.activator.verifyInstalled()),
+      await caught(h.activator.pendingRequest()),
+    ];
+    for (const error of failures) {
+      expect(String((error as Error).message)).not.toContain(LICENSE_KEY);
+      expect(inspect(error)).not.toContain(LICENSE_KEY);
+    }
+  });
+});
+
+describe("requests", () => {
+  it("builds an activation request that carries the config, the clock and the sdk", async () => {
+    const h = harness({ licenseId: TEST_DEFAULTS.licenseId, pageBaseUrl: "https://console.example.com" });
+    const request = await h.activator.createRequest("activate", { name: "laptop", cores: 8 });
+    const payload = JSON.parse(Buffer.from(request.text.slice(5), "base64url").toString("utf8")) as Record<string, unknown>;
+    expect(payload).toMatchObject({
+      v: 1,
+      kind: "activate",
+      account_id: TEST_DEFAULTS.accountId,
+      product_id: TEST_DEFAULTS.productId,
+      license_id: TEST_DEFAULTS.licenseId,
+      machine_id: null,
+      fingerprint: FINGERPRINT,
+      fingerprint_meta: { scheme: "custom" },
+      machine: { name: "laptop", cores: 8 },
+      iat: T0,
+    });
+    expect(payload.sdk).toMatch(/^tamga-js\/\d+\.\d+\.\d+/);
+    expect(base64UrlDecode(payload.nonce as string)?.length).toBe(32);
+    expect(request.url).toBe(`https://console.example.com/${TEST_DEFAULTS.accountId}/activate#r=${request.text}`);
+    expect(request.fileName).toMatch(/^tamga-activate-[0-9a-f]{8}\.req$/);
+  });
+
+  it("sends null for a licence id it does not know", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    expect(JSON.parse(Buffer.from(request.text.slice(5), "base64url").toString()).license_id).toBeNull();
+  });
+
+  it("is idempotent: the same pending request comes back, also after a restart, without consulting the machine info", async () => {
+    const h = harness();
+    const first = await h.activator.createRequest("activate", { name: "a" });
+    const second = await h.activator.createRequest("activate", { name: "b" });
+    const restarted = await h.restart().createRequest("activate");
+    expect(second.text).toBe(first.text);
+    expect(restarted.text).toBe(first.text);
+    expect((await h.restart().pendingRequest()).text).toBe(first.text);
+  });
+
+  it("writes the state once for the first request and not again for a repeat", async () => {
+    const h = harness();
+    await h.activator.createRequest("activate");
+    const stores = h.backend.stores;
+    await h.activator.createRequest("activate");
+    expect(h.backend.stores).toBe(stores);
+  });
+
+  it("returns the same request for two concurrent calls", async () => {
+    const h = harness();
+    const [a, b] = await Promise.all([h.activator.createRequest("activate"), h.activator.createRequest("activate")]);
+    expect(b.text).toBe(a.text);
+  });
+
+  it("drops a pending request on request, and the next one is new", async () => {
+    const h = harness();
+    const first = await h.activator.createRequest("activate");
+    await h.activator.discardPending();
+    expect(await offlineCode(h.activator.pendingRequest())).toBe("OFFLINE_NO_PENDING_REQUEST");
+    expect((await h.activator.createRequest("activate")).text).not.toBe(first.text);
+  });
+
+  it("discarding with nothing pending writes nothing", async () => {
+    const h = harness();
+    await h.activator.discardPending();
+    expect(h.backend.stores).toBe(0);
+  });
+
+  it("has nothing to show before the first request", async () => {
+    const h = harness();
+    expect(await offlineCode(h.activator.pendingRequest())).toBe("OFFLINE_NO_PENDING_REQUEST");
+  });
+
+  it("forgets a request after 30 days", async () => {
+    const h = harness();
+    await h.activator.createRequest("activate");
+    h.clock.now = T0 + PENDING_REQUEST_MAX_AGE_SECS;
+    expect((await h.activator.status()).state).toBe("pending");
+    h.clock.now += 1;
+    expect((await h.activator.status()).state).toBe("none");
+    expect(await offlineCode(h.activator.pendingRequest())).toBe("OFFLINE_NO_PENDING_REQUEST");
+  });
+
+  it("refuses to build a deactivate request through createRequest", async () => {
+    const h = harness();
+    const error = await caught(h.activator.createRequest("deactivate" as never));
+    expect((error as OfflineError).kind).toBe("config");
+  });
+
+  it("reports an invalid machine description as invalid-request and records nothing", async () => {
+    const h = harness();
+    const error = await caught(h.activator.createRequest("activate", { name: "bad\u0007name" }));
+    expect((error as OfflineError).kind).toBe("invalid-request");
+    expect(h.backend.stores).toBe(0);
+  });
+
+  it("reports a request over 1536 bytes as OFFLINE_REQUEST_TOO_LARGE", async () => {
+    const h = harness({ fingerprint: "f".repeat(255) });
+    const big = { name: "n".repeat(255), hostname: "h".repeat(255), platform: "p".repeat(255) };
+    expect(await offlineCode(h.activator.createRequest("activate", big))).toBe("OFFLINE_REQUEST_TOO_LARGE");
+  });
+});
+
+describe("importing the answer", () => {
+  it("installs a valid bundle, clears the pending request and returns the verified files", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const verified = await h.activator.importBundle(await h.bundle(request));
+    expect(verified.bundle.kind).toBe("activate");
+    expect(verified.license.license.id).toBe(TEST_DEFAULTS.licenseId);
+    expect(verified.machine.machine.id).toBe(TEST_DEFAULTS.machineId);
+    expect(verified.bundle.keyId).toBe(h.key.kid);
+    expect(verified.bundle.issuedAt).toBe(T0);
+    expect(verified.bundle.expiresAt).toBe(T0 + 365 * DAY);
+    const state = await peek(h);
+    expect(state.pending).toBeUndefined();
+    expect(state.installed?.jti).toBe(verified.bundle.jti);
+    expect(state.high_water).toBe(T0);
+    expect(await h.activator.status()).toEqual({ state: "installed", expiresAt: T0 + 365 * DAY, receiptOutstanding: false });
+  });
+
+  it("accepts a bundle whose files never expire", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const verified = await h.activator.importBundle(await h.bundle(request, { ttlSeconds: undefined as never, claims: { iat: T0 } }));
+    expect(verified.bundle.expiresAt).toBeUndefined();
+    expect((await h.activator.status()).expiresAt).toBeUndefined();
+  });
+
+  it("is refused as OFFLINE_NO_PENDING_REQUEST when nothing was requested", async () => {
+    const h = harness();
+    const other = harness();
+    const request = await other.activator.createRequest("activate");
+    expect(await offlineCode(h.activator.importBundle(await h.bundle(request)))).toBe("OFFLINE_NO_PENDING_REQUEST");
+  });
+
+  it("is refused as OFFLINE_NONCE_MISMATCH when it answers another request", async () => {
+    const h = harness();
+    const old = await h.activator.createRequest("activate");
+    await h.activator.discardPending();
+    await h.activator.createRequest("activate");
+    expect(await offlineCode(h.activator.importBundle(await h.bundle(old)))).toBe("OFFLINE_NONCE_MISMATCH");
+  });
+
+  it("is refused as OFFLINE_NONCE_MISMATCH when the digest differs", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const bundle = await h.bundle(request, { requestDigest: "0".repeat(64) });
+    expect(await offlineCode(h.activator.importBundle(bundle))).toBe("OFFLINE_NONCE_MISMATCH");
+  });
+
+  it("is refused as OFFLINE_NONCE_MISMATCH when its kind is not the pending kind", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    expect(await offlineCode(h.activator.importBundle(await h.bundle(request, { kind: "renew" })))).toBe("OFFLINE_NONCE_MISMATCH");
+  });
+
+  it("is refused as OFFLINE_NONCE_MISMATCH when issued more than 5 minutes before the request, accepted at exactly 5", async () => {
+    const early = harness();
+    const request = await early.activator.createRequest("activate");
+    expect(await offlineCode(early.activator.importBundle(await early.bundle(request, { claims: { iat: T0 - 301 } })))).toBe(
+      "OFFLINE_NONCE_MISMATCH",
+    );
+    const edge = harness();
+    const next = await edge.activator.createRequest("activate");
+    await expect(edge.activator.importBundle(await edge.bundle(next, { claims: { iat: T0 - 300 } }))).resolves.toBeDefined();
+  });
+
+  it("a second import of the same bundle finds nothing pending (the first one answered it)", async () => {
+    const h = harness();
+    const bundle = await activate(h);
+    expect(await offlineCode(h.activator.importBundle(bundle))).toBe("OFFLINE_NO_PENDING_REQUEST");
+  });
+
+  it("refuses an activation while a bundle is installed, at request time and at import time (A19)", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const pending = (await peek(h)).pending as NonNullable<OfflineStateRecord["pending"]>;
+    await h.activator.importBundle(await h.bundle(request));
+    expect(await offlineCode(h.activator.createRequest("activate"))).toBe("OFFLINE_ALREADY_INSTALLED");
+    // A record that holds an installed bundle and an unanswered activation, as a restored backup could.
+    await seed(h, { ...(await peek(h)), pending });
+    const second = await h.bundle(request, { claims: { iat: T0, jti: "01926b3e-0000-7000-8000-0000000000b2" } });
+    expect(await offlineCode(h.restart().importBundle(second))).toBe("OFFLINE_ALREADY_INSTALLED");
+  });
+
+  it("is refused for a bundle whose licence file is plain (ENCRYPTION_REQUIRED)", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const plain = await buildLicenseFile({ signingKey: h.key, encrypt: false, claims: { iat: T0, exp: T0 + DAY } });
+    expect(await checkoutKind(h.activator.importBundle(await h.bundle(request, { licenseFile: plain, claims: { iat: T0, exp: T0 + DAY } })))).toBe(
+      "encryption-required",
+    );
+  });
+
+  it.each([
+    ["another fingerprint", { fingerprint: "someone-elses-fingerprint" }, "fingerprint-mismatch"],
+    ["another product", { productId: "01926b3e-0000-7000-8000-0000000000d2" }, "product-mismatch"],
+  ])("is refused for a bundle with %s", async (_name, options, kind) => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    expect(await checkoutKind(h.activator.importBundle(await h.bundle(request, options)))).toBe(kind);
+    expect((await peek(h)).installed).toBeUndefined();
+  });
+
+  it("is refused as OFFLINE_BUNDLE_INVALID for another account", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const bundle = await h.bundle(request, { accountId: "01926b3e-0000-7000-8000-0000000000a2" });
+    expect(await offlineCode(h.activator.importBundle(bundle))).toBe("OFFLINE_BUNDLE_INVALID");
+  });
+
+  it("is refused as LICENSE_MISMATCH for another licence when licenseId is configured", async () => {
+    const h = harness({ licenseId: OTHER_LICENSE_ID });
+    const request = await h.activator.createRequest("activate");
+    expect(await checkoutKind(h.activator.importBundle(await h.bundle(request)))).toBe("license-mismatch");
+  });
+
+  it("refuses files from a policy outside policyIds", async () => {
+    const h = harness({ policyIds: ["01926b3e-0000-7000-8000-0000000000c9"] });
+    const request = await h.activator.createRequest("activate");
+    expect(await checkoutKind(h.activator.importBundle(await h.bundle(request)))).toBe("policy-mismatch");
+  });
+
+  it("accepts files from a policy inside policyIds", async () => {
+    const h = harness({ policyIds: [TEST_DEFAULTS.policyId] });
+    const request = await h.activator.createRequest("activate");
+    await expect(h.activator.importBundle(await h.bundle(request))).resolves.toBeDefined();
+  });
+
+  it("is refused when the bundle names other ids than its files", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const bundle = await h.bundle(request, { attributes: { machine_id: "01926b3e-0000-7000-8000-0000000000ff" } });
+    expect(await offlineCode(h.activator.importBundle(bundle))).toBe("OFFLINE_BUNDLE_INVALID");
+  });
+
+  it("is refused when the bundle's expiry is not its machine file's", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const machine = await buildMachineFile({
+      signingKey: h.key,
+      encrypt: true,
+      licenseKey: LICENSE_KEY,
+      fingerprint: FINGERPRINT,
+      claims: { iat: T0, exp: T0 + 2 * DAY },
+    });
+    const bundle = await h.bundle(request, { machineFile: machine });
+    expect(await offlineCode(h.activator.importBundle(bundle))).toBe("OFFLINE_BUNDLE_INVALID");
+  });
+
+  it("is refused for a licence file sealed under another licence key", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const bundle = await h.bundle(request, { licenseKey: "ANOTHER-LICENCE-KEY" });
+    await expect(h.activator.importBundle(bundle)).rejects.toBeInstanceOf(CheckoutError);
+  });
+
+  it("is refused for a bundle signed by a key outside the set, and by a retired key", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const stranger = await h.bundle(request, { signingKey: TestSigningKey.generate() });
+    expect(await offlineCode(h.activator.importBundle(stranger))).toBe("OFFLINE_BUNDLE_INVALID");
+    const retiring = harness();
+    const second = await retiring.activator.createRequest("activate");
+    const bundle = await retiring.bundle(second);
+    const retiredSet = testKeySet(TestSigningKey.generate(), { retired: [retiring.key] });
+    const other = retiring.restart({ trustedKeys: retiredSet });
+    expect(await offlineCode(other.importBundle(bundle))).toBe("OFFLINE_BUNDLE_INVALID");
+  });
+
+  it("keeps verifying an installed bundle after its key is retired (A15)", async () => {
+    const h = harness();
+    await activate(h);
+    const retiredSet = testKeySet(TestSigningKey.generate(), { retired: [h.key] });
+    await expect(h.restart({ trustedKeys: retiredSet }).verifyInstalled()).resolves.toBeDefined();
+  });
+
+  it("leaves the previous state alone when the store fails (A6)", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const bundle = await h.bundle(request);
+    h.backend.failStore = new Error("disk full");
+    const error = await caught(h.activator.importBundle(bundle));
+    expect((error as OfflineError).kind).toBe("backend");
+    expect((error as OfflineError).cause).toBe(h.backend.failStore);
+    h.backend.failStore = undefined;
+    expect((await peek(h)).installed).toBeUndefined();
+    await expect(h.activator.importBundle(bundle)).resolves.toBeDefined();
+  });
+
+  it("refuses a bundle issued after the system time, at the 60 second boundary", async () => {
+    const future = harness();
+    const request = await future.activator.createRequest("activate");
+    expect(await checkoutKind(future.activator.importBundle(await future.bundle(request, { claims: { iat: T0 + 61 } })))).toBe(
+      "file-not-yet-valid",
+    );
+    const edge = harness();
+    const next = await edge.activator.createRequest("activate");
+    const verified = await edge.activator.importBundle(await edge.bundle(next, { claims: { iat: T0 + 60 } }));
+    expect(verified.bundle.issuedAt).toBe(T0 + 60);
+    expect((await peek(edge)).high_water).toBe(T0 + 60);
+  });
+
+  it("reads the clock once per import and per verification (A20)", async () => {
+    let reads = 0;
+    const h = harness({ clock: () => (reads++, T0) });
+    const request = await h.activator.createRequest("activate");
+    const bundle = await h.bundle(request);
+    reads = 0;
+    await h.activator.importBundle(bundle);
+    expect(reads).toBe(1);
+    reads = 0;
+    await h.activator.verifyInstalled();
+    expect(reads).toBe(1);
+  });
+});
+
+describe("renewals", () => {
+  it("need an installed bundle", async () => {
+    const h = harness();
+    const error = await caught(h.activator.createRequest("renew"));
+    expect((error as OfflineError).code).toBe("STATE_MISSING");
+  });
+
+  it("carry the installed licence and machine, replace the bundle and keep the seat", async () => {
+    const h = harness();
+    const first = await activate(h);
+    h.clock.now = T0 + 10 * DAY;
+    const request = await h.activator.createRequest("renew");
+    const payload = JSON.parse(Buffer.from(request.text.slice(5), "base64url").toString()) as Record<string, unknown>;
+    expect(payload).toMatchObject({ kind: "renew", license_id: TEST_DEFAULTS.licenseId, machine_id: TEST_DEFAULTS.machineId });
+    expect((await h.activator.status()).pendingKind).toBe("renew");
+    const verified = await h.activator.importBundle(await h.bundle(request));
+    expect(verified.bundle.kind).toBe("renew");
+    const state = await peek(h);
+    expect(state.installed?.iat).toBe(T0 + 10 * DAY);
+    expect(state.installed?.bundle).not.toBe(first.trim());
+    expect(state.pending).toBeUndefined();
+  });
+
+  it("are refused as OFFLINE_BUNDLE_OUTDATED when not newer than the installed bundle", async () => {
+    const h = harness();
+    await activate(h);
+    const request = await h.activator.createRequest("renew");
+    expect(await offlineCode(h.activator.importBundle(await h.bundle(request)))).toBe("OFFLINE_BUNDLE_OUTDATED");
+    expect((await peek(h)).installed?.iat).toBe(T0);
+  });
+
+  it("are refused as OFFLINE_BUNDLE_OUTDATED for another machine", async () => {
+    const h = harness();
+    await activate(h);
+    h.clock.now = T0 + DAY;
+    const request = await h.activator.createRequest("renew");
+    const otherMachine = "01926b3e-0000-7000-8000-0000000000aa";
+    const machine = await buildMachineFile({
+      signingKey: h.key,
+      encrypt: true,
+      licenseKey: LICENSE_KEY,
+      fingerprint: FINGERPRINT,
+      id: otherMachine,
+      claims: { iat: T0 + DAY, exp: T0 + DAY + 365 * DAY },
+    });
+    const bundle = await h.bundle(request, { machineId: otherMachine, machineFile: machine, claims: { iat: T0 + DAY } });
+    expect(await offlineCode(h.activator.importBundle(bundle))).toBe("OFFLINE_BUNDLE_OUTDATED");
+  });
+
+  it("a renewal bundle cannot answer an activation request, and the reverse", async () => {
+    const h = harness();
+    await activate(h);
+    h.clock.now = T0 + DAY;
+    const renew = await h.activator.createRequest("renew");
+    expect(await offlineCode(h.activator.importBundle(await h.bundle(renew, { kind: "activate" })))).toBe("OFFLINE_NONCE_MISMATCH");
+  });
+});
+
+describe("trusted time", () => {
+  it("is the later of the system clock and the stored mark", async () => {
+    const h = harness();
+    await activate(h);
+    expect(await h.activator.trustedNow()).toBe(T0);
+    h.clock.now = T0 + 1000;
+    expect(await h.activator.trustedNow()).toBe(T0 + 1000);
+  });
+
+  it("is the system clock when nothing has been stored", async () => {
+    expect(await harness().activator.trustedNow()).toBe(T0);
+  });
+
+  it("reports CLOCK_ROLLBACK when the clock is more than the tolerance behind the mark, and holds the mark inside it", async () => {
+    const h = harness();
+    await activate(h);
+    h.clock.now = T0 - 300;
+    await expect(h.activator.verifyInstalled()).resolves.toBeDefined();
+    expect(await h.activator.trustedNow()).toBe(T0);
+    h.clock.now = T0 - 301;
+    expect(await offlineCode(h.activator.verifyInstalled())).toBe("CLOCK_ROLLBACK");
+    expect(await offlineCode(h.activator.trustedNow())).toBe("CLOCK_ROLLBACK");
+  });
+
+  it("honours a configured tolerance", async () => {
+    const h = harness({ rollbackTolerance: 3600 });
+    await activate(h);
+    h.clock.now = T0 - 3600;
+    await expect(h.activator.verifyInstalled()).resolves.toBeDefined();
+    h.clock.now = T0 - 3601;
+    expect(await offlineCode(h.activator.verifyInstalled())).toBe("CLOCK_ROLLBACK");
+  });
+
+  it("raises the stored mark by at most one write a minute", async () => {
+    const h = harness();
+    await activate(h);
+    const stores = h.backend.stores;
+    h.clock.now = T0 + 59;
+    await h.activator.verifyInstalled();
+    expect(h.backend.stores).toBe(stores);
+    h.clock.now = T0 + 60;
+    await h.activator.verifyInstalled();
+    expect(h.backend.stores).toBe(stores + 1);
+    expect((await peek(h)).high_water).toBe(T0 + 60);
+    h.clock.now = T0 + 90;
+    await h.activator.verifyInstalled();
+    expect(h.backend.stores).toBe(stores + 1);
+  });
+
+  it("remembers an unwritten rise in the process, so a clock set back right after is caught", async () => {
+    const h = harness();
+    await activate(h);
+    h.clock.now = T0 + 50;
+    await h.activator.verifyInstalled();
+    h.clock.now = T0 + 50 - 301;
+    expect(await offlineCode(h.activator.verifyInstalled())).toBe("CLOCK_ROLLBACK");
+  });
+
+  it("fails closed when the mark cannot be written (A6)", async () => {
+    const h = harness();
+    await activate(h);
+    h.clock.now = T0 + 120;
+    h.backend.failStore = new Error("read-only file system");
+    const error = await caught(h.activator.verifyInstalled());
+    expect((error as OfflineError).kind).toBe("backend");
+  });
+
+  it("reports an expired bundle at the trusted time, not the system time", async () => {
+    const h = harness();
+    await activate(h, { ttlSeconds: 2 * DAY });
+    h.clock.now = T0 + 3 * DAY;
+    expect(await checkoutKind(h.activator.verifyInstalled())).toBe("expired");
+  });
+
+  it("refuses an installed bundle issued after the trusted time (A12)", async () => {
+    const h = harness();
+    await activate(h);
+    const state = await peek(h);
+    await seed(h, { ...state, high_water: 0 });
+    h.clock.now = T0 - 61;
+    expect(await checkoutKind(h.restart().verifyInstalled())).toBe("file-not-yet-valid");
+  });
+
+  it("recovers from a stuck CLOCK_ROLLBACK by importing a renewal, which may lower the mark", async () => {
+    const h = harness();
+    await activate(h);
+    h.clock.now = T0 + 100 * DAY;
+    await h.activator.verifyInstalled();
+    h.clock.now = T0 + 10 * DAY;
+    expect(await offlineCode(h.activator.verifyInstalled())).toBe("CLOCK_ROLLBACK");
+    const request = await h.activator.createRequest("renew");
+    await h.activator.importBundle(await h.bundle(request));
+    expect((await peek(h)).high_water).toBe(T0 + 10 * DAY);
+    await expect(h.activator.verifyInstalled()).resolves.toBeDefined();
+    expect(await h.activator.trustedNow()).toBe(T0 + 10 * DAY);
+  });
+
+  it("keeps the mark across a restart", async () => {
+    const h = harness();
+    await activate(h);
+    h.clock.now = T0 + 5 * DAY;
+    await h.activator.verifyInstalled();
+    h.clock.now = T0;
+    expect(await offlineCode(h.restart().verifyInstalled())).toBe("CLOCK_ROLLBACK");
+  });
+
+  it("verifies nothing when nothing is installed", async () => {
+    const h = harness();
+    const error = await caught(h.activator.verifyInstalled());
+    expect((error as OfflineError).code).toBe("STATE_MISSING");
+  });
+});
+
+describe("deactivation", () => {
+  it("records it locally first: the bundle is revoked, removed and the licence stops verifying", async () => {
+    const h = harness();
+    await activate(h);
+    const receipt = await h.activator.createDeactivationReceipt();
+    const payload = JSON.parse(Buffer.from(receipt.text.slice(5), "base64url").toString()) as Record<string, unknown>;
+    expect(payload).toMatchObject({ kind: "deactivate", license_id: TEST_DEFAULTS.licenseId, machine_id: TEST_DEFAULTS.machineId });
+    const state = await peek(h);
+    expect(state.installed).toBeUndefined();
+    expect(state.tombstones).toHaveLength(1);
+    expect(state.receipts).toHaveLength(1);
+    expect((await caught(h.activator.verifyInstalled())) as OfflineError).toMatchObject({ kind: "state-missing" });
+    expect(await h.activator.status()).toEqual({ state: "tombstoned", receiptOutstanding: true });
+  });
+
+  it("revokes a replay of the deactivated bundle, with or without a pending request", async () => {
+    const h = harness();
+    const bundle = await activate(h);
+    await h.activator.createDeactivationReceipt();
+    expect(await offlineCode(h.activator.importBundle(bundle))).toBe("OFFLINE_BUNDLE_REVOKED");
+    await h.activator.createRequest("activate");
+    expect(await offlineCode(h.activator.importBundle(bundle))).toBe("OFFLINE_BUNDLE_REVOKED");
+  });
+
+  it("returns the outstanding receipt again when nothing is installed (idempotent), and STATE_MISSING with none", async () => {
+    const h = harness();
+    expect((await caught(h.activator.createDeactivationReceipt())) as OfflineError).toMatchObject({ kind: "state-missing" });
+    await activate(h);
+    const first = await h.activator.createDeactivationReceipt();
+    const second = await h.activator.createDeactivationReceipt();
+    expect(second.text).toBe(first.text);
+    expect((await h.activator.pendingReceipts()).length).toBe(1);
+  });
+
+  it("lists receipts, oldest first, exactly as created, and clears one by jti", async () => {
+    const h = harness();
+    await activate(h);
+    const first = await h.activator.createDeactivationReceipt();
+    h.clock.now = T0 + DAY;
+    await activate(h, { claims: { iat: h.clock.now } });
+    const second = await h.activator.createDeactivationReceipt();
+    const receipts = await h.restart().pendingReceipts();
+    expect(receipts.map((r) => r.request.text)).toEqual([first.text, second.text]);
+    expect(receipts.every((r) => r.licenseId === TEST_DEFAULTS.licenseId && r.machineId === TEST_DEFAULTS.machineId)).toBe(true);
+    expect(receipts[0]?.request.kind).toBe("deactivate");
+    await h.activator.clearDeactivationReceipt(receipts[0]?.jti as string);
+    expect((await h.activator.pendingReceipts()).map((r) => r.request.text)).toEqual([second.text]);
+    const stores = h.backend.stores;
+    await h.activator.clearDeactivationReceipt("unknown");
+    expect(h.backend.stores).toBe(stores);
+    await h.activator.clearDeactivationReceipt(receipts[1]?.jti as string);
+    expect(await h.activator.pendingReceipts()).toEqual([]);
+  });
+
+  it("the tombstone stays after the receipt is cleared, so the bundle stays revoked", async () => {
+    const h = harness();
+    const bundle = await activate(h);
+    await h.activator.createDeactivationReceipt();
+    const [receipt] = await h.activator.pendingReceipts();
+    await h.activator.clearDeactivationReceipt(receipt?.jti as string);
+    expect(await h.activator.status()).toEqual({ state: "tombstoned", receiptOutstanding: false });
+    expect(await offlineCode(h.activator.importBundle(bundle))).toBe("OFFLINE_BUNDLE_REVOKED");
+  });
+
+  it("allows a fresh activation while a receipt is outstanding, and reports the device as installed", async () => {
+    const h = harness();
+    await activate(h);
+    await h.activator.createDeactivationReceipt();
+    h.clock.now = T0 + DAY;
+    await activate(h, { claims: { iat: h.clock.now } });
+    expect(await h.activator.status()).toMatchObject({ state: "installed", receiptOutstanding: true });
+  });
+
+  it("drops a pending renewal", async () => {
+    const h = harness();
+    await activate(h);
+    await h.activator.createRequest("renew");
+    await h.activator.createDeactivationReceipt();
+    expect((await peek(h)).pending).toBeUndefined();
+  });
+
+  it("keeps a pending activation", async () => {
+    const h = harness();
+    const request = await h.activator.createRequest("activate");
+    const pending = (await peek(h)).pending as NonNullable<OfflineStateRecord["pending"]>;
+    await h.activator.importBundle(await h.bundle(request));
+    await seed(h, { ...(await peek(h)), pending });
+    await h.restart().createDeactivationReceipt();
+    expect((await peek(h)).pending?.kind).toBe("activate");
+  });
+
+  it("refuses the 17th receipt and leaves the installed bundle untouched (A3b)", async () => {
+    const h = harness();
+    await activate(h);
+    const installed = await peek(h);
+    const receipts = Array.from({ length: 16 }, (_unused, index) => ({
+      jti: `old-${index}`,
+      text: "tor1.x",
+      license_id: TEST_DEFAULTS.licenseId,
+      machine_id: TEST_DEFAULTS.machineId,
+      created: T0,
+    }));
+    await seed(h, { ...installed, receipts });
+    expect(await offlineCode(h.restart().createDeactivationReceipt())).toBe("OFFLINE_RECEIPT_LIMIT");
+    const after = await peek(h);
+    expect(after.installed?.jti).toBe(installed.installed?.jti);
+    expect(after.receipts).toHaveLength(16);
+    await expect(h.restart().verifyInstalled()).resolves.toBeDefined();
+  });
+});
+
+describe("a damaged or foreign state record", () => {
+  async function tamper(h: Harness): Promise<void> {
+    const blob = (await h.backend.inner.load()) as Uint8Array;
+    const copy = new Uint8Array(blob);
+    copy[copy.length - 1] = (copy[copy.length - 1] ?? 0) ^ 1;
+    await h.backend.inner.store(copy);
+  }
+
+  it("is STATE_TAMPERED from every read, and nothing but an activation resets it (A1)", async () => {
+    const h = harness();
+    await activate(h);
+    await tamper(h);
+    for (const call of [
+      () => h.activator.status(),
+      () => h.activator.verifyInstalled(),
+      () => h.activator.pendingRequest(),
+      () => h.activator.createRequest("renew"),
+      () => h.activator.createDeactivationReceipt(),
+      () => h.activator.trustedNow(),
+      () => h.activator.discardPending(),
+      () => h.activator.pendingReceipts(),
+      () => h.activator.clearDeactivationReceipt("x"),
+    ]) {
+      expect(await offlineCode(call())).toBe("STATE_TAMPERED");
+    }
+  });
+
+  it("restarts from an empty record on an activation request, losing the mark, tombstones and receipts (A1, A1a, A1b)", async () => {
+    const h = harness();
+    const bundle = await activate(h);
+    await h.activator.createDeactivationReceipt();
+    h.clock.now = T0 + 5 * DAY;
+    await tamper(h);
+    h.clock.now = T0;
+    const request = await h.activator.createRequest("activate");
+    const state = await peek(h);
+    expect(state.tombstones).toEqual([]);
+    expect(state.receipts).toEqual([]);
+    expect(state.pending?.text).toBe(request.text);
+    expect(await h.activator.trustedNow()).toBe(T0);
+    await expect(h.activator.importBundle(bundle)).rejects.toBeInstanceOf(OfflineError);
+  });
+
+  it("does not open under another licence key or another fingerprint", async () => {
+    const h = harness();
+    await activate(h);
+    expect(await offlineCode(h.restart({ licenseKey: "ANOTHER-KEY" }).status())).toBe("STATE_TAMPERED");
+    expect(await offlineCode(h.restart({ fingerprint: "another-machine" }).status())).toBe("STATE_TAMPERED");
+  });
+
+  it("wraps what a failing backend throws into one backend error with the cause", async () => {
+    const h = harness();
+    h.backend.failLoad = new Error("io error");
+    const error = await caught(h.activator.status());
+    expect(error).toBeInstanceOf(OfflineError);
+    expect((error as OfflineError).kind).toBe("backend");
+    expect((error as OfflineError).cause).toBe(h.backend.failLoad);
+  });
+
+  it("starts empty for a store that has nothing", async () => {
+    const h = harness();
+    expect(await h.activator.status()).toEqual({ state: "none", receiptOutstanding: false });
+    await seed(h, emptyState());
+    expect(await h.restart().status()).toEqual({ state: "none", receiptOutstanding: false });
+  });
+});
