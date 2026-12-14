@@ -521,6 +521,80 @@ pinned key is live unless you pass it as retired:
 > `src/checkout/machineFile.ts::verifyMachineFileWithClaims`). Re-run checkout
 > to obtain a current file.
 
+## Offline (air-gapped) activation
+
+A machine that never reaches the network can still be activated, renewed and
+released. `OfflineActivator` builds a **request** for the customer to carry to the
+offline activation page on any connected device, imports the signed **bundle** that
+comes back (a `.tamga` file: a licence file and a machine file, both encrypted,
+under one ML-DSA-87 signature) and re-verifies it at every start. It does no
+networking and works in Node.js with a file-backed state store; Deno, Bun and
+browsers pass their own `StateBackend`. The example is
+[`docs/examples/offline-activation.ts`](docs/examples/offline-activation.ts).
+
+```ts
+import { detectFingerprintSync, OfflineActivator, SigningKeySet } from "@tamga/sdk";
+
+const activator = new OfflineActivator({
+  accountId, productId,
+  licenseKey,                                   // read it from the user or the environment, never a literal
+  trustedKeys: SigningKeySet.fromPublicKeys(EMBEDDED_PUBLIC_KEYS), // compiled into the build
+  fingerprint: detectFingerprintSync(accountId), // or a string
+  pageBaseUrl: "https://console.example.com",   // optional: requests then carry the page URL
+});
+
+// At start-up: look before you create. A request already waiting is shown again.
+const status = await activator.status();         // none | pending | installed | tombstoned
+if (status.state === "installed") {
+  await activator.verifyInstalled();              // throws on expiry, CLOCK_ROLLBACK, damage
+} else {
+  const request = status.state === "pending"
+    ? await activator.pendingRequest()
+    : await activator.createRequest("activate", { name: "Lab PC" });
+  // show request.url, or save request.fileBytes as request.fileName, for the customer
+}
+
+// Later, with the bundle the page produced:
+await activator.importBundle(bundleText);
+```
+
+- **Renewal** is `createRequest("renew")` then `importBundle`; **deactivation** is
+  `createDeactivationReceipt()`, which disables the licence locally first and returns a
+  receipt the customer carries to the page. Receipts are kept (up to 16) until
+  `clearDeactivationReceipt(jti)`; `pendingReceipts()` lists them. A receipt older
+  than 7 days is re-minted when shown again, so it is never shown stale.
+- **Time.** Every start verifies at `max(system clock, highest time ever seen)`. The
+  stored mark rises at most once a minute and a failed write fails the call. A clock set back more
+  than `rollbackTolerance` (60 to 3600 s, default 300) is `CLOCK_ROLLBACK`. Importing a
+  renewal is the way out of a clock that was once set far ahead: its issue time becomes the new mark.
+- **Cost.** `verifyInstalled()` is not cached: each call repeats two ML-DSA-87 verifications and the
+  decryption of both files (milliseconds natively, tens of milliseconds in pure JavaScript). Verify at start
+  and at feature boundaries, not in a hot loop.
+- **State.** One sealed record (AES-256-GCM under a key derived from the licence key, the account,
+  the product and the fingerprint) in `FileStateBackend` (default `$XDG_DATA_HOME/tamga/<account>/<product>/`,
+  `~/Library/Application Support/tamga/...`, `%LOCALAPPDATA%\tamga\...`), written atomically with mode 0600.
+  Implement `StateBackend` to keep it in the operating system's keychain (or a TPM-backed store) instead.
+- **Recovery.** A damaged record is `STATE_TAMPERED`, and so is a wrongly set licence key: an AEAD
+  failure cannot tell the two apart. `createRequest("activate")` is the only call that starts over
+  from a damaged record, exactly as if the file had been deleted: the time mark, the revoked-bundle list and
+  outstanding receipts are lost (a lost receipt means the vendor frees that seat in the console). Check the
+  licence key before concluding that the file is damaged.
+- **Errors.** `OfflineError` carries `kind` and `code` (`OFFLINE_BUNDLE_INVALID`, `OFFLINE_NO_PENDING_REQUEST`,
+  `OFFLINE_NONCE_MISMATCH`, `OFFLINE_BUNDLE_OUTDATED`, `OFFLINE_BUNDLE_REVOKED`, `OFFLINE_ALREADY_INSTALLED`,
+  `OFFLINE_RECEIPT_LIMIT`, `CLOCK_ROLLBACK`, `STATE_TAMPERED`, `STATE_MISSING`, `OFFLINE_REQUEST_TOO_LARGE`).
+  A bundle that fails up to its signature check is always the same opaque `OFFLINE_BUNDLE_INVALID`.
+  Failures of the licence and machine files (`FINGERPRINT_MISMATCH`, an expired file, ...) are the
+  `CheckoutError`s you already handle. The licence key never appears in an error, `toString`, `inspect` or JSON.
+
+**Residual risks (read before relying on it).** The state is sealed with a key the licence holder
+can derive, so the seal stops other users and casual edits, not the holder. Restoring an older copy of the
+state file (or the whole disk) rewinds the stored time mark and the revoked-bundle list; a keychain-backed
+`StateBackend` closes that for most users, and the bundle's own expiry (the account's `offline_ttl`) bounds
+the rest. A machine whose clock is set forward permanently ages its bundle out early, and
+one set back by less than the tolerance gains that much. A cloned disk image is the same machine to the
+state store; the server's seat limits are what count clones. None of this replaces server-side
+enforcement for licences that can be online.
+
 ## Secure integration checklist
 
 One Tamga account has **one** signing key set for **all** its products, so a
