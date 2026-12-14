@@ -83,7 +83,7 @@
   },
   "scripts": {
     "build": "node scripts/clean-dist.mjs && tsup",
-    "bundle:check": "node scripts/bundle-check.mjs && node scripts/testing-check.mjs",
+    "bundle:check": "node scripts/bundle-check.mjs && node scripts/testing-check.mjs && node scripts/offline-check.mjs",
     "dev": "tsup --watch",
     "lint": "eslint src test",
     "typecheck": "tsc --noEmit",

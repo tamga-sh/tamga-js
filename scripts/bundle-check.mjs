@@ -22,8 +22,12 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const FORBIDDEN_IN_BROWSER = ["node:fs", "node:module", "koffi", "getBuiltinModule"];
 
 async function bundle(platform, specifier = "@tamga/sdk") {
+  return bundleSource(`export * from "${specifier}";`, platform);
+}
+
+async function bundleSource(contents, platform) {
   const result = await build({
-    stdin: { contents: `export * from "${specifier}";`, resolveDir: root, loader: "js" },
+    stdin: { contents, resolveDir: root, loader: "js" },
     bundle: true,
     write: false,
     platform,
@@ -66,12 +70,22 @@ for (const needle of FORBIDDEN_IN_BROWSER) {
 }
 const offlineNode = await bundle("node", "@tamga/sdk/offline");
 if (!offlineNode.includes("node:fs")) failures.push("control failed: the offline Node bundle does not contain node:fs");
-for (const marker of ["class OfflineActivator", "OFFLINE_BUNDLE_INVALID"]) {
-  if (browser.includes(marker)) failures.push(`the main browser bundle contains offline code (${JSON.stringify(marker)})`);
-}
-// One copy of the shared error classes: the offline subpath must not bundle its own `CheckoutError`.
-if (/class CheckoutError\b/.test(offlineBrowser) || /class TamgaError\b/.test(offlineBrowser)) {
-  failures.push("the offline subpath bundles its own copy of a class it shares with the main entry");
+const OFFLINE_MARKER = /OfflineActivator|OFFLINE_BUNDLE_INVALID/;
+if (!OFFLINE_MARKER.test(offlineBrowser)) failures.push("control failed: the offline browser bundle lacks its own code, so the main-entry check proves nothing");
+if (OFFLINE_MARKER.test(browser)) failures.push("the main browser bundle contains offline code");
+// One copy of each shared class: bundled together, as an application using both entries gets them, the
+// definition (esbuild may rename it to `_CheckoutError`) must appear exactly once. The main entry alone
+// is the control: it must show exactly one too, or the pattern matches nothing.
+for (const platform of ["browser", "node"]) {
+  const main = platform === "browser" ? browser : node;
+  const together = await bundleSource('export * from "@tamga/sdk"; export * from "@tamga/sdk/offline";', platform);
+  for (const name of ["CheckoutError", "TamgaError"]) {
+    const pattern = new RegExp(`\\b${name}\\d* = class\\b`, "g");
+    const alone = main.match(pattern)?.length ?? 0;
+    const both = together.match(pattern)?.length ?? 0;
+    if (alone !== 1) failures.push(`control failed: the ${platform} main entry defines ${name} ${alone} times, expected 1`);
+    if (both !== 1) failures.push(`the main and offline entries together define ${name} ${both} times in the ${platform} bundle, expected exactly 1`);
+  }
 }
 
 // The published types must not import koffi: a consumer without it would fail to
