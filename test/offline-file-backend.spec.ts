@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -140,18 +141,40 @@ describe("hostile entries at the state path", () => {
     expect((await new FileStateBackend(root).load())?.length).toBe(MAX_STATE_FILE_BYTES);
   });
 
-  it.runIf(posix)("detects a swap between the check and the open", () => {
+  it.runIf(posix)("does not call a file replaced by a concurrent store tampering (A22): the opened handle is what counts", () => {
     const file = path.join(root, STATE_FILE_NAME);
     fs.writeFileSync(file, "genuine");
     const elsewhere = path.join(root, "other");
     fs.writeFileSync(elsewhere, "swapped");
     const store = new FileStore(runtime(), root, {
-      afterLstat: () => {
-        fs.rmSync(file);
-        fs.renameSync(elsewhere, file);
+      afterOpen: () => {
+        if (fs.existsSync(elsewhere)) fs.renameSync(elsewhere, file);
       },
     });
-    expect(codeOf(() => store.load())).toBe("STATE_TAMPERED");
+    expect(Buffer.from(store.load() as Uint8Array).toString()).toBe("genuine");
+    expect(Buffer.from(store.load() as Uint8Array).toString()).toBe("swapped");
+  });
+
+  it.runIf(posix)("reports a FIFO as STATE_TAMPERED without blocking on it", () => {
+    const fifo = path.join(root, STATE_FILE_NAME);
+    const made = spawnSync("mkfifo", [fifo]);
+    expect(made.status).toBe(0);
+    expect(codeOf(() => new FileStore(runtime(), root).load())).toBe("STATE_TAMPERED");
+  });
+
+  it.runIf(posix)("spots a link by lstat where the platform has no O_NOFOLLOW (Windows)", () => {
+    fs.writeFileSync(path.join(root, "secret"), "x");
+    fs.symlinkSync(path.join(root, "secret"), path.join(root, STATE_FILE_NAME));
+    const windows = { ...fs, constants: { ...fs.constants, O_NOFOLLOW: undefined } } as unknown as typeof fs;
+    expect(codeOf(() => new FileStore(runtime({ fs: windows, platform: "win32" }), root).load())).toBe("STATE_TAMPERED");
+    expect(new FileStore(runtime({ fs: windows, platform: "win32" }), path.join(root, "empty")).load()).toBeUndefined();
+  });
+
+  it("maps EISDIR from the open to STATE_TAMPERED and any other open failure to a backend error", () => {
+    const failing = (code: string): typeof fs =>
+      ({ ...fs, openSync: () => { throw errno(code); } }) as unknown as typeof fs;
+    expect(codeOf(() => new FileStore(runtime({ fs: failing("EISDIR") }), root).load())).toBe("STATE_TAMPERED");
+    expect(() => new FileStore(runtime({ fs: failing("EACCES") }), root).load()).toThrow(/could not read/);
   });
 
   it("reports a parent that is a file as missing, not as damage", () => {

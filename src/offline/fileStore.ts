@@ -15,8 +15,9 @@
  *   caller's.
  * - Leftover temp files of this backend that are older than 60 s are swept on
  *   write; nothing else is ever deleted.
- * - Reads are capped at 2 MiB and open with no-follow semantics (`O_NOFOLLOW`,
- *   then the open handle is compared with the `lstat` result). A file that is
+ * - Reads are capped at 2 MiB and judged on the opened handle only (`O_NOFOLLOW`
+ *   and `O_NONBLOCK`, then `fstat` of the handle), so a file a concurrent store
+ *   renames over the path is not mistaken for tampering. A file that is
  *   oversize, not a regular file or a symlink is `STATE_TAMPERED`; a directory
  *   or other non-regular entry at the path is never deleted, and `store` names
  *   the path and asks for its removal.
@@ -45,8 +46,8 @@ const TRANSIENT_WINDOWS_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 export interface FileStoreHooks {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
-  /** Runs between `load`'s `lstat` and `open`, where a test swaps the file. */
-  afterLstat?: () => void;
+  /** Runs right after `load` opened the file, where a test swaps it for a concurrent store's. */
+  afterOpen?: () => void;
 }
 
 function errnoCode(error: unknown): string | undefined {
@@ -74,30 +75,31 @@ export class FileStore {
   }
 
   load(): Uint8Array | undefined {
-    const { fs } = this.#runtime;
-    let before: Stats;
+    const { fs, platform } = this.#runtime;
+    // Without O_NOFOLLOW (Windows) a link is spotted by a separate check; it is the only use of lstat here.
+    if (fs.constants.O_NOFOLLOW === undefined && platform === "win32" && this.#isSymlink()) {
+      throw OfflineError.stateTampered("the state file is a symbolic link");
+    }
+    let fd: number;
     try {
-      before = fs.lstatSync(this.#file);
+      // No-follow, and non-blocking where the platform has it, so a FIFO placed at the path cannot hang a caller.
+      fd = fs.openSync(
+        this.#file,
+        fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+      );
     } catch (error) {
       const code = errnoCode(error);
       if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+      if (code === "ELOOP") throw OfflineError.stateTampered("the state file is a symbolic link");
+      if (code === "EISDIR") throw OfflineError.stateTampered("the state file is a directory");
       throw OfflineError.backend("could not read the state file", error);
     }
-    if (!before.isFile()) throw OfflineError.stateTampered("the state file is not a regular file");
-    this.#hooks.afterLstat?.();
-    let fd: number;
+    this.#hooks.afterOpen?.();
     try {
-      fd = fs.openSync(this.#file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-    } catch (error) {
-      if (errnoCode(error) === "ELOOP") throw OfflineError.stateTampered("the state file is a symbolic link");
-      throw OfflineError.backend("could not read the state file", error);
-    }
-    try {
+      // Every check is on the opened handle: a store that renames a new record over the path in the
+      // meantime is a legitimate writer, and the handle still reads one complete record.
       const opened = fs.fstatSync(fd);
-      // The handle must be the very file that was checked, or it is not the state file.
-      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
-        throw OfflineError.stateTampered("the state file changed while it was being read");
-      }
+      if (!opened.isFile()) throw OfflineError.stateTampered("the state file is not a regular file");
       if (opened.size > MAX_STATE_FILE_BYTES) throw OfflineError.stateTampered("the state file is too large");
       return this.#readAll(fd);
     } catch (error) {
@@ -109,6 +111,14 @@ export class FileStore {
       } catch {
         // A failed close of a read-only handle changes nothing.
       }
+    }
+  }
+
+  #isSymlink(): boolean {
+    try {
+      return this.#runtime.fs.lstatSync(this.#file).isSymbolicLink();
+    } catch {
+      return false;
     }
   }
 
