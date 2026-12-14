@@ -884,7 +884,7 @@ describe("an open error is tampering only when lstat confirms the entry is not a
   it.runIf(posix)("still reports a link (ELOOP) and a directory (EISDIR) as tampering when lstat agrees", () => {
     fs.symlinkSync(path.join(root, "nowhere"), path.join(root, STATE_FILE_NAME));
     expect(codeOf(() => new FileStore(runtime(), root).load())).toBe("STATE_TAMPERED");
-    fs.rmSync(path.join(root, STATE_FILE_NAME));
+    fs.unlinkSync(path.join(root, STATE_FILE_NAME)); // rmSync follows a dangling link on some Node versions
     fs.mkdirSync(path.join(root, STATE_FILE_NAME));
     expect(codeOf(() => new FileStore(runtime(), root).load())).toBe("STATE_TAMPERED");
   });
