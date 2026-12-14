@@ -691,62 +691,130 @@ describe("the lock loop never spins (JSEC-1, JSEC-3, JSEC-8)", () => {
   const lockPath = (): string => path.join(root, LOCK_FILE_NAME);
 
   it("gives up after the timeout when a Windows directory is not writable and the lock never shows", async () => {
-    const wrapped = breaking("openSync", "EPERM"); // EPERM means busy on Windows, and the lock file does not exist
+    let opens = 0;
+    const wrapped = {
+      ...fs,
+      openSync: () => {
+        opens += 1;
+        // A loop that does not wait would reach this on its own: fail the test instead of hanging it.
+        if (opens > 2000) throw new Error("the loop is spinning");
+        throw errno("EPERM"); // EPERM means busy on Windows, and the lock file does not exist
+      },
+    } as unknown as typeof fs;
     let now = 1_000_000;
-    let sleeps = 0;
     const store = new FileStore(runtime({ fs: wrapped, platform: "win32" }), root, {
       now: () => now,
       sleep: (ms) => {
-        sleeps += 1;
         now += ms;
-        if (sleeps > 10_000) throw new Error("the loop is spinning");
         return Promise.resolve();
       },
     });
     const error = await failure(store.withLock(async () => 1));
-    expect(error.message).toContain("could not lock");
-    expect(sleeps).toBeGreaterThan(0);
+    expect(error.message).toContain("held by another process");
+    expect(opens).toBeLessThan(LOCK_TIMEOUT_MS / LOCK_POLL_MS + 5);
   });
 
-  it("lets only one of two waiters break the same stale lock", async () => {
-    fs.writeFileSync(lockPath(), "crashed");
-    const old = new Date(Date.now() - LOCK_STALE_MS - 5000);
-    fs.utimesSync(lockPath(), old, old);
-    let inside = 0;
-    let overlap = false;
-    const task = async (): Promise<void> => {
-      inside += 1;
-      if (inside > 1) overlap = true;
-      await new Promise((resolve) => setTimeout(resolve, 15));
-      inside -= 1;
+  describe("breaking a stale lock (R2-JSEC-1)", () => {
+    const guardPath = (): string => `${lockPath()}.break`;
+    const makeStale = (file: string): void => {
+      fs.writeFileSync(file, "crashed");
+      const old = new Date(Date.now() - LOCK_STALE_MS - 5000);
+      fs.utimesSync(file, old, old);
     };
-    const stores = [1, 2, 3, 4].map(() => new FileStore(runtime(), root));
-    await Promise.all(stores.map((store) => store.withLock(task)));
-    expect(overlap).toBe(false);
-    expect(fs.existsSync(lockPath())).toBe(false);
-    expect(fs.readdirSync(root).filter((name) => name.includes(".stale-"))).toEqual([]);
-  });
+    const fakeTime = (): { now: () => number; sleep: (ms: number) => Promise<void> } => {
+      let t = Date.now();
+      return { now: () => t, sleep: (ms) => ((t += ms), Promise.resolve()) };
+    };
 
-  it("puts a live lock back when the one it renamed away was not the stale file it had judged", async () => {
-    fs.writeFileSync(lockPath(), "stale");
-    const old = new Date(Date.now() - LOCK_STALE_MS - 5000);
-    fs.utimesSync(lockPath(), old, old);
-    let swapped = false;
-    const racing = {
-      ...fs,
-      renameSync: (from: string, to: string) => {
-        if (!swapped && String(from).endsWith(LOCK_FILE_NAME)) {
-          swapped = true;
-          fs.rmSync(lockPath());
-          fs.writeFileSync(lockPath(), "the-live-holder"); // a new holder took the lock after the stale one was judged
-        }
-        return fs.renameSync(from, to);
-      },
-    } as unknown as typeof fs;
-    let now = Date.now();
-    const store = new FileStore(runtime({ fs: racing }), root, { now: () => now, sleep: (ms) => { now += ms; return Promise.resolve(); } });
-    await failure(store.withLock(async () => 1));
-    expect(fs.readFileSync(lockPath(), "utf8")).toBe("the-live-holder");
+    it("does not break a lock that another waiter replaced after this one judged it stale", async () => {
+      makeStale(lockPath());
+      let tookItOver = false;
+      let thirdPartyBlocked: string | undefined;
+      const racing = {
+        ...fs,
+        openSync: (target: string, flags: number, mode?: number) => {
+          if (!tookItOver && String(target) === guardPath()) {
+            tookItOver = true;
+            // Waiter two breaks the stale lock and takes a fresh one, between this waiter's judgement and its guard.
+            fs.rmSync(lockPath());
+            fs.writeFileSync(lockPath(), "waiter-two");
+            // Waiter three cannot slip in: the lock path is never empty.
+            try {
+              fs.closeSync(fs.openSync(lockPath(), fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600));
+            } catch (error) {
+              thirdPartyBlocked = (error as NodeJS.ErrnoException).code;
+            }
+          }
+          return fs.openSync(target, flags, mode);
+        },
+      } as unknown as typeof fs;
+      let ran = false;
+      const time = fakeTime();
+      await failure(new FileStore(runtime({ fs: racing }), root, time).withLock(async () => void (ran = true)));
+      expect(tookItOver).toBe(true);
+      expect(thirdPartyBlocked).toBe("EEXIST");
+      expect(ran).toBe(false);
+      expect(fs.readFileSync(lockPath(), "utf8")).toBe("waiter-two");
+      expect(fs.existsSync(guardPath())).toBe(false);
+    });
+
+    it("takes the lock after the other waiter releases it, never before", async () => {
+      makeStale(lockPath());
+      let replaced = false;
+      const events: string[] = [];
+      const racing = {
+        ...fs,
+        openSync: (target: string, flags: number, mode?: number) => {
+          if (!replaced && String(target) === guardPath()) {
+            replaced = true;
+            fs.rmSync(lockPath());
+            fs.writeFileSync(lockPath(), "waiter-two");
+          }
+          return fs.openSync(target, flags, mode);
+        },
+      } as unknown as typeof fs;
+      let t = Date.now();
+      let sleeps = 0;
+      const store = new FileStore(runtime({ fs: racing }), root, {
+        now: () => t,
+        sleep: (ms) => {
+          t += ms;
+          sleeps += 1;
+          if (sleeps === 3) {
+            events.push("waiter two releases");
+            fs.rmSync(lockPath());
+          }
+          return Promise.resolve();
+        },
+      });
+      await store.withLock(async () => void events.push("task"));
+      expect(events).toEqual(["waiter two releases", "task"]);
+    });
+
+    it("leaves the lock alone while another breaker holds the guard", async () => {
+      makeStale(lockPath());
+      fs.writeFileSync(guardPath(), "other-breaker");
+      const time = fakeTime();
+      await failure(new FileStore(runtime(), root, time).withLock(async () => 1));
+      expect(fs.readFileSync(lockPath(), "utf8")).toBe("crashed");
+      expect(fs.readFileSync(guardPath(), "utf8")).toBe("other-breaker");
+    });
+
+    it("removes a guard left by a crashed breaker once it is old, and then breaks the lock", async () => {
+      makeStale(lockPath());
+      makeStale(guardPath());
+      let ran = false;
+      await new FileStore(runtime(), root, fakeTime()).withLock(async () => void (ran = true));
+      expect(ran).toBe(true);
+      expect(fs.existsSync(guardPath())).toBe(false);
+      expect(fs.existsSync(lockPath())).toBe(false);
+    });
+
+    it("breaks an untouched stale lock and leaves no guard behind", async () => {
+      makeStale(lockPath());
+      await new FileStore(runtime(), root, fakeTime()).withLock(async () => 1);
+      expect(fs.readdirSync(root).filter((name) => name.startsWith(LOCK_FILE_NAME))).toEqual([]);
+    });
   });
 
   it("removes the lock again when writing its token fails", async () => {
@@ -782,12 +850,12 @@ describe("lock creation on a platform without O_NOFOLLOW and with a failing fsta
     expect(error.message).toContain("could not lock");
   });
 
-  it("gives up on a stale lock it cannot rename away, instead of spinning", async () => {
+  it("gives up on a stale lock it cannot remove, instead of spinning", async () => {
     fs.writeFileSync(path.join(root, LOCK_FILE_NAME), "crashed");
     const old = new Date(Date.now() - LOCK_STALE_MS - 5000);
     fs.utimesSync(path.join(root, LOCK_FILE_NAME), old, old);
     let now = Date.now();
-    const store = new FileStore(runtime({ fs: breaking("renameSync", "EPERM") }), root, { now: () => now, sleep: (ms) => { now += ms; return Promise.resolve(); } });
+    const store = new FileStore(runtime({ fs: breaking("unlinkSync", "EPERM") }), root, { now: () => now, sleep: (ms) => { now += ms; return Promise.resolve(); } });
     await failure(store.withLock(async () => 1));
   });
 });

@@ -177,7 +177,11 @@ export class FileStore {
    * beside the record: created with `O_EXCL`, holding a random token, polled
    * every 25 ms for up to 10 s, taken over when it is older than 30 s (its
    * holder died), and removed afterwards only if it still holds our token. A
-   * lock path that is not a regular file is never touched.
+   * lock path that is not a regular file is never touched. A stale lock is broken
+   * under a guard file, see {@link FileStore.#breakStaleLock}. The state directory
+   * must be on a local filesystem: lock ages are file mtimes read against this
+   * machine's clock, and a network filesystem with skewed clocks or weak
+   * `O_EXCL` semantics can break a live lock or keep a dead one.
    */
   async withLock<T>(task: () => Promise<T>): Promise<T> {
     const { fs, path, platform } = this.#runtime;
@@ -214,7 +218,7 @@ export class FileStore {
         seen = undefined; // released (or never visible, as on a directory that refuses us): wait, then try again
       }
       if (seen !== undefined && !seen.isFile()) throw OfflineError.backend(`${lock} is not a regular file; remove it and try again`);
-      if (seen !== undefined && wall() - seen.mtimeMs > LOCK_STALE_MS && this.#breakStaleLock(lock, seen, token)) continue;
+      if (seen !== undefined && wall() - seen.mtimeMs > LOCK_STALE_MS && this.#breakStaleLock(lock, seen, wall)) continue;
       await sleep(LOCK_POLL_MS);
     }
     try {
@@ -262,35 +266,44 @@ export class FileStore {
   }
 
   /**
-   * Breaks the lock `seen` that was judged stale. The file is renamed to a name of
-   * its own first (one waiter's rename wins, the others find nothing) and judged
-   * again there: if it is not the file that was seen, a live holder was caught,
-   * and it is linked back. True when the stale lock is gone.
+   * Breaks the lock `seen` that was judged stale. Breakers are serialised by an
+   * `O_EXCL` guard file (`offline-state.lock.break`, which itself is removable once
+   * older than {@link LOCK_STALE_MS}: its breaker crashed), and under the guard the
+   * lock is looked at again: only the very file that was judged (same inode and
+   * mtime) is unlinked. A lock that was replaced meanwhile is a live holder's and
+   * is left alone; there is no moment at which the lock path is empty on purpose,
+   * so no other waiter can take a lock while this one is being broken. True when
+   * the stale lock is gone.
    */
-  #breakStaleLock(lock: string, seen: Stats, token: string): boolean {
+  #breakStaleLock(lock: string, seen: Stats, wall: () => number): boolean {
     const { fs } = this.#runtime;
-    const aside = `${lock}.stale-${token}`;
+    const guard = `${lock}.break`;
     try {
-      fs.renameSync(lock, aside);
+      this.#closeQuietly(fs.openSync(guard, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600));
     } catch {
+      this.#removeIfOlderThanStale(guard, wall);
       return false;
     }
-    let same = false;
     try {
-      const moved = fs.lstatSync(aside);
-      same = moved.isFile() && moved.ino === seen.ino && moved.mtimeMs === seen.mtimeMs;
-      if (!same) {
-        try {
-          fs.linkSync(aside, lock);
-        } catch {
-          // Someone else already took the lock again; nothing to put back.
-        }
-      }
+      const now = fs.lstatSync(lock);
+      if (!now.isFile() || now.ino !== seen.ino || now.mtimeMs !== seen.mtimeMs) return false;
+      fs.unlinkSync(lock);
+      return true;
     } catch {
-      // Unreadable: treat it as not ours and let the loop try again.
+      return false; // gone, or not ours to remove
+    } finally {
+      this.#removeQuietly(guard);
     }
-    this.#removeQuietly(aside);
-    return same;
+  }
+
+  /** A guard (or any lock-side file) that outlived {@link LOCK_STALE_MS} belongs to a process that died. */
+  #removeIfOlderThanStale(file: string, wall: () => number): void {
+    try {
+      const info = this.#runtime.fs.lstatSync(file);
+      if (info.isFile() && wall() - info.mtimeMs > LOCK_STALE_MS) this.#runtime.fs.unlinkSync(file);
+    } catch {
+      // Already gone.
+    }
   }
 
   #closeQuietly(fd: number): void {
