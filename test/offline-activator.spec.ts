@@ -1173,6 +1173,51 @@ describe("receipts survive a failing lock and a bad key set (R2-JSEC-2, R2-JSEC-
   });
 });
 
+describe("no re-entrant locking (A36c)", () => {
+  /** Fails the test, rather than hanging it, when the call does not settle in two seconds. */
+  async function within2s<T>(promise: Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("deadlocked: the call did not settle within 2 s")), 2000);
+    });
+    try {
+      return await Promise.race([promise, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** A stale receipt, then a second seat that another activator hands back inside the first one's lock hook. */
+  async function staleReceiptAndConcurrentHandBack(): Promise<{ h: Harness; staleText: string }> {
+    const h = harness();
+    await activate(h);
+    const staleText = (await h.activator.createDeactivationReceipt()).text;
+    await activate(h, { claims: { iat: T0, jti: "01926b3e-0000-7000-8000-0000000000d7" } });
+    h.clock.now = T0 + 8 * DAY;
+    h.backend.beforeLock = async () => {
+      await within2s(h.restart().createDeactivationReceipt());
+    };
+    return { h, staleText };
+  }
+
+  it("createDeactivationReceipt re-shows and re-mints a stale receipt without taking the lock twice", async () => {
+    const { h, staleText } = await staleReceiptAndConcurrentHandBack();
+    const shown = await within2s(h.activator.createDeactivationReceipt());
+    expect(shown.text.startsWith("tor1.")).toBe(true);
+    const state = await peek(h);
+    expect(state.installed).toBeUndefined(); // the other activator's hand-back did land
+    expect(state.receipts).toHaveLength(2);
+    expect(state.receipts.map((r) => r.text)).not.toContain(staleText);
+  });
+
+  it("pendingReceipts re-mints a stale receipt without taking the lock twice", async () => {
+    const { h, staleText } = await staleReceiptAndConcurrentHandBack();
+    const shown = await within2s(h.activator.pendingReceipts());
+    expect(shown).toHaveLength(2);
+    expect(shown.map((r) => r.request.text)).not.toContain(staleText);
+  });
+});
+
 describe("the injected clock (JSEC-9)", () => {
   it.each([[-1], [1e300], [Number.NaN], [Infinity]])("refuses %s before any record is written", async (value) => {
     const h = harness();
