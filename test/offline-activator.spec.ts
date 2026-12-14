@@ -844,6 +844,27 @@ describe("deactivation", () => {
   });
 });
 
+describe("nothing installed, no state (A25)", () => {
+  it("answers each call the same way for every SDK", async () => {
+    const h = harness();
+    const stranger = harness();
+    const request = await stranger.activator.createRequest("activate");
+    const activateBundle = await h.bundle(request);
+    const renewBundle = await h.bundle(request, { kind: "renew" });
+    // Import with no state record at all: no pending request, whatever the kind.
+    expect(await offlineCode(h.activator.importBundle(activateBundle))).toBe("OFFLINE_NO_PENDING_REQUEST");
+    expect(await offlineCode(h.activator.importBundle(renewBundle))).toBe("OFFLINE_NO_PENDING_REQUEST");
+    // A renewal request with nothing installed, and verification with no record.
+    expect(await offlineCode(h.activator.createRequest("renew"))).toBe("STATE_MISSING");
+    expect(await offlineCode(h.activator.verifyInstalled())).toBe("STATE_MISSING");
+    // The same once a record exists: a pending activation answers a renewal bundle as a mismatch, never STATE_MISSING or OUTDATED.
+    await h.activator.createRequest("activate");
+    expect(await offlineCode(h.activator.importBundle(renewBundle))).toBe("OFFLINE_NONCE_MISMATCH");
+    expect(await offlineCode(h.activator.createRequest("renew"))).toBe("STATE_MISSING");
+    expect(await offlineCode(h.activator.verifyInstalled())).toBe("STATE_MISSING");
+  });
+});
+
 describe("a damaged or foreign state record", () => {
   async function tamper(h: Harness): Promise<void> {
     const blob = (await h.backend.inner.load()) as Uint8Array;

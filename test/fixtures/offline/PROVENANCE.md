@@ -10,26 +10,28 @@ with Python `cryptography`, an ML-DSA implementation independent of the server's
 aws-lc-rs and of this SDK, and a published, non-secret vector key. That key must
 never appear in a production key set.
 
-`server-bundles/` is the output of
-`cargo run --example gen_offline_bundle_fixtures -- <dir>` in the same repository
-(the prebuilt example binary of the same commit): bundles minted by the server's own
-encoders with a known licence key, fingerprint and nonce, plus `manifest.json`
+`server-bundles/` holds bundles minted by the API's own encoders
+(`cargo run --example gen_offline_bundle_fixtures -- <dir>`, which commits only the
+generator) with a known licence key, fingerprint and nonce, plus `manifest.json`
 listing each bundle, the request it answers and the expected outcome. Every run
-uses a fresh account key and fresh `jti`s, so the five files and the manifest are
-copied together and never regenerated here.
+uses a fresh account key and fresh `jti`s, so this directory is the **tamga-rust
+copy, vendored byte for byte** from `tests/fixtures/offline/server-minted/` of
+`tamga-sh/tamga-rust` branch `feat/offline-activation` at commit
+`7fb1adec70cd85ef8d82c8bc297326f562c5c160` (same SHA-256 as that repository's
+PROVENANCE.md), so every SDK imports the same bundles. It is never regenerated here.
 
 SHA-256 of the copies:
 
 ```
 1cb9793433e4b3b94ab0297e28e149255a47914adb8817965d8926829d42ec14  offline-request-v1.json
 081d93ee528b37dbcfef91edf20422d23e9e36b64b640211acc18a6fa2643f6e  offline-bundle-v1.json
-57711932ea041e326b8bf06cfc1ac34bf994d3bc47699be51c981af78b8cfa52  server-bundles/manifest.json
+bc4eac21b99515e70421fe0a551568de79f88fbe14f651037f3389907b172ca5  server-bundles/manifest.json
 c98d9ecc929458ff32175caf5d992d681c56415efd52591eb59f4d63a7a68d94  server-bundles/activate_valid.req
-6a6cd2add75f0f94d44932517b2cccd9dc08378f841bcd19307e6d3f5105fcd3  server-bundles/activate_valid.tamga
+ac6cb432c92e5212fe9d8636a5e91f5c801a02551443eabb85570c9f4b8cf04e  server-bundles/activate_valid.tamga
 0fc08e71169944136ddf7e26631aba2b8d76bccbec46f1b651f40e1ea6f6add0  server-bundles/renew_older_than_activation.req
-0999f1ddd45e81cdc3ff9c1b4365bd35e92ccac5d323d2359d9870adedd4a2c3  server-bundles/renew_older_than_activation.tamga
+ca7acc4e867ece8a3f9033d53acb372dadc18d3f84ac4919cd1f5fa33a85a174  server-bundles/renew_older_than_activation.tamga
 42141e4ac07ab594d2cdf4ec8c1feefd2c7c0cf41768908d69afcbef1601cbf4  server-bundles/renew_valid.req
-089d1a60fb0af5ae5095b7acf670c4a1153cb0c0428b847e9ca12d7645ca6a2d  server-bundles/renew_valid.tamga
+a1b9a5bd33080021a889acac6cadf447674b64b14278aba36ebb7039eedd32cd  server-bundles/renew_valid.tamga
 ```
 
 ML-DSA signing is randomised: the tests **verify** these signatures and never compare a
