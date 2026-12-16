@@ -53,9 +53,21 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
+/** The WebCrypto parameters of one operation; `additionalData` is authenticated, never encrypted. */
+function gcmParams(nonce: Uint8Array, additionalData: Uint8Array | undefined): AesGcmParams {
+  return {
+    name: "AES-GCM",
+    iv: toArrayBuffer(nonce),
+    tagLength: TAG_LENGTH_BITS,
+    ...(additionalData === undefined ? {} : { additionalData: toArrayBuffer(additionalData) }),
+  };
+}
+
 /**
  * Decrypts `ciphertextAndTag` (ciphertext with the 16-byte AEAD tag
  * appended, as produced by the server's AES-GCM seal) with AES-256-GCM.
+ * `additionalData`, when the sealer used any, must be passed identically (the
+ * offline state record does; the file formats seal none).
  * Throws for both a wrong key and a tampered ciphertext/tag — AEAD
  * decryption deliberately doesn't distinguish the two failure modes, since
  * doing so would leak information useful to a chosen-ciphertext attacker.
@@ -64,6 +76,7 @@ export async function decryptAesGcm(
   nonce: Uint8Array,
   ciphertextAndTag: Uint8Array,
   key: Uint8Array,
+  additionalData?: Uint8Array,
 ): Promise<Uint8Array> {
   if (nonce.length !== NONCE_LENGTH) {
     throw new Error(`AES-GCM nonce must be ${NONCE_LENGTH} bytes, got ${nonce.length}`);
@@ -71,7 +84,7 @@ export async function decryptAesGcm(
   const webcrypto = await getWebCrypto();
   const cryptoKey = await importAesGcmKey(key);
   const plaintext = await webcrypto.subtle.decrypt(
-    { name: "AES-GCM", iv: toArrayBuffer(nonce), tagLength: TAG_LENGTH_BITS },
+    gcmParams(nonce, additionalData),
     cryptoKey,
     toArrayBuffer(ciphertextAndTag),
   );
@@ -88,12 +101,13 @@ export async function decryptAesGcm(
 export async function encryptAesGcm(
   plaintext: Uint8Array,
   key: Uint8Array,
+  additionalData?: Uint8Array,
 ): Promise<{ nonce: Uint8Array; ciphertextAndTag: Uint8Array }> {
   const webcrypto = await getWebCrypto();
   const nonce = webcrypto.getRandomValues(new Uint8Array(NONCE_LENGTH));
   const cryptoKey = await importAesGcmKey(key);
   const ciphertextAndTag = await webcrypto.subtle.encrypt(
-    { name: "AES-GCM", iv: toArrayBuffer(nonce), tagLength: TAG_LENGTH_BITS },
+    gcmParams(nonce, additionalData),
     cryptoKey,
     toArrayBuffer(plaintext),
   );

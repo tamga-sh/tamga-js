@@ -94,7 +94,7 @@ method sends whatever `auth` transport was configured.
 | `updateMachine(machineId, attrs)` | `PATCH /machines/{id}` |
 | `pingHeartbeat(machineId)` | `POST /machines/{id}/actions/ping-heartbeat` |
 | `resetHeartbeat(machineId)` | `POST /machines/{id}/actions/reset-heartbeat` |
-| `deleteMachine(machineId)` | `DELETE /machines/{id}` |
+| `deleteMachine(machineId)` | `DELETE /machines/{id}` (a licence-key bearer can get `422 TRANSFER_LIMIT_EXCEEDED`, see below) |
 | `startHeartbeat(machineId, intervalMs)` | convenience scheduler around `pingHeartbeat` |
 | `startHeartbeatFromPolicy(machineId, licenseId, opts?)` | `startHeartbeat`, interval read off the policy |
 | `resolveHeartbeatWindowMs(licenseId)` | the policy's real heartbeat window, in ms |
@@ -520,6 +520,118 @@ pinned key is live unless you pass it as retired:
 > (`src/checkout/licenseFile.ts::verifyLicenseFileWithClaims`,
 > `src/checkout/machineFile.ts::verifyMachineFileWithClaims`). Re-run checkout
 > to obtain a current file.
+
+## Offline (air-gapped) activation
+
+A machine that never reaches the network can still be activated, renewed and
+released. `OfflineActivator` builds a **request** for the customer to carry to the
+offline activation page on any connected device, imports the signed **bundle** that
+comes back (a `.tamga` file: a licence file and a machine file, both encrypted,
+under one ML-DSA-87 signature) and re-verifies it at every start. It does no
+networking and works in Node.js with a file-backed state store; Deno, Bun and
+browsers pass their own `StateBackend`. The example is
+[`docs/examples/offline-activation.ts`](docs/examples/offline-activation.ts).
+
+```ts
+import { detectFingerprintSync, SigningKeySet } from "@tamga/sdk";
+import { OfflineActivator, OfflineError } from "@tamga/sdk/offline";
+
+const activator = new OfflineActivator({
+  accountId, productId,
+  licenseKey,                                   // read it from the user or the environment, never a literal
+  trustedKeys: SigningKeySet.fromPublicKeys(EMBEDDED_PUBLIC_KEYS), // compiled into the build
+  fingerprint: detectFingerprintSync(accountId), // or a string
+  pageBaseUrl: "https://console.example.com",   // optional: requests then carry the page URL
+});
+
+// At start-up: look before you create. A request already waiting is shown again.
+let status;
+try {
+  status = await activator.status();               // none | pending | installed | tombstoned
+} catch (error) {
+  if (!(error instanceof OfflineError) || error.code !== "STATE_TAMPERED") throw error;
+  // The record is damaged, or the licence key is wrong: the two look the same. Starting over
+  // forgets the time mark, the revoked-bundle list and any outstanding receipt, so ask first.
+  if (!(await askOperator("The activation record cannot be read. Start a new activation?"))) throw error;
+  status = { state: "none" as const };
+}
+if (status.state === "installed") {
+  await activator.verifyInstalled();              // throws on expiry, CLOCK_ROLLBACK, damage (STATE_TAMPERED: same recovery)
+} else {
+  const request = status.state === "pending"
+    ? await activator.pendingRequest()
+    : await activator.createRequest("activate", { name: "Lab PC" }); // also the (confirmed) recovery from STATE_TAMPERED
+  // show request.url, or save request.fileBytes as request.fileName, for the customer
+}
+
+// Later, with the bundle the page produced:
+await activator.importBundle(bundleText);
+```
+
+- **Renewal** is `createRequest("renew")` then `importBundle`; **deactivation** is
+  `createDeactivationReceipt()`, which disables the licence locally first and returns a
+  receipt the customer carries to the page. Receipts are kept (up to 16) until
+  `clearDeactivationReceipt(jti)`; `pendingReceipts()` lists them. A receipt older
+  than 7 days is re-minted when shown again, so it is never shown stale. Importing an
+  activate or renew bundle for a machine removes that machine's pending receipts in the
+  same write: a receipt says "this device has disabled itself", which is no longer true
+  once the device adopts the machine again. Receipts of other machines stay.
+- **Time.** Every start verifies at `max(system clock, highest time ever seen)`. The
+  stored mark rises at most once a minute and a failed write fails the call. A clock set back more
+  than `rollbackTolerance` (60 to 3600 s, default 300) is `CLOCK_ROLLBACK`. Importing a
+  renewal is the way out of a clock that was once set far ahead: its issue time becomes the new mark.
+- **Cost.** `verifyInstalled()` is not cached: each call repeats two ML-DSA-87 verifications and the
+  decryption of both files (milliseconds natively, tens of milliseconds in pure JavaScript). Verify at start
+  and at feature boundaries, not in a hot loop.
+- **State.** One sealed record (AES-256-GCM under a key derived from the licence key, the account,
+  the product and the fingerprint) in `FileStateBackend` (default `$XDG_DATA_HOME/tamga/<account>/<product>/`,
+  `~/Library/Application Support/tamga/...`, `%LOCALAPPDATA%\tamga\...`), written atomically with mode 0600 as `offline-state-js-v1.bin` (each SDK has its own file name, so two SDKs on one host for the same account and product never open each other's record; an explicit directory is unaffected) under a lock file (`offline-state.lock`) so two processes cannot lose each other's update; a stored bundle is the signed envelope re-armoured, never the raw text.
+  Implement `StateBackend` (with `withLock`, if two writers can reach it) to keep it in the operating system's keychain (or a TPM-backed store) instead.
+- **One module system per process.** `@tamga/sdk/offline` shares its error classes with `@tamga/sdk`, so load
+  both through the same format: both `import` or both `require`. Mixing them (the main entry as ESM and the
+  offline subpath as CJS, or the reverse) gives two copies of `OfflineError`'s parent classes, and an
+  `instanceof TamgaError` or `instanceof CheckoutError` taken across the two is `false`. Match on the stable
+  `.code` / `.kind` if you cannot avoid it. A trusted key set is checked by its methods, not by class, so a
+  set built by the other copy still works; build it with `SigningKeySet.fromPublicKeys`, which validates the keys.
+- **Local disk only.** The state directory must be on a local filesystem: the lock's age is a file mtime read
+  against this machine's clock, and a network share with skewed clocks or weak `O_EXCL` semantics can break a
+  live lock or keep a dead one.
+- **Recovery.** A damaged record is `STATE_TAMPERED`, and so is a wrongly set licence key: an AEAD
+  failure cannot tell the two apart. `createRequest("activate")` is the only call that starts over
+  from a damaged record, exactly as if the file had been deleted: the time mark, the revoked-bundle list and
+  outstanding receipts are lost (a lost receipt means the vendor frees that seat in the console). Check the
+  licence key before concluding that the file is damaged.
+- **Errors.** `OfflineError` carries `kind` and `code` (`OFFLINE_BUNDLE_INVALID`, `OFFLINE_NO_PENDING_REQUEST`,
+  `OFFLINE_NONCE_MISMATCH`, `OFFLINE_BUNDLE_OUTDATED`, `OFFLINE_BUNDLE_REVOKED`, `OFFLINE_ALREADY_INSTALLED`,
+  `OFFLINE_RECEIPT_LIMIT`, `CLOCK_ROLLBACK`, `STATE_TAMPERED`, `STATE_MISSING`, `OFFLINE_REQUEST_TOO_LARGE`,
+  `OFFLINE_CONFIG_INVALID`). The last two are SDK-local: `OFFLINE_REQUEST_TOO_LARGE` is a built request over 1536
+  bytes and `OFFLINE_CONFIG_INVALID` a field of the request being built that is not acceptable. Neither is the
+  server's own `OFFLINE_REQUEST_INVALID`, which only a server answer carries and this SDK never reports for a local failure.
+  A bundle that fails up to its signature check is always the same opaque `OFFLINE_BUNDLE_INVALID`.
+  Failures of the licence and machine files (`FINGERPRINT_MISMATCH`, an expired file, ...) are the
+  `CheckoutError`s you already handle. The licence key never appears in an error, `toString`, `inspect` or JSON.
+- **What to do when.**
+
+  | You see | Do this |
+  | --- | --- |
+  | The page or server answers `OFFLINE_REQUEST_EXPIRED` (the request is more than 30 days old) | `discardPending()`, then create a new request. |
+  | The page or server answers `OFFLINE_REPLAY_EXPIRED`, or `importBundle` fails because the bundle has already expired | `discardPending()`, then `createRequest(...)` for a new request and take that one to the page. |
+  | `importBundle` throws `FILE_NOT_YET_VALID` (a `CheckoutError`) | The device clock is more than 60 s behind real time and the bundle is newer than it. Correct the device clock and import the same bundle again; a replay at the page returns the same bundle. |
+  | The page answers a receipt with `404` (the seat is already gone) or with another 4xx that cannot succeed later | `clearDeactivationReceipt(jti)`. An uncleared receipt still counts toward the 16-receipt cap (`OFFLINE_RECEIPT_LIMIT`). |
+- **Online deactivation can be refused.** `deleteMachine` with a licence-key credential can answer
+  `422 TRANSFER_LIMIT_EXCEEDED` once the policy's `max_transfers_per_year` is used up (`0` refuses every
+  licence-key deactivation). It is thrown as an `ApiError` whose `code` is `"TRANSFER_LIMIT_EXCEEDED"`
+  (this SDK has no dedicated class for it); it is never swallowed, so handle it where you deactivate. The
+  rollback `activateMachine` performs after a verdict other than `VALID` is covered by the server's exemption for a machine that was never used and was created minutes ago, so it needs no handling.
+
+**Residual risks (read before relying on it).** The state is sealed with a key the licence holder
+can derive, so the seal stops other users and casual edits, not the holder. Restoring an older copy of the
+state file (or the whole disk) rewinds the stored time mark and the revoked-bundle list; a keychain-backed
+`StateBackend` closes that for most users, and the bundle's own expiry (the account's `offline_ttl`) bounds
+the rest. A machine whose clock is set forward permanently ages its bundle out early, and
+one set back by less than the tolerance gains that much. A cloned disk image is the same machine to the
+state store; the server's seat limits are what count clones. None of this replaces server-side
+enforcement for licences that can be online.
 
 ## Secure integration checklist
 

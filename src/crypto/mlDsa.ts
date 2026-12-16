@@ -65,9 +65,11 @@ export const SIGNING_CONTEXTS = Object.freeze({
   offlineProof: "tamga/offline-proof/v3",
   /** A signed validation response (`meta.signed`). */
   validationResponse: "tamga/validation-response/v1",
+  /** A `-----BEGIN TAMGA OFFLINE BUNDLE-----` offline-activation bundle. */
+  offlineBundle: "tamga/offline-bundle/v1",
 } as const);
 
-/** One of the four {@link SIGNING_CONTEXTS}. */
+/** One of the five {@link SIGNING_CONTEXTS}. */
 export type SigningContext = (typeof SIGNING_CONTEXTS)[keyof typeof SIGNING_CONTEXTS];
 
 const KNOWN_CONTEXTS: ReadonlySet<string> = new Set(Object.values(SIGNING_CONTEXTS));

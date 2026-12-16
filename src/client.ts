@@ -1441,7 +1441,14 @@ export class TamgaClient {
     return data;
   }
 
-  /** `DELETE /machines/{machine_id}`. */
+  /**
+   * `DELETE /machines/{machine_id}`.
+   *
+   * With a licence-key credential this can answer `422 TRANSFER_LIMIT_EXCEEDED`
+   * once the policy's `max_transfers_per_year` is used up (`0` refuses every
+   * licence-key deactivation). It surfaces as an {@link import("./errors.js").ApiError} whose `code` is
+   * `"TRANSFER_LIMIT_EXCEEDED"` and is never swallowed here.
+   */
   async deleteMachine(machineId: string): Promise<void> {
     await sendRaw(this.transport, { method: "DELETE", path: `/machines/${machineId}` });
   }

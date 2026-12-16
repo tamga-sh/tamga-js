@@ -281,3 +281,14 @@ describe("the fingerprint surface only grew", () => {
     expect(typeof verifyOfflineProofV3).toBe("function");
   });
 });
+
+describe("the offline module lives on its own subpath", () => {
+  it("is not exported from the main entry, so the main bundle does not carry it", async () => {
+    const main = await import("../src/index.js");
+    for (const name of ["OfflineActivator", "OfflineError", "FileStateBackend", "MemoryStateBackend", "defaultOfflineStateDir"]) {
+      expect(name in main).toBe(false);
+    }
+    const offline = await import("../src/offline/index.js");
+    expect(typeof offline.OfflineActivator).toBe("function");
+  });
+});

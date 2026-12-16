@@ -1,0 +1,3 @@
+# The offline-activation vectors are copies hashed in PROVENANCE.md and compared byte for
+# byte: no checkout may rewrite their line endings.
+test/fixtures/offline/** -text
