@@ -34,6 +34,7 @@ import {
   type AuthCredentials,
   type ResponseSigningConfig,
   type TransportConfig,
+  DEFAULT_TIMEOUT_MS,
 } from "./transport.js";
 import {
   ActivationRollbackError,
@@ -41,6 +42,7 @@ import {
   NotFoundError,
   TamgaApiErrorException,
   TamgaParseError,
+  InstallationIdentityError,
 } from "./errors.js";
 import { protectedCopy, protectSecrets, REDACTED } from "./internal/redact.js";
 import type { License, LicenseScope } from "./models/license.js";
@@ -66,6 +68,15 @@ import { SigningKeySet } from "./checkout/keySet.js";
 import { detectFingerprint } from "./hardware/detector.js";
 import { resolveFingerprintInput } from "./hardware/metadata.js";
 import type { DetectFingerprintOptions, HardwareFingerprint } from "./hardware/types.js";
+import {
+  InstallationFingerprint,
+  InstallationIdentity,
+  isSequenceValue,
+  processBootNonce,
+  type HeartbeatSequence,
+  type SequenceStatus,
+} from "./installation.js";
+import { downloadVerified, type ArtifactDestination, type DownloadedArtifact } from "./artifactDownload.js";
 
 /** Configuration accepted by {@link TamgaClient}. */
 export interface TamgaClientConfig {
@@ -90,6 +101,15 @@ export interface TamgaClientConfig {
   auth?: AuthCredentials;
   /** `Tamga-OTP` header value (TOTP 2FA code), sent on every request when set. */
   otp?: string;
+  /**
+   * The environment (id or code) every request runs against, sent as
+   * `Tamga-Environment`. Environments are an EE server feature: a CE server
+   * answers `402 EE_REQUIRED`, and an unknown value `400 ENVIRONMENT_INVALID`.
+   * Omitted means unscoped reads and global writes. A license key or a session
+   * inherits its own environment without this; a bearer token bound to an
+   * environment does not.
+   */
+  environment?: string;
   /**
    * Per-attempt request deadline in milliseconds. Defaults to
    * {@link import("./transport.js").DEFAULT_TIMEOUT_MS} (45s). Pass `0` to
@@ -319,6 +339,33 @@ export const ARTIFACT_TTL_MIN_SECONDS = 60;
  * one week (`PRESIGN_TTL_MAX`). Anything above is `422 PRESIGN_TTL_INVALID`.
  */
 export const ARTIFACT_TTL_MAX_SECONDS = 604_800;
+
+/**
+ * Options for {@link TamgaClient.downloadArtifact}.
+ */
+export interface DownloadArtifactOptions extends ArtifactDownloadOptions {
+  /** Cancels the download. */
+  signal?: AbortSignal;
+}
+
+/**
+ * Options of the machine heartbeat schedulers that make them carry the
+ * installation's heartbeat sequence. Without `identity` a scheduler behaves as
+ * it always has.
+ */
+export interface HeartbeatOptions {
+  identity?: InstallationIdentity;
+  /**
+   * Called when the server's verdict is anything but `OK` (`ENROLLED` on the
+   * first ping, `DUPLICATE`, `REGRESSED`, `UNKNOWN`, `RESET`). Must not throw.
+   */
+  onSequenceStatus?: (status: SequenceStatus, machine: Machine) => void;
+  /**
+   * Called when the identity could not be read or saved. Other ping failures
+   * are ignored, as without an identity. Must not throw.
+   */
+  onSequenceError?: (error: InstallationIdentityError) => void;
+}
 
 /**
  * Query for {@link TamgaClient.checkForUpgrade}. The first four fields are
@@ -594,6 +641,9 @@ export class TamgaClient {
     if (!config.baseUrl) {
       throw new Error("TamgaClientConfig.baseUrl is required");
     }
+    if (config.environment !== undefined && config.environment.trim() === "") {
+      throw new Error("TamgaClientConfig.environment must be a non-empty environment id or code");
+    }
     const auth = config.auth !== undefined ? protectAuth(config.auth) : undefined;
     this.config = protectSecrets(
       { ...config, ...(auth !== undefined ? { auth } : {}) },
@@ -609,6 +659,7 @@ export class TamgaClient {
       baseUrl: buildBaseUrl(config.baseUrl, config.accountId),
       ...shared,
       ...(config.responseSigning !== undefined ? { responseSigning: config.responseSigning } : {}),
+      ...(config.environment !== undefined ? { environment: config.environment } : {}),
     };
     this.originTransport = { baseUrl: buildOrigin(config.baseUrl), ...shared };
     // Nothing that walks this object's keys (`console.log`, `JSON.stringify`,
@@ -1183,6 +1234,10 @@ export class TamgaClient {
    *
    * ## The fingerprint and `metadata.fingerprint`
    *
+   * An {@link InstallationFingerprint} (from
+   * {@link InstallationIdentity.fingerprint}) is also accepted and stamps
+   * `{ scheme: "tamga-install-v1", source: "installation-id" }`.
+   *
    * `fingerprint` is either a string (a fingerprint the caller chose, for
    * example from `computeFingerprint`) or the result of
    * {@link TamgaClient.detectFingerprint}. Either way the SDK writes
@@ -1236,7 +1291,7 @@ export class TamgaClient {
    */
   async activateMachine(
     licenseId: string,
-    fingerprintInput: string | HardwareFingerprint,
+    fingerprintInput: string | HardwareFingerprint | InstallationFingerprint,
     callerOpts: CreateMachineOptions = {},
     scopeOrOptions?: LicenseScope | ActivateMachineOptions,
     autoDeleteOnOverage = false,
@@ -1417,6 +1472,41 @@ export class TamgaClient {
       path: `/machines/${machineId}/actions/ping-heartbeat`,
     });
     return data;
+  }
+
+  /**
+   * {@link pingHeartbeat} carrying the installation's heartbeat sequence: the
+   * value stored in `identity` and a per-process boot nonce. The server's next
+   * value is **saved before this resolves**.
+   *
+   * @throws {InstallationIdentityError} when the identity cannot be read or
+   *   saved. A failed save carries the server's answer in `error.heartbeat`.
+   */
+  async pingHeartbeatWithSequence(
+    machineId: string,
+    identity: InstallationIdentity,
+  ): Promise<HeartbeatSequence> {
+    return identity.exclusive(async (record, save) => {
+      const { data, meta } = await sendJsonApiWithMeta<
+        Machine,
+        { sequence?: unknown; sequence_status?: SequenceStatus } | undefined
+      >(this.transport, {
+        method: "POST",
+        path: `/machines/${machineId}/actions/ping-heartbeat`,
+        body: { meta: { sequence: record.sequence, boot: processBootNonce() } },
+      });
+      const result: HeartbeatSequence = { machine: data, sequenceStatus: meta?.sequence_status };
+      const next = meta?.sequence;
+      if (isSequenceValue(next) && next !== record.sequence) {
+        try {
+          await save({ ...record, sequence: next });
+        } catch (error) {
+          const failure = error as InstallationIdentityError;
+          throw new InstallationIdentityError(failure.kind, failure.message, failure.cause2, result);
+        }
+      }
+      return result;
+    });
   }
 
   /**
@@ -1724,11 +1814,45 @@ export class TamgaClient {
    * Prefer an explicit `undefined` check over `!` there; either way this
    * method no longer spins on the result.
    */
-  startHeartbeat(machineId: string, intervalMs: number): () => void {
-    const timer = setInterval(() => {
-      this.pingHeartbeat(machineId).catch(() => undefined);
-    }, clampHeartbeatIntervalMs(intervalMs));
+  startHeartbeat(machineId: string, intervalMs: number, options: HeartbeatOptions = {}): () => void {
+    const { identity } = options;
+    let inFlight = false;
+    const tick =
+      identity === undefined
+        ? () => {
+            this.pingHeartbeat(machineId).catch(() => undefined);
+          }
+        : () => {
+            // Pings share one sequence: a second one while the first is still running would only queue.
+            if (inFlight) return;
+            inFlight = true;
+            void this.sequencedTick(machineId, identity, options).finally(() => {
+              inFlight = false;
+            });
+          };
+    const timer = setInterval(tick, clampHeartbeatIntervalMs(intervalMs));
     return this.trackTimer(() => clearInterval(timer));
+  }
+
+  private async sequencedTick(
+    machineId: string,
+    identity: InstallationIdentity,
+    options: HeartbeatOptions,
+  ): Promise<void> {
+    let answer: HeartbeatSequence | undefined;
+    let failure: InstallationIdentityError | undefined;
+    try {
+      answer = await this.pingHeartbeatWithSequence(machineId, identity);
+    } catch (error) {
+      // A ping that failed for any other reason is left to the next tick, as without an identity.
+      if (!(error instanceof InstallationIdentityError)) return;
+      failure = error;
+      answer = error.heartbeat;
+    }
+    if (failure !== undefined) options.onSequenceError?.(failure);
+    if (answer?.sequenceStatus !== undefined && answer.sequenceStatus !== "OK") {
+      options.onSequenceStatus?.(answer.sequenceStatus, answer.machine);
+    }
   }
 
   /**
@@ -1817,7 +1941,7 @@ export class TamgaClient {
   async startHeartbeatFromPolicy(
     machineId: string,
     licenseId: string,
-    opts: { divisor?: number } = {},
+    opts: { divisor?: number } & HeartbeatOptions = {},
   ): Promise<() => void> {
     const windowMs = await this.resolveHeartbeatWindowMs(licenseId);
     const divisor =
@@ -1831,7 +1955,7 @@ export class TamgaClient {
     // verbatim.
     const schedulableWindowMs =
       Number.isFinite(windowMs) && windowMs > 0 ? windowMs : MACHINE_HEARTBEAT_WINDOW_MS;
-    return this.startHeartbeat(machineId, schedulableWindowMs / divisor);
+    return this.startHeartbeat(machineId, schedulableWindowMs / divisor, opts);
   }
 
   /**
@@ -2278,6 +2402,38 @@ export class TamgaClient {
       );
     }
     return { artifact: data, url };
+  }
+
+  /**
+   * Downloads an artifact to `destination` and verifies its size and checksum
+   * before returning. Nothing is kept unless both match: a file path receives
+   * the data only after verification (a failed download leaves any existing
+   * file untouched), and a `WritableStream` is aborted instead of closed.
+   *
+   * The storage request carries no Tamga credential and no cookies. The bytes
+   * are verified against the checksum the API published for the artifact; this
+   * proves they arrived intact, not who published them.
+   *
+   * A file path needs Node, Deno or Bun. In a browser pass a `WritableStream`
+   * (the storage service must allow cross-origin reads). Each wait for data is
+   * bounded by the client's `timeoutMs`; the download as a whole is not.
+   *
+   * @throws {ArtifactIntegrityError} on a mismatch, or when the artifact has no
+   *   usable checksum.
+   */
+  async downloadArtifact(
+    artifactId: string,
+    destination: ArtifactDestination,
+    options: DownloadArtifactOptions = {},
+  ): Promise<DownloadedArtifact> {
+    const { artifact, url } = await this.getArtifactDownloadUrl(artifactId, options);
+    return downloadVerified({
+      url,
+      artifact,
+      destination,
+      idleTimeoutMs: this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      signal: options.signal,
+    });
   }
 
   // ---------------------------------------------------------------------

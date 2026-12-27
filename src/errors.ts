@@ -36,6 +36,8 @@
  * to the generic {@link ApiError} with `code === "TOO_MANY_REQUESTS"`.
  */
 
+import type { HeartbeatSequence } from "./installation.js";
+
 /** `source.pointer` on a JSON:API error object (RFC 6901 JSON Pointer). */
 export interface JsonApiErrorSource {
   pointer?: string;
@@ -1197,5 +1199,53 @@ export function apiErrorFromResponseBody(status: number, body: unknown): TamgaAp
       code: "UNKNOWN",
       detail: `server returned ${status} with a non-JSON:API body`,
     });
+  }
+}
+
+/** Why a downloaded artifact was refused. */
+export type ArtifactIntegrityKind =
+  | "checksum-mismatch"
+  | "size-mismatch"
+  /** The server published no checksum, so the bytes cannot be verified. */
+  | "checksum-missing"
+  /** The published checksum is not a SHA-256, SHA-384 or SHA-512 digest. */
+  | "checksum-unsupported";
+
+/**
+ * A downloaded artifact did not match what the server says it is. The partial
+ * output has been removed (a file path) or aborted (a stream) before this is
+ * thrown.
+ */
+export class ArtifactIntegrityError extends TamgaError {
+  constructor(
+    readonly kind: ArtifactIntegrityKind,
+    readonly artifactId: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ArtifactIntegrityError";
+  }
+}
+
+/**
+ * The installation identity could not be read or saved.
+ *
+ * `corrupt` means the stored blob is not one this SDK wrote: it is never
+ * replaced silently, because a fresh identity is a new machine (a new seat) to
+ * the server. `storage` means the storage callback failed.
+ */
+export class InstallationIdentityError extends TamgaError {
+  constructor(
+    readonly kind: "corrupt" | "storage",
+    message: string,
+    readonly cause2?: unknown,
+    /**
+     * Set when the server answered the heartbeat but the new sequence value
+     * could not be saved: the machine and the server's verdict.
+     */
+    readonly heartbeat?: HeartbeatSequence,
+  ) {
+    super(message);
+    this.name = "InstallationIdentityError";
   }
 }
