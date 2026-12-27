@@ -132,14 +132,14 @@ function encode(record: InstallationRecord): Uint8Array {
   );
 }
 
-/** Hard links are how a file is created only if absent; some volumes have none. */
-const NO_HARD_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
-
 /**
  * One plain file, written atomically with mode 0600, with a lock file beside it
  * that serialises processes. Node, Deno and Bun only.
  */
 class FileInstallationStorage implements StateBackend {
+  /** Set while this object holds the lock. */
+  #owned: (() => Promise<boolean>) | undefined;
+
   constructor(private readonly path: string) {}
 
   async load(): Promise<Uint8Array | undefined> {
@@ -152,14 +152,26 @@ class FileInstallationStorage implements StateBackend {
   }
 
   withLock<T>(task: () => Promise<T>): Promise<T> {
-    return withFileLock(fileSystem(), `${this.path}.lock`, task);
+    return withFileLock(fileSystem(), `${this.path}.lock`, async (owned) => {
+      this.#owned = owned;
+      try {
+        return await task();
+      } finally {
+        this.#owned = undefined;
+      }
+    });
   }
 
   store(data: Uint8Array): Promise<void> {
     return this.write(data, (temp) => fileSystem().rename(temp, this.path));
   }
 
-  /** Writes the first record; `false` when one is already there, which is then left as it is. */
+  /**
+   * Writes the first record; `false` when one is already there, which is then
+   * left as it is. A volume that cannot hard link (FAT, exFAT, some network
+   * shares) gets a check and a rename instead: exclusive only against writers
+   * that take the lock.
+   */
   async create(data: Uint8Array): Promise<boolean> {
     const fs = fileSystem();
     let created = true;
@@ -167,11 +179,8 @@ class FileInstallationStorage implements StateBackend {
       try {
         await fs.link(temp, this.path);
       } catch (error) {
-        const code = (error as { code?: string }).code ?? "";
-        if (code === "EEXIST") created = false;
-        // Under the lock, so no other SDK process is creating it meanwhile.
-        else if (NO_HARD_LINKS.has(code)) return fs.rename(temp, this.path);
-        else throw error;
+        if ((error as { code?: string }).code === "EEXIST" || (await this.load()) !== undefined) created = false;
+        else return fs.rename(temp, this.path);
       }
       await fs.rm(temp, { force: true });
     });
@@ -188,6 +197,9 @@ class FileInstallationStorage implements StateBackend {
         await handle.sync();
       } finally {
         await handle.close();
+      }
+      if (this.#owned && !(await this.#owned())) {
+        throw new TamgaError(`another process took over ${this.path}.lock; nothing was written`);
       }
       await publish(temp);
     } catch (error) {

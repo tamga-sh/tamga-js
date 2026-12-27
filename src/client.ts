@@ -353,18 +353,19 @@ interface SequenceOutcome {
   answer?: HeartbeatSequence | undefined;
 }
 
-/** A callback's own failure must neither kill the process nor vanish. */
+/** A callback's own failure, or one nobody listens for, must neither kill the process nor vanish. */
 function reportCallbackError(error: unknown): void {
   const runtime = globalThis as {
     process?: { emitWarning?: (warning: string) => void };
     reportError?: (error: unknown) => void;
   };
-  if (runtime.process?.emitWarning) runtime.process.emitWarning(`tamga heartbeat callback failed: ${String(error)}`);
+  if (runtime.process?.emitWarning) runtime.process.emitWarning(`tamga heartbeat: ${String(error)}`);
   else runtime.reportError?.(error);
 }
 
 async function notifySequence({ failure, answer }: SequenceOutcome, options: HeartbeatOptions): Promise<void> {
-  if (failure !== undefined) {
+  if (failure !== undefined && options.onSequenceError === undefined) reportCallbackError(failure);
+  else if (failure !== undefined) {
     try {
       await options.onSequenceError?.(failure);
     } catch (error) {
@@ -390,8 +391,9 @@ export interface HeartbeatOptions {
    */
   onSequenceStatus?: (status: SequenceStatus, machine: Machine) => unknown;
   /**
-   * Called when the identity could not be read or saved; when it could not be
-   * read, a heartbeat without the sequence is sent instead. Other ping failures
+   * Called when the identity could not be read or saved (without it that is a
+   * process warning); when it could not be read, a heartbeat without the
+   * sequence is sent instead. Other ping failures
    * are ignored, as without an identity. What it throws or rejects with is
    * reported as a process warning.
    */
@@ -1862,7 +1864,7 @@ export class TamgaClient {
             // Pings share one sequence: a second one while the first is still running would only queue.
             if (inFlight) return;
             inFlight = true;
-            this.sequencedTick(machineId, identity, options)
+            this.sequencedTick(machineId, identity)
               // Callbacks run after the next tick is allowed: a slow one must not stop the heartbeat.
               .finally(() => {
                 inFlight = false;
@@ -1877,7 +1879,6 @@ export class TamgaClient {
   private async sequencedTick(
     machineId: string,
     identity: InstallationIdentity,
-    options: HeartbeatOptions,
   ): Promise<SequenceOutcome> {
     try {
       return { answer: await this.pingHeartbeatWithSequence(machineId, identity) };
@@ -1885,7 +1886,7 @@ export class TamgaClient {
       // A ping that failed for any other reason is left to the next tick, as without an identity.
       if (!(error instanceof InstallationIdentityError)) return {};
       // No answer means nothing was sent: keep the machine alive while the caller hears why.
-      if (error.heartbeat === undefined && options.onSequenceError !== undefined) {
+      if (error.heartbeat === undefined) {
         await this.pingHeartbeat(machineId).catch(() => undefined);
       }
       return { failure: error, answer: error.heartbeat };

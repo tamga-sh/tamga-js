@@ -695,8 +695,9 @@ new seat).
 issued last time and a random per-process boot nonce, and saves the next value
 before returning. Every `sequenceStatus` other than `OK` reaches
 `onSequenceStatus` (`ENROLLED` is normal on the first ping). If the identity
-cannot be read and `onSequenceError` is set, the scheduler reports the error and
-sends a heartbeat without the sequence, so the machine is not culled. Without an
+cannot be read, the scheduler sends a heartbeat without the sequence, so the
+machine is not culled, and reports the error to `onSequenceError` (without one,
+as a process warning). Without an
 identity the heartbeat is unchanged.
 
 **Clone detection.** A new boot nonce alone is not a clone signal. A clone is
@@ -711,7 +712,8 @@ with `409 CLONE_STATUS_LOCKED`.
 CLI beside a daemon may share one identity, but only through shared storage with
 a working cross-process lock: the lock is held from reading the value until the
 next one is saved. `fromFile` does this with a lock file (local file systems
-only); a storage of your own must implement `withLock` across processes, for
+only; a volume without hard links, such as FAT or exFAT, creates the first
+record with a weaker guarantee against writers that ignore the lock); a storage of your own must implement `withLock` across processes, for
 example with a database advisory lock. Replicas with separate storage are
 separate machines. Copies of one record that do not share a lock conflict.
 

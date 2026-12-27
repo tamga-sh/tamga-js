@@ -28,11 +28,20 @@ function errorCode(error: unknown): string {
 
 const failed = (message: string, cause?: unknown) => new InstallationIdentityError("storage", message, cause);
 
-/** Runs `task` while this caller alone holds `lock`. */
+/** A waiter or a refresh must not keep the process alive on its own. */
+function unref<T>(timer: T): T {
+  (timer as { unref?: () => void }).unref?.();
+  return timer;
+}
+
+/**
+ * Runs `task` while this caller alone holds `lock`. A holder suspended for
+ * longer than `staleMs` is taken over, so `task` asks `owned()` before it writes.
+ */
 export async function withFileLock<T>(
   fs: typeof NodeFsPromises,
   lock: string,
-  task: () => Promise<T>,
+  task: (owned: () => Promise<boolean>) => Promise<T>,
   timings: FileLockTimings = FILE_LOCK_TIMINGS,
 ): Promise<T> {
   const token = toHex(randomBytes(8));
@@ -52,24 +61,34 @@ export async function withFileLock<T>(
       throw failed(`${lock} is held by another process; remove it if none is running`);
     }
     await breakIfStale(fs, lock, timings.staleMs);
-    await new Promise((resolve) => setTimeout(resolve, timings.pollMs));
+    await new Promise((resolve) => unref(setTimeout(resolve, timings.pollMs)));
   }
-  const refresh = setInterval(() => {
-    const now = new Date();
-    // A missed refresh only matters if they all fail, and then the lock ages out.
-    fs.utimes(lock, now, now).catch(() => undefined);
-  }, timings.refreshMs);
+  const refresh = unref(
+    setInterval(() => {
+      const now = new Date();
+      // A missed refresh only matters if they all fail, and then the lock ages out.
+      fs.utimes(lock, now, now).catch(() => undefined);
+    }, timings.refreshMs),
+  );
   try {
-    return await task();
+    return await task(() => holds(fs, lock, token));
   } finally {
     clearInterval(refresh);
     await release(fs, lock, token);
   }
 }
 
+async function holds(fs: typeof NodeFsPromises, lock: string, token: string): Promise<boolean> {
+  try {
+    return new TextDecoder().decode(await fs.readFile(lock)) === token;
+  } catch {
+    return false;
+  }
+}
+
 async function release(fs: typeof NodeFsPromises, lock: string, token: string): Promise<void> {
   try {
-    if (new TextDecoder().decode(await fs.readFile(lock)) === token) await fs.rm(lock, { force: true });
+    if (await holds(fs, lock, token)) await fs.rm(lock, { force: true });
   } catch {
     // A lock that cannot be removed goes stale and is taken over; the work has already landed.
   }

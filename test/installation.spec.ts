@@ -1,5 +1,5 @@
 import * as fsPromises from "node:fs/promises";
-import { mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -311,6 +311,48 @@ describe("identity files shared by processes", () => {
     stop();
     expect(calls).toBe(2);
     expect(warning).toHaveBeenCalledTimes(2);
+    warning.mockRestore();
+  });
+});
+
+describe("lock loss and fallbacks", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "tamga-loss-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("does not save after the lock was taken over", async () => {
+    const path = join(dir, "identity");
+    const identity = InstallationIdentity.fromFile(path);
+    await identity.id();
+    const before = await readFile(path, "utf8");
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      await writeFile(`${path}.lock`, "someone else");
+      return pinged("s1");
+    }));
+
+    await expect(client().pingHeartbeatWithSequence("m-1", identity)).rejects.toMatchObject({
+      kind: "storage",
+      message: expect.stringContaining("took over"),
+    });
+    expect(await readFile(path, "utf8")).toBe(before);
+    expect(await readFile(`${path}.lock`, "utf8")).toBe("someone else");
+  });
+
+  it("pings and warns when the identity cannot be read and nobody listens", async () => {
+    vi.useFakeTimers();
+    const fetch = mockSequence(pinged(undefined));
+    const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+    const stop = client().startHeartbeat("m-1", 1000, {
+      identity: new InstallationIdentity(memory("junk").storage),
+    });
+    await vi.advanceTimersByTimeAsync(1100);
+    stop();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("not readable"));
     warning.mockRestore();
   });
 });
