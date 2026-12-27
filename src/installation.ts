@@ -261,12 +261,15 @@ export class InstallationIdentity {
 
   /**
    * Runs `task` with the stored record (creating it first if there is none) and
-   * `save`, which replaces the record.
+   * `save`, which replaces the record. The process stays alive until it settles,
+   * unless `background` is set: a scheduler's wait for the lock must not keep an
+   * application from exiting.
    *
    * @internal
    */
   exclusive<T>(
     task: (record: InstallationRecord, save: (next: InstallationRecord) => Promise<void>) => Promise<T>,
+    background = false,
   ): Promise<T> {
     const save = async (next: InstallationRecord) => {
       try {
@@ -319,6 +322,9 @@ export class InstallationIdentity {
     };
     const result = this.#tail.then(run, run);
     this.#tail = result.catch(() => undefined);
-    return result;
+    if (background) return result;
+    // The lock's own timers never hold the process, so a direct call does, also while queued.
+    const hold = setInterval(() => undefined, 60_000);
+    return result.finally(() => clearInterval(hold));
   }
 }

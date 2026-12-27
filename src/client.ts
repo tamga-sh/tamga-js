@@ -1521,6 +1521,14 @@ export class TamgaClient {
     machineId: string,
     identity: InstallationIdentity,
   ): Promise<HeartbeatSequence> {
+    return this.sequencedPing(machineId, identity, false);
+  }
+
+  private sequencedPing(
+    machineId: string,
+    identity: InstallationIdentity,
+    background: boolean,
+  ): Promise<HeartbeatSequence> {
     return identity.exclusive(async (record, save) => {
       const { data, meta } = await sendJsonApiWithMeta<
         Machine,
@@ -1541,7 +1549,7 @@ export class TamgaClient {
         }
       }
       return result;
-    });
+    }, background);
   }
 
   /**
@@ -1881,7 +1889,7 @@ export class TamgaClient {
     identity: InstallationIdentity,
   ): Promise<SequenceOutcome> {
     try {
-      return { answer: await this.pingHeartbeatWithSequence(machineId, identity) };
+      return { answer: await this.sequencedPing(machineId, identity, true) };
     } catch (error) {
       // A ping that failed for any other reason is left to the next tick, as without an identity.
       if (!(error instanceof InstallationIdentityError)) return {};
