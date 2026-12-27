@@ -65,6 +65,8 @@ describe("TamgaClient.incrementEntitlementUsage", () => {
     expect(url.pathname).toBe("/v1/accounts/acct_1/licenses/lic-1/entitlements/e-1/actions/increment");
     expect(init.method).toBe("POST");
     expect(init.body).toBeUndefined();
+    // The server answers 400 to an empty body that claims to be JSON.
+    expect(new Headers(init.headers).has("Content-Type")).toBe(false);
   });
 
   it("sends the increment amount in the body when given", async () => {

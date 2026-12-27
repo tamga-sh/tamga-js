@@ -372,6 +372,10 @@ function buildInit(
   const init: RequestInit = { method, headers };
   if (jsonBody !== undefined) {
     init.body = JSON.stringify(jsonBody);
+  } else {
+    // The server's optional-body routes parse whatever claims to be JSON, so a
+    // Content-Type on an empty request is a `400` there.
+    headers.delete("Content-Type");
   }
   if (redirect !== undefined) {
     init.redirect = redirect;
