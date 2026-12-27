@@ -44,7 +44,7 @@ function expectedDigest(artifact: Artifact): ExpectedDigest {
   let digest: Uint8Array | undefined;
   if (/^[0-9a-fA-F]+$/.test(unpadded)) {
     if (checksum.length % 2 === 0) {
-      digest = Uint8Array.from(checksum.match(/../g) ?? [], (pair) => parseInt(pair, 16));
+      digest = Uint8Array.from({ length: checksum.length / 2 }, (_, i) => parseInt(checksum.slice(2 * i, 2 * i + 2), 16));
     }
   } else {
     try {
