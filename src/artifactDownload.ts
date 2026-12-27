@@ -213,6 +213,8 @@ export async function downloadVerified(request: DownloadRequest): Promise<Downlo
     await sink.commit();
     return { artifact, bytes };
   } catch (error) {
+    // Also stops a transfer nobody will read, such as after a failed write.
+    controller.abort();
     await sink?.discard(error);
     throw error;
   } finally {

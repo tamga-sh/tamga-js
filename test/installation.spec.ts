@@ -1,4 +1,5 @@
-import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import * as fsPromises from "node:fs/promises";
+import { mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +11,7 @@ import {
   TamgaClient,
   type InstallationStorage,
 } from "../src/index.js";
+import { withFileLock } from "../src/internal/fileLock.js";
 import { jsonApi, mockSequence, nthCall, sentJsonBody } from "./helpers/mockFetch.js";
 
 const VECTOR_ID = "2f1e4c9a-7b3d-4e8f-9a41-5b6c7d8e9f00";
@@ -221,6 +223,95 @@ describe("heartbeat sequence", () => {
     tamga.dispose();
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(onSequenceError).not.toHaveBeenCalled();
+  });
+});
+
+describe("identity files shared by processes", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "tamga-lock-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("creates one id when several identities start at once", async () => {
+    const path = join(dir, "identity");
+    const ids = await Promise.all(Array.from({ length: 8 }, () => InstallationIdentity.fromFile(path).id()));
+    expect(new Set(ids).size).toBe(1);
+    expect(await readdir(dir)).toEqual(["identity"]);
+  });
+
+  it("does not let two holders of one file present the same value", async () => {
+    const path = join(dir, "identity");
+    let issued = 0;
+    const fetch = vi.fn(async (_url: unknown, _init?: RequestInit) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      issued += 1;
+      return pinged(`s${issued}`).clone();
+    });
+    vi.stubGlobal("fetch", fetch);
+    const sdk = client();
+    await Promise.all(
+      [1, 2, 3].map(() => sdk.pingHeartbeatWithSequence("m-1", InstallationIdentity.fromFile(path))),
+    );
+    const sent = fetch.mock.calls.map(
+      ([, init]) => (JSON.parse(init?.body as string) as { meta: { sequence: string | null } }).meta.sequence,
+    );
+    expect(sent).toEqual([null, "s1", "s2"]);
+  });
+
+  it("takes over the lock of a dead process and keeps a live one", async () => {
+    const lock = join(dir, "x.lock");
+    const timings = { timeoutMs: 120, staleMs: 60, refreshMs: 10, pollMs: 5 };
+    await writeFile(lock, "dead");
+    const past = new Date(Date.now() - 10_000);
+    await utimes(lock, past, past);
+    await withFileLock(fsPromises, lock, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await expect(withFileLock(fsPromises, lock, async () => 1, timings)).rejects.toMatchObject({ kind: "storage" });
+    }, timings);
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("pings without the sequence and reports when the identity cannot be read", async () => {
+    vi.useFakeTimers();
+    const fetch = mockSequence(pinged(undefined), pinged(undefined));
+    const errors: InstallationIdentityError[] = [];
+    const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+    const stop = client().startHeartbeat("m-1", 1000, {
+      identity: new InstallationIdentity(memory("junk").storage),
+      onSequenceError: (error) => {
+        errors.push(error);
+        return errors.length === 1 ? Promise.reject(new Error("rejected")) : undefined;
+      },
+    });
+    await vi.advanceTimersByTimeAsync(2100);
+    stop();
+    expect(errors).toHaveLength(2);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(nthCall(fetch, 0)[1].body).toBeUndefined();
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("rejected"));
+    warning.mockRestore();
+  });
+
+  it("survives a status callback that throws", async () => {
+    vi.useFakeTimers();
+    mockSequence(pinged("a", "DUPLICATE"), pinged("b", "DUPLICATE"));
+    const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+    let calls = 0;
+    const stop = client().startHeartbeat("m-1", 1000, {
+      identity: new InstallationIdentity(memory().storage),
+      onSequenceStatus: () => {
+        calls += 1;
+        throw new Error("thrown");
+      },
+    });
+    await vi.advanceTimersByTimeAsync(2100);
+    stop();
+    expect(calls).toBe(2);
+    expect(warning).toHaveBeenCalledTimes(2);
+    warning.mockRestore();
   });
 });
 

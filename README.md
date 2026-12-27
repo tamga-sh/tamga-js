@@ -95,7 +95,7 @@ method sends whatever `auth` transport was configured.
 | `pingHeartbeat(machineId)` | `POST /machines/{id}/actions/ping-heartbeat` |
 | `pingHeartbeatWithSequence(machineId, identity)` | the same route, carrying the installation's heartbeat sequence |
 | `resetHeartbeat(machineId)` | `POST /machines/{id}/actions/reset-heartbeat` |
-| `deleteMachine(machineId)` | `DELETE /machines/{id}` (a licence-key bearer can get `422 TRANSFER_LIMIT_EXCEEDED`, see below) |
+| `deleteMachine(machineId)` | `DELETE /machines/{id}` (a licence-key bearer can get `422 TRANSFER_LIMIT_EXCEEDED` or `409 CLONE_STATUS_LOCKED`, see below) |
 | `startHeartbeat(machineId, intervalMs)` | convenience scheduler around `pingHeartbeat` |
 | `startHeartbeatFromPolicy(machineId, licenseId, opts?)` | `startHeartbeat`, interval read off the policy |
 | `resolveHeartbeatWindowMs(licenseId)` | the policy's real heartbeat window, in ms |
@@ -685,21 +685,35 @@ client.startHeartbeat(machineId, 200_000, {
 ```
 
 `InstallationStorage` is the offline module's `StateBackend` (`load`, `store`,
-optional `withLock`), so a database row works too; do not share one record with
-an `OfflineActivator`. A browser has no durable trusted storage, so there you
-must pass your own storage to `new InstallationIdentity(storage)`. A stored blob
-the SDK cannot read is never replaced silently: a new identity is a new machine
-(a new seat).
+`withLock`), so a database row works too; do not share one record with an
+`OfflineActivator`. A browser has no durable trusted storage, so there you must
+pass your own storage to `new InstallationIdentity(storage)`. A stored blob the
+SDK cannot read is never replaced silently: a new identity is a new machine (a
+new seat).
 
 **Heartbeat sequence.** With an identity, each ping sends the value the server
 issued last time and a random per-process boot nonce, and saves the next value
-before returning. The server uses it to notice a copied installation. Every
-`sequenceStatus` other than `OK` reaches `onSequenceStatus` (`ENROLLED` is normal
-on the first ping). Without an identity the heartbeat is unchanged.
+before returning. Every `sequenceStatus` other than `OK` reaches
+`onSequenceStatus` (`ENROLLED` is normal on the first ping). If the identity
+cannot be read and `onSequenceError` is set, the scheduler reports the error and
+sends a heartbeat without the sequence, so the machine is not culled. Without an
+identity the heartbeat is unchanged.
 
-**Replicas.** Replicas that share one installation record present the same value
-at once and look like copies. Let one replica send the heartbeat (for example the
-holder of a database advisory lock), or give each replica its own identity.
+**Clone detection.** A new boot nonce alone is not a clone signal. A clone is
+detected by sequence conflicts: a value presented again, or an older one, by a
+boot other than the one that advanced it (`DUPLICATE`, `REGRESSED`). The first
+conflict marks the machine `SUSPECTED`, sustained conflicts `CONFIRMED`;
+`SUSPECTED` clears by itself after the policy's grace period. A restored backup
+can look like a copy. A licence-key delete of a `CONFIRMED` machine is refused
+with `409 CLONE_STATUS_LOCKED`.
+
+**Several processes and replicas.** Cluster or PM2 workers, worker threads and a
+CLI beside a daemon may share one identity, but only through shared storage with
+a working cross-process lock: the lock is held from reading the value until the
+next one is saved. `fromFile` does this with a lock file (local file systems
+only); a storage of your own must implement `withLock` across processes, for
+example with a database advisory lock. Replicas with separate storage are
+separate machines. Copies of one record that do not share a lock conflict.
 
 **Stateless workloads.** If no storage survives a restart, do not claim a stable
 identity: use a random fingerprint per process, delete the machine on shutdown,
@@ -1545,7 +1559,8 @@ Things this SDK deliberately does not do, or cannot do yet.
   one. `TOO_MANY_USERS`, `HEARTBEAT_DEAD` and `HEARTBEAT_NOT_STARTED` joined the
   reachable set with the API patch, and `ENTITLEMENTS_MISSING`/
   `FINGERPRINT_SCOPE_MISMATCH` have been live since the scope fields behind them
-  were enforced.
+  were enforced. `CLONE_DETECTED` is returned only by a fingerprint-scoped
+  validation under a policy with `clone_response = RESTRICT`.
 
 ## Documentation
 

@@ -120,6 +120,29 @@ describe("downloadArtifact", () => {
     expect({ closed, aborted }).toEqual({ closed: false, aborted: true });
   });
 
+  it.each([
+    ["before the download starts", { checksum: null, filesize: null }, storageResponse()],
+    ["when storage refuses", { checksum: digest("sha256"), filesize: null }, storageResponse(BYTES, 403)],
+  ])("aborts the caller's stream %s", async (_name, attributes, storage) => {
+    mockSequence(artifactResponse(attributes), storage);
+    let aborted = false;
+    const sink = new WritableStream<Uint8Array>({ abort: () => void (aborted = true) });
+
+    await expect(client().downloadArtifact("art-1", sink)).rejects.toBeInstanceOf(Error);
+    expect(aborted).toBe(true);
+  });
+
+  it("aborts the fetch when the stream rejects a write", async () => {
+    const fetchMock = mockSequence(
+      artifactResponse({ checksum: digest("sha256"), filesize: null }),
+      storageResponse(),
+    );
+    const sink = new WritableStream<Uint8Array>({ write: () => Promise.reject(new Error("disk full")) });
+
+    await expect(client().downloadArtifact("art-1", sink)).rejects.toThrow("disk full");
+    expect(nthCall(fetchMock, 1)[1].signal?.aborted).toBe(true);
+  });
+
   it("reports a storage error without the presigned query string", async () => {
     mockSequence(artifactResponse({ checksum: digest("sha256"), filesize: null }), storageResponse(BYTES, 403));
     const error = await client()

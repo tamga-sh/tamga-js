@@ -10,6 +10,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 
 import { InstallationIdentityError, TamgaError } from "./errors.js";
+import { withFileLock } from "./internal/fileLock.js";
 import { nodeFileSystem } from "./internal/nodeRuntime.js";
 import { randomBytes, toHex } from "./internal/randomHex.js";
 import type { Machine } from "./models/machine.js";
@@ -22,8 +23,11 @@ export const INSTALLATION_SOURCE = "installation-id";
 
 /**
  * Where the identity blob lives: the offline module's {@link StateBackend}
- * (`load`, `store`, optionally `withLock`). Do not point an
- * {@link InstallationIdentity} and an `OfflineActivator` at the same record.
+ * (`load`, `store`, `withLock`). `withLock` is optional only for a storage that
+ * a single process uses: processes sharing one record without a working
+ * cross-process lock present the same sequence value and are reported as
+ * clones. Do not point an {@link InstallationIdentity} and an
+ * `OfflineActivator` at the same record.
  */
 export type InstallationStorage = StateBackend;
 
@@ -82,7 +86,11 @@ function newInstallationId(): string {
 
 let bootNonce: string | undefined;
 
-/** Random per process, kept in memory only. */
+/**
+ * Random per process, kept in memory only. A change of boot alone is not a
+ * clone signal: the server looks for sequence conflicts, a repeated or older
+ * value presented by a boot other than the one that advanced it.
+ */
 export function processBootNonce(): string {
   bootNonce ??= toHex(randomBytes(16));
   return bootNonce;
@@ -124,7 +132,13 @@ function encode(record: InstallationRecord): Uint8Array {
   );
 }
 
-/** One plain file, written atomically with mode 0600. Node, Deno and Bun only. */
+/** Hard links are how a file is created only if absent; some volumes have none. */
+const NO_HARD_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+
+/**
+ * One plain file, written atomically with mode 0600, with a lock file beside it
+ * that serialises processes. Node, Deno and Bun only.
+ */
 class FileInstallationStorage implements StateBackend {
   constructor(private readonly path: string) {}
 
@@ -137,7 +151,34 @@ class FileInstallationStorage implements StateBackend {
     }
   }
 
-  async store(data: Uint8Array): Promise<void> {
+  withLock<T>(task: () => Promise<T>): Promise<T> {
+    return withFileLock(fileSystem(), `${this.path}.lock`, task);
+  }
+
+  store(data: Uint8Array): Promise<void> {
+    return this.write(data, (temp) => fileSystem().rename(temp, this.path));
+  }
+
+  /** Writes the first record; `false` when one is already there, which is then left as it is. */
+  async create(data: Uint8Array): Promise<boolean> {
+    const fs = fileSystem();
+    let created = true;
+    await this.write(data, async (temp) => {
+      try {
+        await fs.link(temp, this.path);
+      } catch (error) {
+        const code = (error as { code?: string }).code ?? "";
+        if (code === "EEXIST") created = false;
+        // Under the lock, so no other SDK process is creating it meanwhile.
+        else if (NO_HARD_LINKS.has(code)) return fs.rename(temp, this.path);
+        else throw error;
+      }
+      await fs.rm(temp, { force: true });
+    });
+    return created;
+  }
+
+  private async write(data: Uint8Array, publish: (temp: string) => Promise<void>): Promise<void> {
     const fs = fileSystem();
     const temp = `${this.path}.${toHex(randomBytes(6))}.tmp`;
     try {
@@ -148,7 +189,7 @@ class FileInstallationStorage implements StateBackend {
       } finally {
         await handle.close();
       }
-      await fs.rename(temp, this.path);
+      await publish(temp);
     } catch (error) {
       await fs.rm(temp, { force: true });
       throw error;
@@ -170,7 +211,10 @@ function fileSystem() {
  * Keep the storage with the application's data (its database, its volume), not
  * with the container: the identity must survive a redeploy, and a copy of the
  * data must carry it. Calls are serialised within this object, and inside
- * `storage.withLock` when the storage has one.
+ * `storage.withLock` when the storage has one; a sequenced heartbeat holds that
+ * lock from reading the value until the next one is saved. Several processes
+ * (cluster workers, a CLI beside a daemon) may share one identity only through
+ * such a storage, as {@link InstallationIdentity.fromFile} is.
  */
 export class InstallationIdentity {
   #tail: Promise<unknown> = Promise.resolve();
@@ -219,23 +263,48 @@ export class InstallationIdentity {
         throw new InstallationIdentityError("storage", `could not save the installation identity: ${String(error)}`, error);
       }
     };
-    const locked = async () => {
-      let data: Uint8Array | undefined;
+    const load = async () => {
       try {
-        data = await this.#storage.load();
+        return await this.#storage.load();
       } catch (error) {
         throw new InstallationIdentityError("storage", `could not load the installation identity: ${String(error)}`, error);
       }
-      let record: InstallationRecord;
-      if (data === undefined || data === null) {
-        record = { installationId: newInstallationId(), sequence: null };
-        await save(record);
-      } else {
-        record = decode(data);
-      }
-      return task(record, save);
     };
-    const run = () => (this.#storage.withLock ? this.#storage.withLock(locked) : locked());
+    const create = async (): Promise<InstallationRecord> => {
+      const record = { installationId: newInstallationId(), sequence: null };
+      const storage = this.#storage;
+      if (!(storage instanceof FileInstallationStorage)) {
+        await save(record);
+        return record;
+      }
+      let created: boolean;
+      try {
+        created = await storage.create(encode(record));
+      } catch (error) {
+        throw new InstallationIdentityError("storage", `could not save the installation identity: ${String(error)}`, error);
+      }
+      if (created) return record;
+      const theirs = await load();
+      if (theirs === undefined) throw new InstallationIdentityError("storage", "the installation identity vanished");
+      return decode(theirs);
+    };
+    const locked = async () => {
+      const data = await load();
+      return task(data === undefined || data === null ? await create() : decode(data), save);
+    };
+    const run = async () => {
+      if (!this.#storage.withLock) return locked();
+      let entered = false;
+      try {
+        return await this.#storage.withLock(() => {
+          entered = true;
+          return locked();
+        });
+      } catch (error) {
+        if (entered || error instanceof InstallationIdentityError) throw error;
+        throw new InstallationIdentityError("storage", `could not lock the installation identity: ${String(error)}`, error);
+      }
+    };
     const result = this.#tail.then(run, run);
     this.#tail = result.catch(() => undefined);
     return result;

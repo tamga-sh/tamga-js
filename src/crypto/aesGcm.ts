@@ -2,22 +2,14 @@
  * AES-256-GCM encrypt/decrypt.
  *
  * Backed by native `crypto.subtle` (WebCrypto) directly — NOT `@noble/*`.
- * AES-GCM is a symmetric primitive with universal, stable, hardware-
- * accelerated WebCrypto support across all 4 target runtimes (Node 18+,
- * Deno, Bun, browser); there is no correctness or portability reason to
- * pull in a userland implementation for it — do not "simplify" this onto
- * `@noble/ciphers` or similar.
- *
- * ⚠️ **Correction to an earlier draft of this comment**: `globalThis.crypto`
- * is NOT present on Node.js 18 — it was only added as a global starting in
- * Node 19 (Node 18 only exposes it via `node:crypto`'s `webcrypto` export).
- * Confirmed the hard way: CI's `node 18` matrix job failed with `Cannot
- * read properties of undefined (reading 'subtle')` before this module
- * switched to the `getWebCrypto()` accessor in `src/internal/webcrypto.ts`,
- * which falls back to `node:crypto`'s export when the global is missing —
- * see that module's doc comment (including why it's a lazy async function,
- * not a top-level-await constant). Do not revert to `globalThis.crypto`
- * directly; it silently breaks Node 18 despite `engines.node >= 18`.
+ * AES-GCM is a symmetric primitive with universal, stable,
+ * hardware-accelerated WebCrypto support across all 4 target runtimes (Node
+ * 24.8+, Deno, Bun, browser); there is no correctness or portability reason
+ * to pull in a userland implementation for it — do not "simplify" this onto
+ * `@noble/ciphers` or similar. WebCrypto is reached through `getWebCrypto()`
+ * in `src/internal/webcrypto.ts`, which falls back to `node:crypto`'s
+ * `webcrypto` export on a runtime without the `globalThis.crypto` global. See
+ * that module for why it is a lazy async function.
  *
  * Used by:
  * - `src/checkout/licenseFile.ts` — key derived by the naive transform in

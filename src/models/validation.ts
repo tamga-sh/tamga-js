@@ -1,9 +1,9 @@
 /**
  * License validation result types.
  *
- * `ValidationCode` models all 23 wire values documented in the Tamga API
+ * `ValidationCode` models all 24 wire values documented in the Tamga API
  * protocol specification §2, evaluated server-side in priority order on the
- * by-ID endpoint. Eighteen are reachable; the other five (`NOT_FOUND`,
+ * by-ID endpoint. Nineteen are reachable; the other five (`NOT_FOUND`,
  * `BANNED`, `COMPONENTS_SCOPE_MISMATCH`, `CHECKSUM_SCOPE_MISMATCH`,
  * `VERSION_SCOPE_MISMATCH`) are declared in the server's enum but never
  * emitted (see that specification's Known Server-Side Gaps #4). The
@@ -23,7 +23,7 @@
  * (so an unrecognized code from a future server version doesn't force a
  * runtime throw or `as` cast) while still giving autocomplete/narrowing for
  * the known literals. Do not replace it with a bare `string` — that would
- * lose the literal-union autocomplete for the 23 known codes.
+ * lose the literal-union autocomplete for the 24 known codes.
  */
 export type ValidationCode =
   // Reachable today.
@@ -51,6 +51,9 @@ export type ValidationCode =
   | "TOO_MANY_USERS"
   | "HEARTBEAT_NOT_STARTED"
   | "HEARTBEAT_DEAD"
+  // Needs a fingerprint-scoped validation and a policy with
+  // `clone_response = RESTRICT`.
+  | "CLONE_DETECTED"
   // Modeled but not reachable via this field today: NOT_FOUND short-circuits
   // to HTTP 404, BANNED has no feature behind it, COMPONENTS has no scope
   // field, and the last two are refused with 422 SCOPE_NOT_SUPPORTED first.

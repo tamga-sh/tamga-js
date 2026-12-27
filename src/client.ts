@@ -348,6 +348,34 @@ export interface DownloadArtifactOptions extends ArtifactDownloadOptions {
   signal?: AbortSignal;
 }
 
+interface SequenceOutcome {
+  failure?: InstallationIdentityError | undefined;
+  answer?: HeartbeatSequence | undefined;
+}
+
+/** A callback's own failure must neither kill the process nor vanish. */
+function reportCallbackError(error: unknown): void {
+  const runtime = globalThis as {
+    process?: { emitWarning?: (warning: string) => void };
+    reportError?: (error: unknown) => void;
+  };
+  if (runtime.process?.emitWarning) runtime.process.emitWarning(`tamga heartbeat callback failed: ${String(error)}`);
+  else runtime.reportError?.(error);
+}
+
+async function notifySequence({ failure, answer }: SequenceOutcome, options: HeartbeatOptions): Promise<void> {
+  if (failure !== undefined) {
+    try {
+      await options.onSequenceError?.(failure);
+    } catch (error) {
+      reportCallbackError(error);
+    }
+  }
+  if (answer?.sequenceStatus !== undefined && answer.sequenceStatus !== "OK") {
+    await options.onSequenceStatus?.(answer.sequenceStatus, answer.machine);
+  }
+}
+
 /**
  * Options of the machine heartbeat schedulers that make them carry the
  * installation's heartbeat sequence. Without `identity` a scheduler behaves as
@@ -357,14 +385,17 @@ export interface HeartbeatOptions {
   identity?: InstallationIdentity;
   /**
    * Called when the server's verdict is anything but `OK` (`ENROLLED` on the
-   * first ping, `DUPLICATE`, `REGRESSED`, `UNKNOWN`, `RESET`). Must not throw.
+   * first ping, `DUPLICATE`, `REGRESSED`, `UNKNOWN`, `RESET`). What it throws or
+   * rejects with is reported as a process warning.
    */
-  onSequenceStatus?: (status: SequenceStatus, machine: Machine) => void;
+  onSequenceStatus?: (status: SequenceStatus, machine: Machine) => unknown;
   /**
-   * Called when the identity could not be read or saved. Other ping failures
-   * are ignored, as without an identity. Must not throw.
+   * Called when the identity could not be read or saved; when it could not be
+   * read, a heartbeat without the sequence is sent instead. Other ping failures
+   * are ignored, as without an identity. What it throws or rejects with is
+   * reported as a process warning.
    */
-  onSequenceError?: (error: InstallationIdentityError) => void;
+  onSequenceError?: (error: InstallationIdentityError) => unknown;
 }
 
 /**
@@ -1477,7 +1508,9 @@ export class TamgaClient {
   /**
    * {@link pingHeartbeat} carrying the installation's heartbeat sequence: the
    * value stored in `identity` and a per-process boot nonce. The server's next
-   * value is **saved before this resolves**.
+   * value is **saved before this resolves**, and the storage lock is held from
+   * reading the value until then. The server detects a clone from conflicting
+   * values presented by different boots, not from the boot changing.
    *
    * @throws {InstallationIdentityError} when the identity cannot be read or
    *   saved. A failed save carries the server's answer in `error.heartbeat`.
@@ -1533,6 +1566,9 @@ export class TamgaClient {
 
   /**
    * `DELETE /machines/{machine_id}`.
+   *
+   * A licence-key delete of a machine whose `clone_status` is `CONFIRMED` is
+   * refused with `409 CLONE_STATUS_LOCKED`.
    *
    * With a licence-key credential this can answer `422 TRANSFER_LIMIT_EXCEEDED`
    * once the policy's `max_transfers_per_year` is used up (`0` refuses every
@@ -1826,9 +1862,13 @@ export class TamgaClient {
             // Pings share one sequence: a second one while the first is still running would only queue.
             if (inFlight) return;
             inFlight = true;
-            void this.sequencedTick(machineId, identity, options).finally(() => {
-              inFlight = false;
-            });
+            this.sequencedTick(machineId, identity, options)
+              // Callbacks run after the next tick is allowed: a slow one must not stop the heartbeat.
+              .finally(() => {
+                inFlight = false;
+              })
+              .then((outcome) => notifySequence(outcome, options))
+              .catch(reportCallbackError);
           };
     const timer = setInterval(tick, clampHeartbeatIntervalMs(intervalMs));
     return this.trackTimer(() => clearInterval(timer));
@@ -1838,20 +1878,17 @@ export class TamgaClient {
     machineId: string,
     identity: InstallationIdentity,
     options: HeartbeatOptions,
-  ): Promise<void> {
-    let answer: HeartbeatSequence | undefined;
-    let failure: InstallationIdentityError | undefined;
+  ): Promise<SequenceOutcome> {
     try {
-      answer = await this.pingHeartbeatWithSequence(machineId, identity);
+      return { answer: await this.pingHeartbeatWithSequence(machineId, identity) };
     } catch (error) {
       // A ping that failed for any other reason is left to the next tick, as without an identity.
-      if (!(error instanceof InstallationIdentityError)) return;
-      failure = error;
-      answer = error.heartbeat;
-    }
-    if (failure !== undefined) options.onSequenceError?.(failure);
-    if (answer?.sequenceStatus !== undefined && answer.sequenceStatus !== "OK") {
-      options.onSequenceStatus?.(answer.sequenceStatus, answer.machine);
+      if (!(error instanceof InstallationIdentityError)) return {};
+      // No answer means nothing was sent: keep the machine alive while the caller hears why.
+      if (error.heartbeat === undefined && options.onSequenceError !== undefined) {
+        await this.pingHeartbeat(machineId).catch(() => undefined);
+      }
+      return { failure: error, answer: error.heartbeat };
     }
   }
 
@@ -2426,14 +2463,22 @@ export class TamgaClient {
     destination: ArtifactDestination,
     options: DownloadArtifactOptions = {},
   ): Promise<DownloadedArtifact> {
-    const { artifact, url } = await this.getArtifactDownloadUrl(artifactId, options);
-    return downloadVerified({
-      url,
-      artifact,
-      destination,
-      idleTimeoutMs: this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      signal: options.signal,
-    });
+    try {
+      const { artifact, url } = await this.getArtifactDownloadUrl(artifactId, options);
+      return await downloadVerified({
+        url,
+        artifact,
+        destination,
+        idleTimeoutMs: this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        signal: options.signal,
+      });
+    } catch (error) {
+      // A failure before the first byte leaves the stream unlocked; once writing started it is already aborted.
+      if (typeof destination !== "string" && !destination.locked) {
+        await destination.abort(error).catch(() => undefined);
+      }
+      throw error;
+    }
   }
 
   // ---------------------------------------------------------------------
