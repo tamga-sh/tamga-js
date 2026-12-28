@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -63,6 +65,47 @@ describe("downloadArtifact", () => {
     const [, init] = nthCall(fetchMock, 1);
     expect(init.headers).toBeUndefined();
     expect(init.credentials).toBe("omit");
+    expect(init.redirect).toBe("manual");
+  });
+
+  it("refuses a redirect from the storage service without following it", async () => {
+    let followed = 0;
+    const server = createServer((request, response) => {
+      if (request.url === "/elsewhere") followed += 1;
+      response.writeHead(302, { location: "/elsewhere" }).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const realFetch = globalThis.fetch;
+    const storage = `http://127.0.0.1:${(server.address() as AddressInfo).port}/object`;
+    vi.stubGlobal("fetch", (input: URL | string, init?: RequestInit) =>
+      String(input).startsWith("http://127.0.0.1")
+        ? realFetch(input, init)
+        : Promise.resolve(
+            jsonApi({
+              data: {
+                id: "art-1",
+                type: "artifacts",
+                attributes: { checksum: digest("sha256"), filesize: null, redirectUrl: storage },
+              },
+            }),
+          ),
+    );
+    try {
+      await expect(client().downloadArtifact("art-1", join(dir, "app.bin"))).rejects.toThrow("answered 302");
+      expect(followed).toBe(0);
+      expect(await readdir(dir)).toEqual([]);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("names a redirect a browser hides", async () => {
+    const opaque = Object.defineProperties(new Response(null), {
+      ok: { value: false },
+      type: { value: "opaqueredirect" },
+    });
+    mockSequence(artifactResponse({ checksum: digest("sha256"), filesize: null }), opaque);
+    await expect(client().downloadArtifact("art-1", join(dir, "app.bin"))).rejects.toThrow("answered a redirect");
   });
 
   it("verifies the checksum alone when the artifact has no size", async () => {

@@ -165,13 +165,16 @@ export async function downloadVerified(request: DownloadRequest): Promise<Downlo
     let response: Response;
     try {
       // No headers and no cookies: the presigned URL is the whole authorization.
-      response = await fetch(url, { signal: controller.signal, credentials: "omit" });
+      // Storage answers the object itself, so a redirect is refused, never followed.
+      response = await fetch(url, { signal: controller.signal, credentials: "omit", redirect: "manual" });
     } catch (error) {
       throw networkError(error);
     }
     if (!response.ok || response.body === null) {
       await response.body?.cancel();
-      throw new TamgaNetworkError(`artifact storage answered ${response.status} for ${describe(url)}`);
+      // A browser hides the status of an unfollowed redirect behind `opaqueredirect`.
+      const answer = response.type === "opaqueredirect" ? "a redirect" : response.status;
+      throw new TamgaNetworkError(`artifact storage answered ${answer} for ${describe(url)}`);
     }
 
     sink = typeof destination === "string" ? await fileSink(destination) : streamSink(destination);

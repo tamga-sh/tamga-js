@@ -114,6 +114,8 @@ method sends whatever `auth` transport was configured.
 | `decrementEntitlementUsage(licenseId, entitlementId, decrement?)` | `POST /licenses/{id}/entitlements/{entitlementId}/actions/decrement` |
 | `resetEntitlementUsage(licenseId, entitlementId)` | `POST /licenses/{id}/entitlements/{entitlementId}/actions/reset` |
 | `checkForUpgrade(opts)` | `GET /releases/actions/upgrade` |
+| `listReleases({ page?, size?, productId?, channel?, status? })` | `GET /releases` |
+| `getRelease(releaseId)` | `GET /releases/{id}` |
 | `listReleaseArtifacts(releaseId, { limit?, after? })` | `GET /releases/{id}/artifacts` |
 | `getArtifact(artifactId)` | `GET /artifacts/{id}` |
 | `getArtifactDownloadUrl(artifactId, { ttlSeconds? })` | `GET /artifacts/{id}/actions/download` (presigned URL, never followed) |
@@ -642,6 +644,46 @@ carries `Tamga-Environment`. Environments are an EE server feature: a CE server
 answers `402 EE_REQUIRED`. Without it, reads are unscoped and writes are global;
 a license key inherits its own environment either way.
 
+## Finding an update
+
+```ts
+const release = await client.checkForUpgrade({
+  productId,
+  platform: "darwin",
+  filetype: "dmg",
+  channel: "stable",
+  version: "1.2.0",        // plain semver: a "v" prefix is 422 INVALID_VERSION
+  constraint: ">=1.0.0",   // without it only patch releases are offered
+});
+if (release) {
+  const artifacts = await client.listReleaseArtifacts(release.id);
+  // Choose by platform, arch and status; never take "the first one".
+  const artifact = artifacts.find(
+    ({ attributes }) =>
+      attributes.platform === "darwin" && attributes.arch === "arm64" && attributes.status === "UPLOADED",
+  );
+  if (artifact) await client.downloadArtifact(artifact.id, "./downloads/app.dmg");
+}
+```
+
+With no `constraint` the server offers **patch releases only** (`~x.y.z` of the version you send).
+`undefined` (`204`) means nothing newer is available to you.
+
+A container image release is offered with `filetype: "oci"`; `platform` is `os[/arch[/variant]]`,
+and `package` (the package key) narrows the offer to that package:
+
+```ts
+const image = await client.checkForUpgrade({
+  productId,
+  platform: "linux/amd64",
+  filetype: "oci",
+  package: "api",
+  channel: "stable",
+  version: "1.2.0",
+  constraint: ">=1.0.0",
+});
+```
+
 ## Downloading artifacts
 
 `downloadArtifact` streams the file and reports success only when both the size
@@ -658,7 +700,9 @@ existing file. A `WritableStream` receives the bytes as they arrive and is
 `abort()`ed rather than `close()`d on failure: do not use what it received unless
 the call resolved. A mismatch, or an artifact without a usable checksum, throws
 `ArtifactIntegrityError`. The check proves the bytes match what the API
-published; it is not a publisher signature.
+published; it is not a publisher signature. A redirect from the storage service is an error. A
+download URL is valid for at most 300 seconds for license-key and anonymous callers; vendor and
+product tokens may ask for up to a week.
 
 The browser build has no file system: pass a `WritableStream` (for example from
 `showSaveFilePicker().createWritable()`), and the storage service must allow

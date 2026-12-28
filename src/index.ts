@@ -37,6 +37,7 @@ export type {
   UpdateMachineOptions,
   UpgradeCheckOptions,
   ArtifactDownloadOptions,
+  ListReleasesOptions,
   DownloadArtifactOptions,
   HeartbeatOptions,
 } from "./client.js";
