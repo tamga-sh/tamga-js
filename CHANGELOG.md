@@ -1,5 +1,27 @@
 # @tamga/sdk
 
+## 0.11.0
+
+### Minor Changes
+
+- 8b61880: Add verified artifact downloads (`downloadArtifact`), an `environment` client
+  option (`Tamga-Environment`), an installation identity for containers
+  (`InstallationIdentity`, accepted by `activateMachine`) and the heartbeat
+  sequence (`pingHeartbeatWithSequence`, `startHeartbeat(…, { identity })`).
+
+  `ValidationCode` now includes `CLONE_DETECTED`.
+
+- 49358ea: Add `listReleases` and `getRelease`, the `package` option of `checkForUpgrade`
+  (with `filetype: "oci"` it offers container image releases) and
+  `attributes.releaseId` on artifacts.
+
+### Patch Changes
+
+- 8b61880: Fix `400` from `incrementEntitlementUsage` and `decrementEntitlementUsage` called
+  without an amount: a request with no body no longer sends a `Content-Type`.
+- 49358ea: A redirect answered by the artifact storage service is now an error instead of
+  being followed.
+
 ## 0.10.0
 
 ### Minor Changes
