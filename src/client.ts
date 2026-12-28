@@ -403,7 +403,7 @@ export interface HeartbeatOptions {
 /**
  * Query for {@link TamgaClient.checkForUpgrade}. The first four fields are
  * **required** by the server; a request missing any of them is rejected with
- * `400 INVALID_FILTER` before the upgrade check runs.
+ * `400 INVALID_QUERY` before the upgrade check runs.
  */
 export interface UpgradeCheckOptions {
   /**
@@ -2415,6 +2415,13 @@ export class TamgaClient {
    * suspended licence is refused the same way. Treat it as *this licence may
    * not have these bytes*, not as *this token is missing a permission*.
    *
+   * A vendor credential asking for an artifact with no finished upload gets
+   * `409 ARTIFACT_NOT_READY`; other callers get `404`.
+   *
+   * For license-key and anonymous callers the URL is valid for at most
+   * **300 seconds**, whatever `ttlSeconds` asks for; vendor and product tokens
+   * may ask for up to a week.
+   *
    * A `422` is one of two things: `PRESIGN_TTL_INVALID` if
    * {@link ArtifactDownloadOptions.ttlSeconds} was outside
    * `[{@link ARTIFACT_TTL_MIN_SECONDS}, {@link ARTIFACT_TTL_MAX_SECONDS}]`, or
@@ -2456,7 +2463,10 @@ export class TamgaClient {
    * the data only after verification (a failed download leaves any existing
    * file untouched), and a `WritableStream` is aborted instead of closed.
    *
-   * The storage request carries no Tamga credential and no cookies. The bytes
+   * The storage request carries no Tamga credential and no cookies, and a
+   * redirect from storage is an error. For license-key and anonymous callers
+   * the URL is valid for at most 300 seconds (vendor and product tokens: up to a
+   * week), and the transfer has to start within its lifetime. The bytes
    * are verified against the checksum the API published for the artifact; this
    * proves they arrived intact, not who published them.
    *
