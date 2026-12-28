@@ -49,10 +49,12 @@ export interface Artifact {
  * That is why it is the one optional property here and the rest are nullable.
  */
 export interface ArtifactAttributes {
+  /** The owning release. */
+  releaseId: string;
   /** File name as uploaded, e.g. `"myapp-1.4.2-darwin-arm64.dmg"`. */
   filename: string;
   /**
-   * File type/extension, e.g. `"dmg"`. Matched **exactly** by the upgrade
+   * File type key (`"bin"`, `"tar.gz"`, `"dmg"`, …), not a MIME type. Matched **exactly** by the upgrade
    * check's `filetype` filter — see
    * {@link import("../client.js").UpgradeCheckOptions.filetype}.
    */

@@ -306,6 +306,23 @@ export interface UpdateMachineOptions {
   metadata?: Record<string, unknown>;
 }
 
+/** Options for {@link TamgaClient.listReleases} — offset pagination, like {@link ListMachinesOptions}. */
+export interface ListReleasesOptions {
+  /** 1-based page number. Defaults to `1`. */
+  page?: number;
+  /** Page size, clamped to `[1, 100]` server-side. Defaults to {@link MAX_PAGE_SIZE}. */
+  size?: number;
+  /**
+   * `filter[product]` — releases of these products. Another product than a
+   * confined credential's own is `404`.
+   */
+  productId?: string | string[];
+  /** `filter[channel]` — releases on these channels. */
+  channel?: string | string[];
+  /** `filter[status]` — `"DRAFT"`, `"PUBLISHED"` or `"YANKED"`. */
+  status?: string | string[];
+}
+
 /**
  * Options for {@link TamgaClient.getArtifactDownloadUrl}.
  */
@@ -415,14 +432,19 @@ export interface UpgradeCheckOptions {
    * Target platform. Required, and matched **exactly** against the artifact's
    * stored `platform` text (`a.platform = $3`) — there is no normalization, so
    * whatever the artifacts were uploaded with is what has to be sent here.
+   * With `filetype: "oci"` it is `os[/arch[/variant]]`, such as `"linux/amd64"`;
+   * a part left out matches any.
    */
   platform: string;
-  /** Artifact filetype, matched exactly the same way. Required. */
+  /**
+   * Artifact file type key (`"bin"`, `"tar.gz"`, …), matched exactly the same
+   * way; `"oci"` offers releases that bind a container image. Required.
+   */
   filetype: string;
   /**
    * The version currently installed — what "newer" is measured against.
-   * Required, and it must parse as **semver**: anything else is refused with
-   * `422 INVALID_VERSION` before any lookup runs.
+   * Required, and it must parse as **semver** (no `v` prefix): anything else is
+   * refused with `422 INVALID_VERSION` before any lookup runs.
    */
   version: string;
   /**
@@ -446,12 +468,14 @@ export interface UpgradeCheckOptions {
    * **patch upgrades only**. An updater on `1.2.0` that leaves this unset will
    * never be offered `1.3.0` — it will be told there is nothing available, and
    * be indistinguishable from a genuinely current client. Pass `"^1.2.0"` for
-   * minor upgrades, `"*"` for anything newer.
+   * minor upgrades, `">=1.0.0"` for anything from there on.
    *
    * Must parse as a semver requirement, or the call fails with
    * `422 INVALID_CONSTRAINT`.
    */
   constraint?: string;
+  /** Package key. With `filetype: "oci"`, offers only releases carrying an image of that package. */
+  package?: string;
 }
 
 /**
@@ -2340,6 +2364,38 @@ export class TamgaClient {
   // ---------------------------------------------------------------------
 
   /**
+   * `GET /releases` — the releases this credential may reach, filtered and
+   * offset-paginated. For a license key `page.total` counts only those: releases
+   * whose entitlements the license lacks are left out.
+   */
+  async listReleases(opts: ListReleasesOptions = {}): Promise<OffsetPage<Release>> {
+    const page = opts.page ?? 1;
+    const size = opts.size ?? MAX_PAGE_SIZE;
+    const { data, meta } = await sendJsonApiWithMeta<Release[], { page?: OffsetPageMeta }>(this.transport, {
+      method: "GET",
+      path: "/releases",
+      query: {
+        "page[number]": page,
+        "page[size]": size,
+        "filter[product]": csvFilter(opts.productId),
+        "filter[channel]": csvFilter(opts.channel),
+        "filter[status]": csvFilter(opts.status),
+      },
+    });
+    const items = data ?? [];
+    return { items, page: readOffsetPageMeta(meta, items.length, page, size) };
+  }
+
+  /** `GET /releases/{release_id}` — one release, behind the same access gate as its artifacts. */
+  async getRelease(releaseId: string): Promise<Release> {
+    const { data } = await sendJsonApi<Release>(this.transport, {
+      method: "GET",
+      path: `/releases/${releaseId}`,
+    });
+    return data;
+  }
+
+  /**
    * `GET /releases/{release_id}/artifacts` — the uploaded builds attached to
    * one release.
    *
@@ -2507,8 +2563,9 @@ export class TamgaClient {
   /**
    * `GET /releases/actions/upgrade` — "is there a newer build I can have?".
    *
-   * Returns the {@link Release} to move to, or `undefined` when there is none
-   * **that this caller may be offered**.
+   * Returns the {@link Release} to move to, or `undefined` (`204`) when there is
+   * none **that this caller may be offered**. With no `constraint` the server
+   * offers **patch releases only** (`~x.y.z` of `version`); `">=1.0.0"` widens it.
    *
    * ⚠️ **`undefined` does not mean "you are up to date".** The server answers
    * `204 No Content` in two different situations and will not distinguish them:
@@ -2557,11 +2614,8 @@ export class TamgaClient {
    *
    * All of `productId`/`platform`/`filetype`/`version` are required by the
    * server, and `channel` is required by this SDK — see
-   * {@link UpgradeCheckOptions}. A request missing one is rejected by a bare
-   * Axum query extractor, whose `400` carries a **plain-text** body rather than
-   * a JSON:API error document; it surfaces as an
-   * {@link import("./errors.js").ApiError} with code `"UNKNOWN"` and status
-   * `400`, not a parse failure.
+   * {@link UpgradeCheckOptions}. A request missing one is a `400 INVALID_QUERY`
+   * {@link import("./errors.js").ApiError}.
    */
   async checkForUpgrade(opts: UpgradeCheckOptions): Promise<Release | undefined> {
     const { data } = await sendJsonApiOptional<Release>(this.transport, {
@@ -2574,6 +2628,7 @@ export class TamgaClient {
         version: opts.version,
         channel: opts.channel,
         constraint: opts.constraint,
+        package: opts.package,
       },
     });
     return data;
