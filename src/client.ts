@@ -2382,7 +2382,8 @@ export class TamgaClient {
         "filter[status]": csvFilter(opts.status),
       },
     });
-    return { items: data, page: readOffsetPageMeta(meta, data.length, page, size) };
+    const items = data ?? [];
+    return { items, page: readOffsetPageMeta(meta, items.length, page, size) };
   }
 
   /** `GET /releases/{release_id}` — one release, behind the same access gate as its artifacts. */

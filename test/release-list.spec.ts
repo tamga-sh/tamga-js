@@ -48,6 +48,17 @@ describe("listReleases", () => {
   });
 });
 
+describe("listReleases on a reply without data", () => {
+  it("answers an empty page instead of throwing", async () => {
+    mockSequence(jsonApi({ meta: { page: { number: 1, size: 100, total: 0, totalPages: 0 } } }));
+
+    const result = await client().listReleases();
+
+    expect(result.items).toEqual([]);
+    expect(result.page).toEqual({ number: 1, size: 100, total: 0, totalPages: 0 });
+  });
+});
+
 describe("getRelease", () => {
   it("reads one release", async () => {
     const fetchMock = mockJsonApiResponse(release);
