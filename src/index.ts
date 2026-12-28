@@ -37,7 +37,18 @@ export type {
   UpdateMachineOptions,
   UpgradeCheckOptions,
   ArtifactDownloadOptions,
+  DownloadArtifactOptions,
+  HeartbeatOptions,
 } from "./client.js";
+export type { ArtifactDestination, DownloadedArtifact } from "./artifactDownload.js";
+export {
+  InstallationIdentity,
+  InstallationFingerprint,
+  installationFingerprint,
+  INSTALLATION_SCHEME,
+  INSTALLATION_SOURCE,
+} from "./installation.js";
+export type { InstallationStorage, HeartbeatSequence, SequenceStatus } from "./installation.js";
 
 export type {
   AuthCredentials,
@@ -136,11 +147,14 @@ export {
   ResponseSignatureError,
   ActivationRollbackError,
   FingerprintError,
+  ArtifactIntegrityError,
+  InstallationIdentityError,
   parseApiErrors,
   errorFromApiError,
   apiErrorFromResponseBody,
 } from "./errors.js";
 export type {
+  ArtifactIntegrityKind,
   CheckoutErrorKind,
   CheckoutErrorCode,
   ProofErrorKind,

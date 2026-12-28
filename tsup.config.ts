@@ -9,7 +9,7 @@ const root = dirname(fileURLToPath(import.meta.url));
  * Build config for @tamga/sdk.
  *
  * Dual ESM/CJS output is required because this SDK targets four runtimes
- * (Node 22.12+, Deno, Bun, browser) and Node consumers may still be on CJS.
+ * (Node 24.8+, Deno, Bun, browser) and Node consumers may still be on CJS.
  * `clean` is off in both configs because the two builds run in parallel; `pnpm build`
  * cleans `dist` first (scripts/clean-dist.mjs).
  * `dts: true` emits `.d.ts` (ESM) and `.d.cts` (CJS) declaration files that
@@ -39,12 +39,14 @@ const HARDWARE_DIR = resolve(root, "src/hardware");
 const BROWSER_RUNTIME = resolve(root, "src/hardware/runtime.browser.ts");
 const CRYPTO_DIR = resolve(root, "src/crypto");
 const BROWSER_ML_DSA_NATIVE = resolve(root, "src/crypto/mlDsaNative.browser.ts");
+const INTERNAL_DIR = resolve(root, "src/internal");
+const BROWSER_NODE_RUNTIME = resolve(root, "src/internal/nodeRuntime.browser.ts");
 const OFFLINE_DIR = resolve(root, "src/offline");
 const BROWSER_OFFLINE_NODE_FS = resolve(root, "src/offline/nodeFs.browser.ts");
 
 /** Modules whose classes must be the main entry's own, not a copy bundled into the offline subpath. */
 const SHARED_WITH_MAIN = new Set(
-  ["src/errors", "src/hardware/types"].map((name) => resolve(root, `${name}.ts`)),
+  ["src/errors", "src/hardware/types", "src/installation"].map((name) => resolve(root, `${name}.ts`)),
 );
 
 function sharedWithMainEntry() {
@@ -91,6 +93,11 @@ export default defineConfig([
           );
           build.onResolve({ filter: /^\.\/mlDsaNative\.js$/ }, (args) =>
             resolve(args.resolveDir) === CRYPTO_DIR ? { path: BROWSER_ML_DSA_NATIVE } : undefined,
+          );
+          build.onResolve({ filter: /^\.\/internal\/nodeRuntime\.js$/ }, (args) =>
+            resolve(args.resolveDir, args.path.replace(/\.js$/, ".ts")) === resolve(INTERNAL_DIR, "nodeRuntime.ts")
+              ? { path: BROWSER_NODE_RUNTIME }
+              : undefined,
           );
         },
       },

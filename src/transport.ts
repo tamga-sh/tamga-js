@@ -5,7 +5,7 @@
  * (the reference implementation for this SDK family) and the Tamga API
  * protocol specification §1.
  *
- * Built on native `fetch` (universal across Node 18+/Deno/Bun/browser) — no
+ * Built on native `fetch` (universal across Node/Deno/Bun/browser) — no
  * axios/node-fetch dependency.
  *
  * Responsibilities implemented here:
@@ -18,6 +18,7 @@
  *   (`tok-`/`prod-`/`env-`/`activ-`/`lic-` are documented but every issued
  *   token is actually `tok-`-prefixed today).
  * - `Tamga-OTP` header on every authenticated request when configured.
+ * - `Tamga-Environment` header when an environment is configured (EE servers).
  * - `Tamga-Version` header, default `"1.8"`, sanitized (alphanumeric +
  *   `.`/`-`, max 32 chars), pinned per SDK major version.
  * - Response header reading: `Tamga-Version`, `Tamga-Edition` (`EE`/`CE`),
@@ -45,8 +46,6 @@
  * `401 LICENSE_NOT_ALLOWED`.
  *
  * Explicitly out of scope:
- * - `Tamga-Environment` request header — planned EE feature, no server code
- *   path reads it yet.
  * - Any `User-Agent` requirement — no server-side check exists. (Also: this
  *   SDK does not set a custom `User-Agent` header at all — `fetch`
  *   implementations in browsers refuse to let script set it, and Node/
@@ -100,6 +99,12 @@ export interface TransportConfig {
   apiVersion?: string;
   /** `Tamga-OTP` header value (TOTP 2FA code), sent on every request when set. */
   otp?: string;
+  /**
+   * `Tamga-Environment` header value (an environment id or code), sent on every
+   * request when set. An EE server feature: a CE server answers `402 EE_REQUIRED`
+   * rather than ignoring it.
+   */
+  environment?: string;
   /**
    * Auth transport used to authenticate every request. Optional at the
    * transport layer (an unauthenticated request is simply sent with no
@@ -343,6 +348,7 @@ function buildHeaders(
   }
   headers.set("Tamga-Version", sanitizeVersion(config.apiVersion ?? DEFAULT_API_VERSION));
   if (config.otp !== undefined) headers.set("Tamga-OTP", config.otp);
+  if (config.environment !== undefined) headers.set("Tamga-Environment", config.environment);
   if (contentType !== undefined) headers.set("Content-Type", contentType);
   if (nonce !== undefined) {
     // The signature travels inside the body, so transport compression is fine.
@@ -366,6 +372,10 @@ function buildInit(
   const init: RequestInit = { method, headers };
   if (jsonBody !== undefined) {
     init.body = JSON.stringify(jsonBody);
+  } else {
+    // The server's optional-body routes parse whatever claims to be JSON, so a
+    // Content-Type on an empty request is a `400` there.
+    headers.delete("Content-Type");
   }
   if (redirect !== undefined) {
     init.redirect = redirect;

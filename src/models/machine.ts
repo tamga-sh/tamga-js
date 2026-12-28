@@ -128,6 +128,15 @@ export interface MachineAttributes {
    * from an older server's response; read an absent value as `false`.
    */
   fingerprint_below_minimum?: boolean;
+  /**
+   * Whether the server suspects that the installation was copied. Absent from
+   * an older server's response; read an absent value as `"NONE"`.
+   */
+  clone_status?: "NONE" | "SUSPECTED" | "CONFIRMED" | (string & {});
+  /** When the server first suspected or confirmed a copy. */
+  clone_detected_at?: string | null;
+  /** How often a heartbeat sequence value was presented twice. */
+  sequence_duplicate_count?: number;
   /** Arbitrary caller-set metadata. */
   metadata: Record<string, unknown>;
   /** Creation timestamp. */
@@ -163,6 +172,8 @@ export type FingerprintStrength =
   | "HARDWARE"
   | "HARDWARE_WEAK"
   | "OS_INSTALL"
+  /** An installation identity (`tamga-install-v1`); ranks like `OS_INSTALL`. */
+  | "INSTALLATION"
   | "CUSTOM"
   | "UNREPORTED"
   | (string & {});

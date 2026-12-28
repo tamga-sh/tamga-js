@@ -10,6 +10,7 @@
  */
 
 import { FingerprintUsageError } from "./errors.js";
+import { InstallationFingerprint } from "../installation.js";
 import { isHardwareFingerprint } from "./types.js";
 import type { FingerprintMetadata, HardwareFingerprint } from "./types.js";
 
@@ -44,7 +45,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  *   reserved `fingerprint` key.
  */
 export function resolveFingerprintInput(
-  input: string | HardwareFingerprint,
+  input: string | HardwareFingerprint | InstallationFingerprint,
   callerMetadata: Readonly<Record<string, unknown>> | null | undefined,
 ): ResolvedFingerprint {
   // `null` and `undefined` both mean "no metadata", as for `createMachine`. Anything
@@ -56,11 +57,12 @@ export function resolveFingerprintInput(
   if (callerMetadata != null && Object.hasOwn(callerMetadata, FINGERPRINT_METADATA_KEY)) {
     throw FingerprintUsageError.reservedMetadataKey();
   }
-  const own: FingerprintMetadata = isHardwareFingerprint(input)
+  const detected = isHardwareFingerprint(input) || input instanceof InstallationFingerprint;
+  const own: FingerprintMetadata | ReturnType<InstallationFingerprint["metadata"]>["fingerprint"] = detected
     ? input.metadata().fingerprint
     : { scheme: CUSTOM_FINGERPRINT_SCHEME };
   return {
-    value: isHardwareFingerprint(input) ? input.value : input,
+    value: detected ? input.value : input,
     metadata: { ...callerMetadata, [FINGERPRINT_METADATA_KEY]: own },
   };
 }

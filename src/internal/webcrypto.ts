@@ -2,12 +2,8 @@
  * Cross-runtime WebCrypto accessor. Not part of the public API — an
  * internal helper shared by `src/crypto/aesGcm.ts`.
  *
- * `globalThis.crypto` (the Web Crypto API exposed as a global, not via
- * `require("crypto")`/`import "node:crypto"`) is universal across Deno,
- * Bun, and browsers, but was only added to Node.js as a global starting in
- * Node 19 — Node 18 (this package's documented floor, `engines.node
- * ">=18"`) only exposes it via `node:crypto`'s `webcrypto` export, not as a
- * global.
+ * `globalThis.crypto` is a global in Deno, Bun, browsers and every Node.js this
+ * package supports; the `node:crypto` fallback covers a runtime without it.
  *
  * ⚠️ Deliberately a lazy async function, NOT a top-level-await constant.
  * This module is built to both ESM and CJS output (see `tsup.config.ts`)

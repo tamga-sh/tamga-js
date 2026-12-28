@@ -93,8 +93,9 @@ method sends whatever `auth` transport was configured.
 | `findMachineByFingerprint(licenseId, fingerprint, opts?)` | composed: search + exact re-check |
 | `updateMachine(machineId, attrs)` | `PATCH /machines/{id}` |
 | `pingHeartbeat(machineId)` | `POST /machines/{id}/actions/ping-heartbeat` |
+| `pingHeartbeatWithSequence(machineId, identity)` | the same route, carrying the installation's heartbeat sequence |
 | `resetHeartbeat(machineId)` | `POST /machines/{id}/actions/reset-heartbeat` |
-| `deleteMachine(machineId)` | `DELETE /machines/{id}` (a licence-key bearer can get `422 TRANSFER_LIMIT_EXCEEDED`, see below) |
+| `deleteMachine(machineId)` | `DELETE /machines/{id}` (a licence-key bearer can get `422 TRANSFER_LIMIT_EXCEEDED` or `409 CLONE_STATUS_LOCKED`, see below) |
 | `startHeartbeat(machineId, intervalMs)` | convenience scheduler around `pingHeartbeat` |
 | `startHeartbeatFromPolicy(machineId, licenseId, opts?)` | `startHeartbeat`, interval read off the policy |
 | `resolveHeartbeatWindowMs(licenseId)` | the policy's real heartbeat window, in ms |
@@ -116,6 +117,7 @@ method sends whatever `auth` transport was configured.
 | `listReleaseArtifacts(releaseId, { limit?, after? })` | `GET /releases/{id}/artifacts` |
 | `getArtifact(artifactId)` | `GET /artifacts/{id}` |
 | `getArtifactDownloadUrl(artifactId, { ttlSeconds? })` | `GET /artifacts/{id}/actions/download` (presigned URL, never followed) |
+| `downloadArtifact(artifactId, destination)` | the download route, then a streamed, verified fetch from storage |
 | `health()` | `GET /v1/health` (not account-scoped) |
 | `dispose()` | stops every timer this client started |
 
@@ -632,6 +634,99 @@ the rest. A machine whose clock is set forward permanently ages its bundle out e
 one set back by less than the tolerance gains that much. A cloned disk image is the same machine to the
 state store; the server's seat limits are what count clones. None of this replaces server-side
 enforcement for licences that can be online.
+
+## Environments (EE)
+
+Pass `environment` (an environment id or code) to `TamgaClient` and every request
+carries `Tamga-Environment`. Environments are an EE server feature: a CE server
+answers `402 EE_REQUIRED`. Without it, reads are unscoped and writes are global;
+a license key inherits its own environment either way.
+
+## Downloading artifacts
+
+`downloadArtifact` streams the file and reports success only when both the size
+and the published checksum (SHA-256, SHA-384 or SHA-512) match:
+
+```ts
+await client.downloadArtifact(artifactId, "./downloads/app.dmg"); // Node, Deno, Bun
+await client.downloadArtifact(artifactId, writableStream);        // any runtime
+```
+
+With a file path the data goes to a temporary file that is renamed into place
+after verification, so a failed download leaves nothing behind and keeps an
+existing file. A `WritableStream` receives the bytes as they arrive and is
+`abort()`ed rather than `close()`d on failure: do not use what it received unless
+the call resolved. A mismatch, or an artifact without a usable checksum, throws
+`ArtifactIntegrityError`. The check proves the bytes match what the API
+published; it is not a publisher signature.
+
+The browser build has no file system: pass a `WritableStream` (for example from
+`showSaveFilePicker().createWritable()`), and the storage service must allow
+cross-origin requests from your page.
+
+## Licensing in containers
+
+A container has no stable hardware identity, so let the application carry its
+own. `InstallationIdentity` creates a random installation id once, keeps it in
+storage you control, and derives the fingerprint from it.
+
+```ts
+import { InstallationIdentity, TamgaClient } from "@tamga/sdk";
+
+// Keep this with the application's data (a volume or its database), not in the image.
+const identity = InstallationIdentity.fromFile("/var/lib/myapp/tamga-installation");
+
+await client.activateMachine(licenseId, await identity.fingerprint());
+client.startHeartbeat(machineId, 200_000, {
+  identity,
+  onSequenceStatus: (status) => log.warn("tamga heartbeat sequence", status),
+  onSequenceError: (error) => log.error(error),
+});
+```
+
+`InstallationStorage` is the offline module's `StateBackend` (`load`, `store`,
+`withLock`), so a database row works too; do not share one record with an
+`OfflineActivator`. A browser has no durable trusted storage, so there you must
+pass your own storage to `new InstallationIdentity(storage)`. A stored blob the
+SDK cannot read is never replaced silently: a new identity is a new machine (a
+new seat).
+
+**Heartbeat sequence.** With an identity, each ping sends the value the server
+issued last time and a random per-process boot nonce, and saves the next value
+before returning. Every `sequenceStatus` other than `OK` reaches
+`onSequenceStatus` (`ENROLLED` is normal on the first ping). If the identity
+cannot be read, the scheduler sends a heartbeat without the sequence, so the
+machine is not culled, and reports the error to `onSequenceError` (without one,
+as a process warning). Without an
+identity the heartbeat is unchanged.
+
+**Clone detection.** A new boot nonce alone is not a clone signal. A clone is
+detected by sequence conflicts: a value presented again, or an older one, by a
+boot other than the one that advanced it (`DUPLICATE`, `REGRESSED`). The first
+conflict marks the machine `SUSPECTED`, sustained conflicts `CONFIRMED`;
+`SUSPECTED` clears by itself after the policy's grace period. A restored backup
+can look like a copy. A licence-key delete of a `CONFIRMED` machine is refused
+with `409 CLONE_STATUS_LOCKED`.
+
+**Several processes and replicas.** Cluster or PM2 workers, worker threads and a
+CLI beside a daemon may share one identity, but only through shared storage with
+a working cross-process lock: the lock is held from reading the value until the
+next one is saved. `fromFile` does this with a lock file (local file systems
+only; a volume without hard links, such as FAT or exFAT, creates the first
+record with a weaker guarantee against writers that ignore the lock); a storage of your own must implement `withLock` across processes, for
+example with a database advisory lock. Replicas with separate storage are
+separate machines. Copies of one record that do not share a lock conflict.
+
+**Stateless workloads.** If no storage survives a restart, do not claim a stable
+identity: use a random fingerprint per process, delete the machine on shutdown,
+and use a policy that deactivates dead machines (`require_heartbeat` with
+`DEACTIVATE_DEAD`) under a seat or process limit, with overage for rolling
+deploys.
+
+**Live tests.** `test/live.spec.ts` runs against a real server and only when
+`TAMGA_TEST_URL`, `TAMGA_TEST_ACCOUNT` and `TAMGA_TEST_LICENSE_KEY` are all set
+(the license's policy must allow license-key authentication); otherwise the group
+is not run.
 
 ## Secure integration checklist
 
@@ -1216,8 +1311,6 @@ Things this SDK deliberately does not do, or cannot do yet.
 
 - **The 429 retry budget is not configurable.** It is fixed at three attempts and
   is not plumbed through `TamgaClientConfig`.
-- **`X-RateLimit-*` response headers are unavailable** — no server handler sets
-  them, so `Retry-After` on a 429 is the only rate-limit signal to read.
 - **`checkForUpgrade` answering `undefined` does not mean "you are up to
   date".** `GET /releases/actions/upgrade` returns `204 No Content` in two
   different situations and will not distinguish them: no release newer than
@@ -1323,7 +1416,6 @@ Things this SDK deliberately does not do, or cannot do yet.
   license with no machines reading as `INACTIVE` and keeps the
   check-in-overdue worker firing. Use `validateById` when the write matters —
   the `POST` route has no `Origin` branch.
-- **No `Tamga-Environment` request header.** No server code path reads it yet.
 - **`scope.version` and `scope.checksum` are dead.** The server answers
   `422 SCOPE_NOT_SUPPORTED` to a scope carrying either and never runs the
   validation, so `validateById` strips both before sending rather than letting
@@ -1469,7 +1561,8 @@ Things this SDK deliberately does not do, or cannot do yet.
   one. `TOO_MANY_USERS`, `HEARTBEAT_DEAD` and `HEARTBEAT_NOT_STARTED` joined the
   reachable set with the API patch, and `ENTITLEMENTS_MISSING`/
   `FINGERPRINT_SCOPE_MISMATCH` have been live since the scope fields behind them
-  were enforced.
+  were enforced. `CLONE_DETECTED` is returned only by a fingerprint-scoped
+  validation under a policy with `clone_response = RESTRICT`.
 
 ## Documentation
 
